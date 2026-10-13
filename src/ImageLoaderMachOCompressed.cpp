@@ -41,6 +41,7 @@
 #include <mach-o/dyld_images.h>
 
 #include "dyld2.h"
+#include "MissingSymbolTrace.h"
 #include "ImageLoaderMachOCompressed.h"
 #include "Closure.h"
 #include "Array.h"
@@ -649,6 +650,7 @@ uintptr_t ImageLoaderMachOCompressed::resolveFlat(const LinkContext& context, co
 		// definition can't be found anywhere, ok because it is weak, just return 0
 		return 0;
 	}
+	mst::onMissing(symbolName, this->getPath(), "flat namespace");
 	throwSymbolNotFound(context, symbolName, this->getPath(), "", "flat namespace");
 }
 
@@ -747,6 +749,7 @@ uintptr_t ImageLoaderMachOCompressed::resolveWeak(const LinkContext& context, co
 		// definition can't be found anywhere, ok because it is weak, just return 0
 		return 0;
 	}
+	mst::onMissing(symbolName, this->getPath(), "weak");
 	throwSymbolNotFound(context, symbolName, this->getPath(), "", "weak");
 }
 
@@ -782,6 +785,7 @@ uintptr_t ImageLoaderMachOCompressed::resolveTwolevel(const LinkContext& context
 		strcpy(versMismatch, msg);
 		::free((void*)msg);
 	}
+	mst::onMissing(symbolName, this->getPath(), definedInImage->getPath());
 	throwSymbolNotFound(context, symbolName, this->getPath(), versMismatch, definedInImage->getPath());
 }
 

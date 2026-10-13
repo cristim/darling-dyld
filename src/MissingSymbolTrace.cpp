@@ -1,5 +1,9 @@
 /*
- * Missing-symbol tracing for Darling: settings and log directory.
+ * Missing-symbol tracing for Darling: settings, log directory and records.
+ *
+ * Record: {"v":1,"kind":"missing","sym":...,"lib":...,"from":...,"arch":...}, one line per
+ * write(2). Bytes outside printable ASCII are written as \u00XX, one escape per byte, so each
+ * line is ASCII JSON whatever the guest's names contain.
  */
 
 #include <errno.h>
@@ -9,9 +13,11 @@
 #include <string.h>
 #include <unistd.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <_simple.h>
 
 #include "dyld2.h"
+#include "dyldLibSystemInterface.h"
 #include "MissingSymbolTrace.h"
 
 namespace mst {
@@ -20,8 +26,39 @@ bool gEnabled = false;
 
 static const char kDefaultLogSubdir[] = "Library/Logs/Darling/MissingSymbols";
 
-static int   sDirFd = -1;
+// A name or path at or above its cap is never cut: the record becomes "truncated".
+static const size_t MST_MAX_RECORDS = 4096;
+static const size_t MST_MAX_NAME    = 4096;
+static const size_t MST_MAX_PATH    = 1024;
+static const size_t MST_MAX_LOG     = 16 * 1024 * 1024;
+static const size_t MST_MAX_RECORD  = 6 * (MST_MAX_NAME + MST_MAX_PATH + MST_MAX_PATH) + 64;
+static const size_t MST_MAX_EXE     = 64;
+static const unsigned MST_NAME_RETRIES = 16;
+
+#if __arm64e__
+static const char kArch[] = "arm64e";
+#elif __arm64__
+static const char kArch[] = "arm64";
+#elif __x86_64__
+static const char kArch[] = "x86_64";
+#elif __i386__
+static const char kArch[] = "i386";
+#else
+#error unknown architecture
+#endif
+
+static const char kFraming[] = "{\"v\":1,\"kind\":\"missing\",\"sym\":\"\",\"lib\":\"\",\"from\":\"\",\"arch\":\"\"}\n";
+static const char kFinal[] = "{\"v\":1,\"kind\":\"truncated\"}\n";
+static_assert(6 * ((MST_MAX_NAME - 1) + 2 * (MST_MAX_PATH - 1)) + (sizeof(kFraming) - 1) + (sizeof(kArch) - 1) <= MST_MAX_RECORD,
+              "record buffer too small for the longest escaped record");
+
+static int    sDirFd = -1;
 static uint32_t sDirOwner;
+static int    sLogFd = -1;
+static bool   sStopped;
+static size_t sLogBytes;
+static size_t sRecords;
+static char   sRecord[MST_MAX_RECORD];
 
 // Darling's stat reports every file as owned by the emulated uid, so owner checks
 // read the Linux owner with statx and compare it with the Linux euid.
@@ -161,6 +198,203 @@ void init(const char* envp[])
 		openLogDir(home, kDefaultLogSubdir);
 	}
 	gEnabled = true;
+}
+
+struct GlobalDyldLock
+{
+	const bool held;
+	GlobalDyldLock() : held(dyld::gLibSystemHelpers != NULL)
+	{
+		if ( held )
+			dyld::gLibSystemHelpers->acquireGlobalDyldLock();
+	}
+	~GlobalDyldLock()
+	{
+		if ( held )
+			dyld::gLibSystemHelpers->releaseGlobalDyldLock();
+	}
+};
+
+static void stop(const char* reason, int err)
+{
+	dyld::log("dyld: missing-symbol trace: %s (errno %d), tracing stopped\n", reason, err);
+	sStopped = true;
+}
+
+static char* appendString(char* p, const char* s)
+{
+	while ( *s != '\0' )
+		*p++ = *s++;
+	return p;
+}
+
+static char* appendUInt(char* p, unsigned long long v)
+{
+	char digits[20];
+	int n = 0;
+	do {
+		digits[n++] = '0' + (v % 10);
+		v /= 10;
+	} while ( v != 0 );
+	while ( n > 0 )
+		*p++ = digits[--n];
+	return p;
+}
+
+static char* appendEscaped(char* p, const char* s)
+{
+	static const char hex[] = "0123456789abcdef";
+	for ( const unsigned char* c = (const unsigned char*)s; *c != '\0'; ++c ) {
+		if ( *c == '"' || *c == '\\' ) {
+			*p++ = '\\';
+			*p++ = *c;
+		}
+		else if ( *c >= 0x20 && *c < 0x7f ) {
+			*p++ = *c;
+		}
+		else {
+			p = appendString(p, "\\u00");
+			*p++ = hex[*c >> 4];
+			*p++ = hex[*c & 0xf];
+		}
+	}
+	return p;
+}
+
+static bool fits(const char* s, size_t cap)
+{
+	for ( size_t i = 0; i < cap; ++i ) {
+		if ( s[i] == '\0' )
+			return true;
+	}
+	return false;
+}
+
+// <exe>-<pid>-<realtime ns>[-<n>].jsonl, exe reduced to [A-Za-z0-9._-]
+// (anything else becomes '_'), at most MST_MAX_EXE bytes, not starting with '.'.
+static void formatFileName(char* out, unsigned retry, unsigned long long ns)
+{
+	const char* exe = dyld::getExecutablePath();
+	if ( exe == NULL )
+		exe = "";
+	if ( const char* slash = strrchr(exe, '/') )
+		exe = slash + 1;
+	char* p = out;
+	for ( size_t i = 0; exe[i] != '\0' && i < MST_MAX_EXE; ++i ) {
+		char c = exe[i];
+		bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-';
+		*p++ = ok && !(i == 0 && c == '.') ? c : '_';
+	}
+	if ( p == out )
+		*p++ = '_';
+	*p++ = '-';
+	p = appendUInt(p, (unsigned long long)::getpid());
+	*p++ = '-';
+	p = appendUInt(p, ns);
+	if ( retry != 0 ) {
+		*p++ = '-';
+		p = appendUInt(p, retry);
+	}
+	p = appendString(p, ".jsonl");
+	*p = '\0';
+}
+
+static bool createLogFile()
+{
+	// gettimeofday reads CLOCK_REALTIME; dyld's static libc has no clock_gettime.
+	struct timeval tv;
+	if ( ::gettimeofday(&tv, NULL) != 0 ) {
+		stop("cannot read the time for the log file name", errno);
+		return false;
+	}
+	unsigned long long ns = (unsigned long long)tv.tv_sec * 1000000000ULL + (unsigned long long)tv.tv_usec * 1000ULL;
+
+	char name[MST_MAX_EXE + 80];
+	int fd = -1;
+	for ( unsigned retry = 0; retry <= MST_NAME_RETRIES; ++retry ) {
+		formatFileName(name, retry, ns);
+		fd = ::openat(sDirFd, name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC | O_APPEND, 0600);
+		if ( fd >= 0 || errno != EEXIST )
+			break;
+	}
+	if ( fd < 0 ) {
+		stop("cannot create the log file", errno);
+		return false;
+	}
+	uint32_t uid, mode;
+	if ( linuxOwner(fd, &uid, &mode) != 0 || uid != sDirOwner || !S_ISREG(mode) ) {
+		::close(fd);
+		::unlinkat(sDirFd, name, 0);
+		stop("log file owner differs from the log directory owner", 0);
+		return false;
+	}
+	sLogFd = fd;
+	return true;
+}
+
+static void writeLine(const char* buf, size_t len)
+{
+	ssize_t n = ::write(sLogFd, buf, len);
+	if ( n != (ssize_t)len ) {
+		stop("write to the log file failed", n < 0 ? errno : 0);
+		return;
+	}
+	sLogBytes += len;
+}
+
+static void writeFinal()
+{
+	writeLine(kFinal, sizeof(kFinal) - 1);
+	sStopped = true;
+}
+
+static size_t formatRecord(const char* symbol, const char* referencedFrom, const char* expectedIn)
+{
+	bool libFits = fits(expectedIn, MST_MAX_PATH);
+	bool fromFits = fits(referencedFrom, MST_MAX_PATH);
+	bool complete = fits(symbol, MST_MAX_NAME) && libFits && fromFits;
+	char* p = sRecord;
+	p = appendString(p, complete ? "{\"v\":1,\"kind\":\"missing\"" : "{\"v\":1,\"kind\":\"truncated\"");
+	if ( complete ) {
+		p = appendString(p, ",\"sym\":\"");
+		p = appendEscaped(p, symbol);
+		*p++ = '"';
+	}
+	if ( libFits ) {
+		p = appendString(p, ",\"lib\":\"");
+		p = appendEscaped(p, expectedIn);
+		*p++ = '"';
+	}
+	if ( fromFits ) {
+		p = appendString(p, ",\"from\":\"");
+		p = appendEscaped(p, referencedFrom);
+		*p++ = '"';
+	}
+	p = appendString(p, ",\"arch\":\"");
+	p = appendString(p, kArch);
+	p = appendString(p, "\"}\n");
+	return p - sRecord;
+}
+
+void recordMissing(const char* symbol, const char* referencedFrom, const char* expectedIn)
+{
+	GlobalDyldLock lock;
+	if ( sStopped )
+		return;
+	if ( sLogFd < 0 && !createLogFile() )
+		return;
+	if ( sRecords == MST_MAX_RECORDS ) {
+		writeFinal();
+		return;
+	}
+	size_t len = formatRecord(symbol, referencedFrom, expectedIn);
+	// Keep room for the final record so the file never passes MST_MAX_LOG.
+	if ( sLogBytes + len > MST_MAX_LOG - (sizeof(kFinal) - 1) ) {
+		writeFinal();
+		return;
+	}
+	writeLine(sRecord, len);
+	++sRecords;
 }
 
 } // namespace mst

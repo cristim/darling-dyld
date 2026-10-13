@@ -17,9 +17,18 @@ extern bool gEnabled;
 // the log directory, and halts if that fails.
 void init(const char* envp[]);
 
+void recordMissing(const char* symbol, const char* referencedFrom, const char* expectedIn);
+
 inline bool enabled()
 {
 	return gEnabled;
+}
+
+// Called right before each throwSymbolNotFound, with the same arguments.
+inline void onMissing(const char* symbol, const char* referencedFrom, const char* expectedIn)
+{
+	if ( gEnabled )
+		recordMissing(symbol, referencedFrom, expectedIn);
 }
 
 } // namespace mst

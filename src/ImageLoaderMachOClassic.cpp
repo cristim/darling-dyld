@@ -53,6 +53,7 @@
 #endif
 
 #include "ImageLoaderMachOClassic.h"
+#include "MissingSymbolTrace.h"
 
 // in dyldStartup.s
 extern "C" void stub_binding_helper_i386_old();
@@ -1039,6 +1040,7 @@ uintptr_t ImageLoaderMachOClassic::resolveUndefined(const LinkContext& context, 
 			// if reference is weak_import, then it is ok, just return 0
 			return 0;
 		}
+		mst::onMissing(symbolName, this->getPath(), "flat namespace");
 		throwSymbolNotFound(context, symbolName, this->getPath(), "", "flat namespace");
 	}
 	else {
@@ -1084,6 +1086,7 @@ uintptr_t ImageLoaderMachOClassic::resolveUndefined(const LinkContext& context, 
 			if ( context.flatExportFinder(symbolName, &sym, foundIn) )
 				return (*foundIn)->getExportedSymbolAddress(sym, context, this);
 			
+			mst::onMissing(symbolName, this->getPath(), "dynamic lookup");
 			throwSymbolNotFound(context, symbolName, this->getPath(), "", "dynamic lookup");
 		}
 		else if ( ord <= libraryCount() ) {
@@ -1118,6 +1121,7 @@ uintptr_t ImageLoaderMachOClassic::resolveUndefined(const LinkContext& context, 
 		}
 		
 		// nowhere to be found
+		mst::onMissing(symbolName, this->getPath(), target->getPath());
 		throwSymbolNotFound(context, symbolName, this->getPath(), "", target->getPath());
 	}
 }
