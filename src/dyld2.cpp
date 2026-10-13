@@ -6721,7 +6721,8 @@ _main(const macho_header* mainExecutableMH, uintptr_t mainExecutableSlide,
 	mst::init(envp);
 
 	// Check if we should force dyld3.  Note we have to do this outside of the regular env parsing due to AMFI
-	if ( dyld3::internalInstall() ) {
+	// Missing-symbol tracing hooks dyld2 only, so it keeps DYLD_USE_CLOSURES from switching to dyld3.
+	if ( dyld3::internalInstall() && !mst::enabled() ) {
 		if (const char* useClosures = _simple_getenv(envp, "DYLD_USE_CLOSURES")) {
 			if ( strcmp(useClosures, "0") == 0 ) {
 				sClosureMode = ClosureMode::Off;
