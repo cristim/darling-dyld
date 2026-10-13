@@ -126,6 +126,7 @@ extern "C" int __fork();
 #include "dyldLibSystemInterface.h"
 #include "dyld_cache_format.h"
 #include "dyld_process_info_internal.h"
+#include "MissingSymbolTrace.h"
 
 #if SUPPORT_ACCELERATE_TABLES
 	#include "ImageLoaderMegaDylib.h"
@@ -6716,6 +6717,8 @@ _main(const macho_header* mainExecutableMH, uintptr_t mainExecutableSlide,
     DYLD_LOG("dyld: before configureProcessRestrictions\n");
     configureProcessRestrictions(mainExecutableMH, envp);
     DYLD_LOG("dyld: after configureProcessRestrictions\n");
+
+	mst::init(envp);
 
 	// Check if we should force dyld3.  Note we have to do this outside of the regular env parsing due to AMFI
 	if ( dyld3::internalInstall() ) {

@@ -96,6 +96,7 @@ add_executable(system_loader
 	src/ImageLoaderMachOCompressed.cpp
 	src/ImageLoaderMachO.cpp
 	src/ImageLoaderMegaDylib.cpp
+	src/MissingSymbolTrace.cpp
 	src/dyldExceptions.c
 	src/glue.c
 	src/stub_binding_helper.S
