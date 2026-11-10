@@ -1530,6 +1530,9 @@ static void notifyBatchPartial(dyld_image_states state, bool orLater, dyld_image
 
 #ifdef DARLING
 static void overrideSplitCacheGotSlots();
+#if defined(__arm64__)
+static void translateSplitCacheTSDReads();
+#endif
 #endif
 
 static void notifyBatch(dyld_image_states state, bool preflightOnly)
@@ -1539,8 +1542,13 @@ static void notifyBatch(dyld_image_states state, bool preflightOnly)
 	// and read and write the cache images' data (libdyld's tlv_initialize_descriptors sets the thread-local thunks that the override
 	// would otherwise set back), so the override has to be done by then. At launch it is a no-op here (the main executable is still
 	// linking) and _main does it after the binds, before any callback is registered.
-	if ( (state == dyld_image_state_bound) && !preflightOnly )
+	if ( (state == dyld_image_state_bound) && !preflightOnly ) {
+#if defined(__arm64__)
+		// the callbacks below can run cache code, which reads its TSD base from TPIDRRO_EL0 until translated
+		translateSplitCacheTSDReads();
+#endif
 		overrideSplitCacheGotSlots();
+	}
 #endif
 	notifyBatchPartial(state, false, NULL, preflightOnly, false);
 }
@@ -2198,6 +2206,28 @@ static void overrideSplitCacheGotSlots()
 				  (unsigned long long)sSplitCachePatchTotals.patched, (unsigned long long)sSplitCachePatchTotals.missing,
 				  (unsigned long long)sSplitCachePatchTotals.unexplained, (unsigned long long)sSplitCachePatchTotals.plainPatched,
 				  (unsigned long long)sSplitCachePatchTotals.plainMissing, (unsigned long long)sSplitCachePatchTotals.plainUnexplained);
+}
+#endif
+
+#if defined(DARLING) && defined(__arm64__)
+// Cache code reads its thread pointer with `mrs Xt, TPIDRRO_EL0`, which Linux leaves at zero. Rewrite those reads for
+// every cache image before any of them runs, from the sidecar table next to the cache (see DarlingTSDIslands.h). Runs at
+// the end of link() with overrideSplitCacheGotSlots(), under the same lock and for the same reason: no cache image has run
+// yet. Cheap once an image is done, and a no-op without a split cache or a cache image in the process.
+static void translateSplitCacheTSDReads()
+{
+	if ( (sSharedCacheLoadInfo.loadAddress == nullptr) || !sSharedCacheLoadInfo.loadAddress->isSplitCache() )
+		return;
+	for (const ImageLoader* image : sAllImages) {
+		if ( !image->inSharedCache() )
+			continue;
+		dyld3::darling_tsd::PatchStats stats;
+		if ( const char* error = dyld3::translateSplitCacheTSD(sSharedCacheLoadInfo, image->machHeader(), &stats) )
+			halt(mkstringf("TSD translation of '%s': %s\n", image->getPath(), error));
+		if ( gLinkContext.verboseMapping && (stats.sites != 0) )
+			dyld::log("dyld: TSD reads of %s: %u sites, %u veneers, %u cpu-index, %u nops, %u left to the trap\n", image->getPath(),
+					  stats.sites, stats.veneers, stats.cpuZeroed, stats.nops, stats.trapped);
+	}
 }
 #endif
 
@@ -5945,6 +5975,9 @@ void link(ImageLoader* image, bool forceLazysBound, bool neverUnload, const Imag
 		forceLazysBound = forceLazysBound || dyld3::darling::collectMissingEnabled();
 #endif
 		image->link(gLinkContext, forceLazysBound, false, neverUnload, loaderRPaths, path);
+#if defined(DARLING) && defined(__arm64__)
+		translateSplitCacheTSDReads();
+#endif
 	}
 	catch (const char* msg) {
 		garbageCollectImages();
@@ -8213,6 +8246,9 @@ reloadAllImages:
 		gLinkContext.linkingMainExecutable = false;
 #ifdef DARLING
 		// the stand-ins of cache images are bound now, which the override needs (see overrideSplitCacheGotSlots)
+#if defined(__arm64__)
+		translateSplitCacheTSDReads();
+#endif
 		overrideSplitCacheGotSlots();
 #endif
 
