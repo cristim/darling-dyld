@@ -152,6 +152,7 @@ extern "C" int __fork();
 #include "SharedCacheRuntime.h"
 #ifdef DARLING
 #include "DarlingCollectMissing.h"
+#include "DarlingArm64eAdapters.h"
 #endif
 #include "StringUtils.h"
 #include "Tracing.h"
@@ -1980,7 +1981,8 @@ static void overrideSplitCacheGotSlots()
 			const ImageLoader* foundIn;
 			uintptr_t found;
 			if ( image->findExportedSymbolAddress(gLinkContext, symbol, nullptr, -1, true, &foundIn, &found) ) {
-				*address = found;
+				// the importer is a cache image, which is arm64e; a callback-taking export of a plain image gets a thunk
+				*address = dyld3::darling::adaptedTarget(symbol, found, dyld3::darling::cpusubtypeIsArm64e(foundIn->machHeader()->cpusubtype));
 				if ( verbose )
 					dyld::log("dyld: patched %s %s -> %s\n", installPath, symbol, foundIn->getPath());
 				return true;
@@ -2530,6 +2532,10 @@ void processDyldEnvironmentVariable(const char* key, const char* value, const ch
 	// The policy replaces the list of libraries the cache serves, so it is as restricted as the directory.
 	else if ( (strcmp(key, "DYLD_SHARED_CACHE_SPLIT_POLICY") == 0) && gLinkContext.allowEnvVarsSharedCache && gLinkContext.allowEnvVarsPath && !issetugid() ) {
 		sSharedCacheSplitPolicy = value;
+	}
+	else if ( strcmp(key, "DYLD_DARLING_ARM64E_ADAPTERS") == 0 ) {
+		// "off" binds the raw targets to arm64e importers again, to show what the adapters change
+		dyld3::darling::setAdaptersEnabled(strcmp(value, "off") != 0);
 	}
 #endif
 	else if ( strcmp(key, "DYLD_USE_CLOSURES") == 0 ) {
