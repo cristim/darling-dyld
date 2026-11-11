@@ -57,6 +57,7 @@
 #include "DyldSharedCache.h"
 #include "dyld_objc_queries.h"
 #include "objc-shared-cache.h"
+#include "ObjCSectionInfo.h"
 #include "MachOFile.h"
 #endif
 #ifdef DARLING
@@ -263,9 +264,12 @@ static const struct dyld_func dyld_funcs[] = {
     {"__dyld_get_dlopen_image_header",					(void*)_dyld_get_dlopen_image_header },
     {"__dyld_is_memory_immutable",						(void*)_dyld_is_memory_immutable },
     {"__dyld_objc_notify_register",						(void*)_dyld_objc_notify_register },
+    {"__dyld_for_objc_header_opt_ro",					(void*)_dyld_for_objc_header_opt_ro },
+    {"__dyld_for_objc_header_opt_rw",					(void*)_dyld_for_objc_header_opt_rw },
+    {"__dyld_objc_class_count",							(void*)_dyld_objc_class_count },
+    {"__dyld_lookup_section_info",						(void*)_dyld_lookup_section_info },
     {"__dyld_get_shared_cache_uuid",					(void*)_dyld_get_shared_cache_uuid },
     {"__dyld_is_preoptimized_objc_image_loaded",		(void*)_dyld_is_preoptimized_objc_image_loaded },
-    {"__dyld_objc_class_count",							(void*)_dyld_objc_class_count },
     {"__dyld_get_shared_cache_range",					(void*)_dyld_get_shared_cache_range },
     {"__dyld_images_for_addresses",						(void*)_dyld_images_for_addresses },
     {"__dyld_register_for_image_loads",					(void*)_dyld_register_for_image_loads },
@@ -2333,18 +2337,49 @@ bool _dyld_is_preoptimized_objc_image_loaded(uint16_t imageIndex)
 #endif
 }
 
-uint32_t _dyld_objc_class_count()
+// The dyld executable has no dyld3/APIs.cpp, so it needs its own copies of these four; libdyld's live in
+// dyld3/APIs.cpp. Both answer from the cache the same way.
+static const objc_opt::objc_opt_t* inMemoryObjCOpt()
 {
-#if __ppc__
-	return 0;
-#else
-	const DyldSharedCache* cache = (DyldSharedCache*)dyld::imMemorySharedCacheHeader();
-	if ( cache == nullptr )
+	const DyldSharedCache* cache = (const DyldSharedCache*)dyld::imMemorySharedCacheHeader();
+	return (cache != nullptr) ? cache->objcOpt() : nullptr;
+}
+
+const void* _dyld_for_objc_header_opt_ro(void)
+{
+	if ( dyld::gLogAPIs )
+		dyld::log("%s()\n", __func__);
+	const objc_opt::objc_opt_t* opt = inMemoryObjCOpt();
+	return (opt != nullptr) ? opt->headeropt_ro() : nullptr;
+}
+
+void* _dyld_for_objc_header_opt_rw(void)
+{
+	if ( dyld::gLogAPIs )
+		dyld::log("%s()\n", __func__);
+	const objc_opt::objc_opt_t* opt = inMemoryObjCOpt();
+	return (opt != nullptr) ? opt->headeropt_rw() : nullptr;
+}
+
+uint32_t _dyld_objc_class_count(void)
+{
+	if ( dyld::gLogAPIs )
+		dyld::log("%s()\n", __func__);
+	const objc_opt::objc_opt_t* opt = inMemoryObjCOpt();
+	if ( opt == nullptr )
 		return 0;
-	const objc_opt::objc_opt_t* objcOpt = cache->objcOpt();
-	const objc_opt::objc_clsopt_t* classes = (objcOpt != nullptr) ? objcOpt->clsopt() : nullptr;
-	return (classes != nullptr) ? classes->occupied : 0;
-#endif
+	const objc::ClassHashTable* classes = opt->classOpt();
+	return (classes != nullptr) ? classes->classCount() : 0;
+}
+
+struct _dyld_section_info_result _dyld_lookup_section_info(const struct mach_header* mh,
+														   _dyld_section_location_info_t locationHandle,
+														   enum _dyld_section_location_kind kind)
+{
+	if ( dyld::gLogAPIs )
+		dyld::log("%s()\n", __func__);
+	(void)locationHandle;
+	return lookupObjCSectionInfo(mh, kind);
 }
 
 void _dyld_images_for_addresses(unsigned count, const void* addresses[], struct dyld_image_uuid_offset infos[])
