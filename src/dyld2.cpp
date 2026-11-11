@@ -430,6 +430,7 @@ struct EnvironmentVariables {
 							//	DYLD_PRINT_DOFS					==> gLinkContext.verboseDOF
 							//	DYLD_PRINT_APIS					==> gLogAPIs
 							//	DYLD_PRINT_ERRORS				==> gLogThrownErrors
+							//	DYLD_PRINT_OBJC_NOTIFICATIONS	==> gLogObjCNotifications (Darling only)
 							//	DYLD_IGNORE_PREBINDING			==> gLinkContext.prebindUsage
 							//	DYLD_PREBIND_DEBUG				==> gLinkContext.verbosePrebinding
 							//	DYLD_NEW_LOCAL_SHARED_REGIONS	==> gLinkContext.sharedRegionMode
@@ -512,6 +513,7 @@ ImageLoader::LinkContext			gLinkContext;
 bool								gLogAPIs = false;
 // log each message passed to throwf() or throwMessage() before it is thrown, for targets where the exception is never delivered
 static bool						gLogThrownErrors = false;
+bool								gLogObjCNotifications = false;
 #if SUPPORT_ACCELERATE_TABLES
 bool								gLogAppAPIs = false;
 #endif
@@ -2796,6 +2798,9 @@ void processDyldEnvironmentVariable(const char* key, const char* value, const ch
 	}
 	else if ( strcmp(key, "DYLD_PRINT_APIS") == 0 ) {
 		gLogAPIs = true;
+	}
+	else if ( strcmp(key, "DYLD_PRINT_OBJC_NOTIFICATIONS") == 0 ) {
+		gLogObjCNotifications = true;
 	}
 #if SUPPORT_ACCELERATE_TABLES
 	else if ( strcmp(key, "DYLD_PRINT_APIS_APP") == 0 ) {
