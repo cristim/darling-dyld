@@ -3999,6 +3999,9 @@ static bool useCacheImageWithoutClosure(const char* path, const dyld3::SharedCac
 	const bool splitCache = sSharedCacheLoadInfo.loadAddress->isSplitCache();
 	const dyld3::SharedCacheLoadSource source = dyld3::chooseSharedCacheLoadSource(splitCache, true, existsOnDisk,
 																				  found.pathInCache, dyld3::sharedCacheAllowList());
+	const bool allowListed = dyld3::sharedCachePathIsAllowListed(found.pathInCache, dyld3::sharedCacheAllowList());
+	dyld::log("cache load source %s: policy=%s allow_list=%s\n", found.pathInCache ? found.pathInCache : path,
+			  source == dyld3::kSharedCacheLoadFromCache ? "cache" : "disk", allowListed ? "hit" : "miss");
 	if ( source == dyld3::kSharedCacheLoadFromDisk )
 		return false;
 	// a cache image has no file: the stat of a disk file it shadows must not leave an inode or mtime on it (the rule of the no-closure branch of loadPhase5, here for every cache source)
