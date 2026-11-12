@@ -141,6 +141,7 @@ Dir.mktmpdir('shared-cache-precedence-wiring-') do |dir|
       }
       bool sandboxBlockedStat(const char*) { return false; }
       const char* mkstringf(const char* format, ...) { static char buffer[1024]; va_list ap; va_start(ap, format); vsnprintf(buffer, sizeof buffer, format, ap); va_end(ap); return buffer; }
+      bool gLogCachePolicy = false;           // DYLD_PRINT_CACHE_POLICY is not exercised here
       std::vector<std::string> logged;
       void log(const char* format, ...) { char buffer[1024]; va_list ap; va_start(ap, format); vsnprintf(buffer, sizeof buffer, format, ap); va_end(ap); logged.push_back(buffer); }
       std::string gHalted;                    // the text of the last halt, which throws like throwf
