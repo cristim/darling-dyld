@@ -1367,7 +1367,7 @@ static const uint32_t kMaxPatchableImages = 8192;
 static uint64_t sPatchedExporters[kMaxPatchableImages / 64];
 static const DyldSharedCache* sPatchedCache;
 
-const char* DyldSharedCache::overridePatchGotSlots(uint32_t imageIndex, bool (^resolve)(const char* symbol, uint64_t* address),
+const char* DyldSharedCache::overridePatchGotSlots(uint32_t imageIndex, bool (^resolve)(const char* symbol, bool classExport, uint64_t* address),
                                                     DataConstLogFunc logFunc, PatchOverrideStats* stats) const
 {
     memset(stats, 0, sizeof(*stats));
@@ -1405,7 +1405,8 @@ const char* DyldSharedCache::overridePatchGotSlots(uint32_t imageIndex, bool (^r
         // CoreFoundation's constant objects (___kCFBooleanTrue/False, ___NSArray0__struct, ___NSDictionary0__struct) are
         // cfObj2 exports; Apple's dyld patches them like regular ones when the root has no eligible __const_cfobj2 object
         // (JustInTimeLoader.cpp, Loader.cpp), so they are overridden here too. Left on the cache's objects, Xcode on Darling aborted with
-        // -[__NSArray0 encodeWithCoder:]: unrecognized selector. The other kinds are left alone.
+        // -[__NSArray0 encodeWithCoder:]: unrecognized selector. The other kinds are left alone. The resolver decides whether a class export may be
+        // overridden: a plain libsystem_blocks or libxpc substitute leaves the __NSConcrete*Block and __xpc_type_* slots on the cache copy.
         enum : uint32_t { kPatchKindRegular = 0, kPatchKindCfObj2 = 1, kPatchKindObjCClass = 8 };
         const uint32_t kind = t.exports[e.imageExportIndex].nameKind >> 28;
         if ( (kind != kPatchKindRegular) && (kind != kPatchKindCfObj2) && (kind != kPatchKindObjCClass) ) {
@@ -1414,7 +1415,7 @@ const char* DyldSharedCache::overridePatchGotSlots(uint32_t imageIndex, bool (^r
                 logFunc("dyld: GOT slots of '%s' have an export kind (%u) that is not understood, left as the cache's pointers\n", symbol, kind);
             continue;
         }
-        if ( !resolve(symbol, &address) ) {
+        if ( !resolve(symbol, kind == kPatchKindObjCClass, &address) ) {
             ++stats->missingExports;
             stats->missingSlots += e.locationsCount;
             continue;
