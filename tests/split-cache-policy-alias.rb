@@ -103,8 +103,11 @@ Dir.mktmpdir('shared-cache-precedence-wiring-') do |dir|
     using namespace dyld3;
     class ImageLoader {
     public:
-      struct LinkContext { bool allowEnvVarsPath = true; const char* const* rootPaths = nullptr; };
+      struct LinkContext { bool allowEnvVarsPath = true; bool iOSonMac = false; const char* const* rootPaths = nullptr; };
       int tag = 0;                       // 1 = cache, 2 = disk
+      const char* install = nullptr;
+      const char* getInstallPath() const { return install; }
+      bool inSharedCache() const { return tag == 1; }
       const void* mh = nullptr;
       uint32_t overrides = 0;
       const void* machHeader() const { return mh; }
@@ -130,7 +133,9 @@ Dir.mktmpdir('shared-cache-precedence-wiring-') do |dir|
       static ImageLoader* checkandAddImage(ImageLoader* image, const LoadContext&) { return image; }
       ImageLoader* gOpenReturns = nullptr;   // an image that is already loaded under the same install name
       static ImageLoader* loadPhase5open(const char*, const LoadContext&, const struct stat&, std::vector<const char*>*) {
-        ++seen.diskCalls; return gOpenReturns ? gOpenReturns : newImage(2);
+        ++seen.diskCalls;
+        if ( gOpenReturns ) return gOpenReturns;
+        ImageLoader* i = newImage(2); return i;
       }
       bool sandboxBlockedStat(const char*) { return false; }
       const char* mkstringf(const char*, ...) { return ""; }
