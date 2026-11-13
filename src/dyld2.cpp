@@ -3882,6 +3882,31 @@ static const char* pathWithoutRoot(const char* path)
 }
 
 
+// The split cache's path table lists the canonical install name and the aliases its builder recorded; a path that
+// reaches a cache image only through a directory symlink (CoreServices.framework/Frameworks/LaunchServices.framework/
+// LaunchServices goes through two) is in neither. Every spelling of a cache image's path has to get the same decision
+// from the policy, so a path the cache does not list is resolved through the file system and looked up again.
+// Returns the path as the cache knows it: the spelling itself when the cache lists it or no symlink leads to a cache
+// image, otherwise the resolved path (in resolved, which the result may point into).
+static const char* cachePathOfSpelling(const char* path, char (&resolved)[PATH_MAX])
+{
+	const char* const asCacheKnowsIt = pathWithoutRoot(path);
+	if ( (sSharedCacheLoadInfo.loadAddress == nullptr) || !sSharedCacheLoadInfo.loadAddress->isSplitCache() )
+		return asCacheKnowsIt;
+	dyld3::SharedCacheFindDylibResults found;
+	if ( dyld3::findInSharedCacheImage(sSharedCacheLoadInfo, asCacheKnowsIt, &found) )
+		return asCacheKnowsIt;
+	if ( realpath(path, resolved) == NULL )
+		return asCacheKnowsIt;
+	const char* const resolvedAsCacheKnowsIt = pathWithoutRoot(resolved);
+	if ( strcmp(resolvedAsCacheKnowsIt, asCacheKnowsIt) == 0 )
+		return asCacheKnowsIt;
+	if ( dyld3::findInSharedCacheImage(sSharedCacheLoadInfo, resolvedAsCacheKnowsIt, &found) )
+		return resolvedAsCacheKnowsIt;
+	return asCacheKnowsIt;
+}
+
+
 // try to open file
 static ImageLoader* loadPhase5load(const char* path, const char* orgPath, const LoadContext& context, unsigned& cacheIndex, std::vector<const char*>* exceptions)
 {
@@ -3917,7 +3942,8 @@ static ImageLoader* loadPhase5load(const char* path, const char* orgPath, const 
 #else
 
 	auto findSharedCacheImage = ^() {
-		return dyld3::findInSharedCacheImage(sSharedCacheLoadInfo, pathWithoutRoot(path), &shareCacheResults);
+		char resolved[PATH_MAX];
+		return dyld3::findInSharedCacheImage(sSharedCacheLoadInfo, cachePathOfSpelling(path, resolved), &shareCacheResults);
 	};
 
 #endif
@@ -4355,8 +4381,9 @@ static ImageLoader* loadPhase1(const char* path, const char* orgPath, const Load
 
 	bool pathIsInDyldCacheWhichCannotBeOverridden = false;
 	if ( sSharedCacheLoadInfo.loadAddress != nullptr ) {
+		char resolved[PATH_MAX];
 		pathIsInDyldCacheWhichCannotBeOverridden = sSharedCacheLoadInfo.loadAddress->hasNonOverridablePath(path)
-												|| dyld3::pathIsPinnedToSharedCache(sSharedCacheLoadInfo, path);
+												|| dyld3::pathIsPinnedToSharedCache(sSharedCacheLoadInfo, cachePathOfSpelling(path, resolved));
 	}
 
 	// <rdar://problem/48490116> dyld customer cache cannot be overridden
