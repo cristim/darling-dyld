@@ -82,7 +82,7 @@ static int l5_policy_from_log(const char *out, char *policy, int sz) {
 // rejects it. Returns the failure reason, or 0 when `policy` holds "cache".
 static const char *l5_policy_verdict(const char *out, char *policy, int sz) {
     if (!l5_policy_from_log(out, policy, sz))
-        return "no loader policy line for /usr/lib/libobjc.A.dylib (DYLD_PRINT_CACHE_POLICY=1 set?)";
+        return "no loader policy line for /usr/lib/libobjc.A.dylib (DARLING_DYLD_POLICY_LOG=1 set?)";
     if (!L5_POLICY_ANY && !streq(policy, "cache"))
         return "the loader's policy for /usr/lib/libobjc.A.dylib is not cache";
     return 0;
@@ -176,7 +176,7 @@ static const char *l5_objc_verdict(const struct l5_objc_seen *s) {
     if (s->registers > 1)
         return "the loader logged more than one objc register_callbacks line (in L5 only libobjc registers)";
     if (s->registers != 1)
-        return "the loader did not log an objc register_callbacks line (DYLD_PRINT_OBJC_NOTIFICATIONS=1 set?)";
+        return "the loader did not log an objc register_callbacks line (DARLING_DYLD_OBJC_LOG=1 set?)";
     if (s->version != 4)
         return "libobjc did not register version 4 callbacks";
     if (s->repeats)
