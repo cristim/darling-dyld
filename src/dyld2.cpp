@@ -2883,20 +2883,21 @@ static void checkEnvironmentVariables(const char* envp[])
 			const char* path = &keyEqualsValue[16];
 			sEnv.LD_LIBRARY_PATH = parseColonList(path, NULL);
 		}
-		else if ( (strncmp(keyEqualsValue, "DARLING_DYLD_", 13) == 0) && gLinkContext.allowEnvVarsPrint ) {
-			processDarlingLogVariable(keyEqualsValue);
-		}
 #ifdef DARLING
 		// record every unresolved symbol into the named file and keep going (dyld3/DarlingCollectMissing.h). All lazy
 		// pointers are bound at link, else a missing lazy import would only show when it is called. allowEnvVarsPrint is
 		// always true on Darling (the AMFI stub above allows everything), so it protects nothing here: a setuid or AT_SECURE
 		// process must not be told to append to a file the caller names, hence issetugid(). DYLD_PRINT_TO_FILE and
 		// DYLD_INSERT_LIBRARIES are exposed on Darling the same way and are not changed by this.
+		// Before the DARLING_DYLD_ log-variable branch, which claims every key with that prefix.
 		else if ( (strncmp(keyEqualsValue, "DARLING_DYLD_COLLECT_MISSING=", 29) == 0) && gLinkContext.allowEnvVarsPrint && !issetugid() ) {
 			dyld3::darling::collectMissingEnable(&keyEqualsValue[29]);
 			sEnv.DYLD_BIND_AT_LAUNCH = dyld3::darling::collectMissingEnabled() || sEnv.DYLD_BIND_AT_LAUNCH;
 		}
 #endif
+		else if ( (strncmp(keyEqualsValue, "DARLING_DYLD_", 13) == 0) && gLinkContext.allowEnvVarsPrint ) {
+			processDarlingLogVariable(keyEqualsValue);
+		}
 	}
 
 #if SUPPORT_LC_DYLD_ENVIRONMENT
