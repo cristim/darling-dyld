@@ -39,10 +39,10 @@ Dir.mktmpdir('shared-cache-precedence-wiring-') do |dir|
     #include <assert.h>
     #include <stdio.h>
     #include <errno.h>
-    #include <limits.h>
     #include <stdlib.h>
     #include <sys/stat.h>
     #include <sys/types.h>
+    #include <limits.h>
     #include <string>
     #include <vector>
     #include <map>
@@ -337,6 +337,19 @@ Dir.mktmpdir('shared-cache-precedence-wiring-') do |dir|
       f.cache.split = false;
       CHECK(!cannotOverride(kLibz));
       f.cache.split = true;
+      // the path loadPhase0 puts DYLD_ROOT_PATH in front of, and a symlinked spelling of it, are pinned like the cache name
+      {
+        char tmpl[] = "/tmp/pinned-alias-XXXXXX"; char* made = mkdtemp(tmpl); CHECK(made != nullptr);
+        char* realRoot = realpath(made, nullptr); std::string root = realRoot; free(realRoot);
+        system(("mkdir -p '" + root + "/usr/lib' && touch '" + root + "/usr/lib/libz.1.dylib' && ln -s libz.1.dylib '" + root + "/usr/lib/libz-link.dylib' && ln -s libnone.dylib '" + root + "/usr/lib/libdangling.dylib'").c_str());
+        const char* roots[2] = { root.c_str(), nullptr };
+        dyld::gLinkContext.rootPaths = roots;
+        const std::string prefixed = root + kLibz, linked = root + "/usr/lib/libz-link.dylib", dangling = root + "/usr/lib/libdangling.dylib";
+        CHECK(cannotOverride(prefixed.c_str()) && cannotOverride(linked.c_str()));
+        CHECK(!cannotOverride(dangling.c_str()));
+        dyld::gLinkContext.rootPaths = nullptr;
+        system(("rm -rf '" + root + "'").c_str());
+      }
       // a Mac Catalyst process tries /System/iOSSupport + path first (loadPhase0): when the cache has nothing at that spelling,
       // the attempt is for the macOS image at the plain one and gets its pin
       dyld::gLinkContext.rootPaths = kIosRoots;
