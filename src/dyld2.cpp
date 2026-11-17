@@ -146,6 +146,9 @@ extern "C" int __fork();
 #ifdef DARLING
 #include "DarlingArm64eAdapters.h"
 #endif
+#ifdef DARLING
+#include "DarlingCollectMissing.h"
+#endif
 #include "StringUtils.h"
 #include "Tracing.h"
 #include "ClosureBuilder.h"
@@ -1823,6 +1826,61 @@ static bool findInReExportSiblings(const ImageLoader* standIn, const char* symbo
 	return false;
 }
 
+// Darling defines some classes in another framework than Apple does (UIFont is in the AppKit stand-in here, in UIFoundation there). The
+// cache's copy of such a class stays in its replaced, never loaded image, and objc aborts on the first message that reaches it ("no class
+// for metaclass"), so the cache's uses of a class that the stand-in of its image lacks go to the stand-in of another cache image that
+// defines it. This is a Darling rule with no Apple counterpart. Only images the loader itself records as stand-ins count, never the
+// main program, bundled frameworks, plugins or inserted libraries. The first definer in load order wins; a plain image is only the
+// answer when no arm64e image defines the class (the caller refuses it), and a second arm64e definer is named once, loudly.
+static const char* sClassConflictsReported[16];
+static unsigned sClassConflictsCount;
+static bool sClassRedirectLateReported = false;
+
+static bool findClassInOtherStandIns(const ImageLoader* standIn, const char* symbol, const ImageLoader** foundIn, uintptr_t* address)
+{
+	const ImageLoader* plainDefiner = nullptr;
+	uintptr_t plainAddress = 0;
+	const ImageLoader* winner = nullptr;
+	for (const ImageLoader* other : sAllImages) {
+		if ( other == standIn )
+			continue;
+		bool isStandIn = false;
+		for (const DiskOverrideOfCacheImage& record : sDiskOverridesOfCacheImages)
+			isStandIn |= (record.image == other);
+		const ImageLoader* definer;
+		uintptr_t definerAddress;
+		if ( !isStandIn || !other->findExportedSymbolAddress(gLinkContext, symbol, nullptr, -1, true, &definer, &definerAddress) )
+			continue;
+		if ( !dyld3::darling::cpusubtypeIsArm64e(definer->machHeader()->cpusubtype) ) {
+			if ( plainDefiner == nullptr ) {
+				plainDefiner = definer;
+				plainAddress = definerAddress;
+			}
+			continue;
+		}
+		if ( winner == nullptr ) {
+			winner = definer;
+			*address = definerAddress;
+			continue;
+		}
+		bool reported = false;
+		for (unsigned i = 0; i < sClassConflictsCount; ++i)
+			reported |= (sClassConflictsReported[i] == symbol);
+		if ( !reported ) {
+			if ( sClassConflictsCount < sizeof(sClassConflictsReported) / sizeof(sClassConflictsReported[0]) )
+				sClassConflictsReported[sClassConflictsCount++] = symbol;
+			if ( gLogCachePolicy )
+				dyld::log("dyld: objc class %s is defined by %s and by %s, the first in load order is used\n", symbol, winner->getPath(), definer->getPath());
+		}
+	}
+	if ( winner == nullptr ) {
+		winner = plainDefiner;
+		*address = plainAddress;
+	}
+	*foundIn = winner;
+	return winner != nullptr;
+}
+
 // The images of a split cache import through its coalesced GOT, whose slots the mapper has signed to the cache's own
 // exporters. For every cache exporter that this process provides from disk (the records loadPhase5 keeps of a disk
 // image standing in for a cache image), point the slots of the symbols it exports at the loaded image's definitions.
@@ -1883,7 +1941,22 @@ static void overrideSplitCacheGotSlots()
 		const char* error = cache->overridePatchGotSlots(record.cacheImageIndex, ^(const char* symbol, bool classExport, uint64_t* address) {
 			const ImageLoader* foundIn;
 			uintptr_t found;
-			if ( image->findExportedSymbolAddress(gLinkContext, symbol, nullptr, -1, true, &foundIn, &found) || findInReExportSiblings(image, symbol, &foundIn, &found) ) {
+			bool resolved = image->findExportedSymbolAddress(gLinkContext, symbol, nullptr, -1, true, &foundIn, &found) || findInReExportSiblings(image, symbol, &foundIn, &found);
+			if ( !resolved && classExport && ((strncmp(symbol, "_OBJC_CLASS_$_", 14) == 0) || (strncmp(symbol, "_OBJC_METACLASS_$_", 18) == 0)) ) {
+				// Only until objc has registered: later the target class may be realized already, and a cache image's uses must not move under it
+				if ( findClassInOtherStandIns(image, symbol, &foundIn, &found) ) {
+					if ( sNotifyObjCMapped == nullptr ) {
+						resolved = true;
+						if ( gLogCachePolicy )
+							dyld::log("dyld: objc class %s of %s is defined by %s, not by its stand-in\n", symbol, installPath, foundIn->getPath());
+					}
+					else if ( !sClassRedirectLateReported ) {
+						sClassRedirectLateReported = true;
+						dyld::log("dyld: objc class %s of %s keeps the cache's class: another stand-in defines it, but the objc runtime is registered, and a class is only redirected during the launch pass\n", symbol, installPath);
+					}
+				}
+			}
+			if ( resolved ) {
 				const bool foundInIsArm64e = dyld3::darling::cpusubtypeIsArm64e(foundIn->machHeader()->cpusubtype);
 				// an arm64e runtime never realizes the classes of a plain image, so cache code would get an unsigned class pointer
 				if ( classExport && !foundInIsArm64e ) {
@@ -1971,6 +2044,31 @@ static void translateSplitCacheTSDReads()
 }
 #endif
 
+// DELIBERATE DIVERGENCE FROM DYLD4. dyld4's runAllInitializersForMain (DyldAPIs.cpp:4042-4075) runs libSystem's own
+// initializer and then each libsystem image's own initializer, following no upward link, and then walks the main
+// executable. Darling mixes its own libSystem family with the macOS cache's images, so the graph has a cycle that
+// dyld4 never sees on macOS (CoreFoundation, libobjc, libswiftCore and Foundation, with Metal below Foundation):
+// walking the main executable first reaches CoreFoundation from CFNetwork and initializes Metal while CoreFoundation
+// is still in progress. So libSystem's whole walk runs first, and then libobjc's, by install name: libobjc's walk
+// completes CoreFoundation before Foundation's other dependents. libxpc, libdispatch and libsystem_trace link libobjc
+// upward, so libSystem's walk usually reaches it first by itself; the explicit step keeps the order independent of that.
+static void runInitializersOf(const char* installName, ImageLoader::InitializerTimingList& timingInfo)
+{
+	for (ImageLoader* image : sAllImages) {
+		const char* installPath = image->getInstallPath();
+		if ( (installPath != NULL) && (strcmp(installPath, installName) == 0) ) {
+			image->runInitializers(gLinkContext, timingInfo);
+			return;
+		}
+	}
+}
+
+static void runRuntimeInitializersFirst(ImageLoader::InitializerTimingList& timingInfo)
+{
+	runInitializersOf(libSystemPath(gLinkContext), timingInfo);
+	runInitializersOf("/usr/lib/libobjc.A.dylib", timingInfo);
+}
+
 void initializeMainExecutable()
 {
 	// record that we've reached this step
@@ -1979,6 +2077,7 @@ void initializeMainExecutable()
 	// run initialzers for any inserted dylibs
 	ImageLoader::InitializerTimingList initializerTimes[allImagesCount()];
 	initializerTimes[0].count = 0;
+	runRuntimeInitializersFirst(initializerTimes[0]);
 	const size_t rootCount = sImageRoots.size();
 	if ( rootCount > 1 ) {
 		for(size_t i=1; i < rootCount; ++i) {
@@ -2787,6 +2886,17 @@ static void checkEnvironmentVariables(const char* envp[])
 		else if ( (strncmp(keyEqualsValue, "DARLING_DYLD_", 13) == 0) && gLinkContext.allowEnvVarsPrint ) {
 			processDarlingLogVariable(keyEqualsValue);
 		}
+#ifdef DARLING
+		// record every unresolved symbol into the named file and keep going (dyld3/DarlingCollectMissing.h). All lazy
+		// pointers are bound at link, else a missing lazy import would only show when it is called. allowEnvVarsPrint is
+		// always true on Darling (the AMFI stub above allows everything), so it protects nothing here: a setuid or AT_SECURE
+		// process must not be told to append to a file the caller names, hence issetugid(). DYLD_PRINT_TO_FILE and
+		// DYLD_INSERT_LIBRARIES are exposed on Darling the same way and are not changed by this.
+		else if ( (strncmp(keyEqualsValue, "DARLING_DYLD_COLLECT_MISSING=", 29) == 0) && gLinkContext.allowEnvVarsPrint && !issetugid() ) {
+			dyld3::darling::collectMissingEnable(&keyEqualsValue[29]);
+			sEnv.DYLD_BIND_AT_LAUNCH = dyld3::darling::collectMissingEnabled() || sEnv.DYLD_BIND_AT_LAUNCH;
+		}
+#endif
 	}
 
 #if SUPPORT_LC_DYLD_ENVIRONMENT
@@ -3868,6 +3978,45 @@ static const char* pathWithoutRoot(const char* path)
 }
 
 
+// A Mac Catalyst process (iOSonMac) puts its root, /System/iOSSupport, in front of a path before it tries the path itself.
+// pathWithoutRoot keeps that root because the cache indexes the iOSSupport images by their full path; this strips it for a
+// caller that has found no such image. Returns path itself when there is no root to strip.
+static const char* pathWithoutIOSMacRoot(const char* path)
+{
+#if SUPPORT_ROOT_PATH
+	if ( (gLinkContext.rootPaths != NULL) && gLinkContext.iOSonMac ) {
+		for (const char* const* rootPath = gLinkContext.rootPaths; *rootPath != NULL; ++rootPath) {
+			const size_t rootLen = strlen(*rootPath);
+			if ( (strncmp(path, *rootPath, rootLen) == 0) && (path[rootLen] == '/') )
+				return &path[rootLen];
+		}
+	}
+#endif
+	return path;
+}
+
+// The split cache's path table lists the canonical install name and the aliases its builder recorded; a path that reaches
+// a cache image only through directory symlinks (CoreServices.framework/Frameworks/LaunchServices.framework/LaunchServices
+// goes through two) is in neither. Every spelling of a cache image's path has to get the same decision from the policy,
+// so an absolute path that a split cache does not list is resolved through the file system and looked up again. A
+// relative path, a leaf name or an @rpath spelling is never a cache path, and realpath would resolve it against the
+// working directory, so it is looked up as it is. found is the cache's answer, canonical path included; resolved is scratch.
+static bool findInSharedCacheImageBySpelling(const char* path, char (&resolved)[PATH_MAX], dyld3::SharedCacheFindDylibResults& found)
+{
+	const char* const asCacheKnowsIt = pathWithoutRoot(path);
+	if ( dyld3::findInSharedCacheImage(sSharedCacheLoadInfo, asCacheKnowsIt, &found) )
+		return true;
+	if ( (sSharedCacheLoadInfo.loadAddress == nullptr) || !sSharedCacheLoadInfo.loadAddress->isSplitCache() || (path[0] != '/') )
+		return false;
+	if ( realpath(path, resolved) == NULL )
+		return false;
+	const char* const resolvedAsCacheKnowsIt = pathWithoutRoot(resolved);
+	if ( strcmp(resolvedAsCacheKnowsIt, asCacheKnowsIt) == 0 )
+		return false;
+	return dyld3::findInSharedCacheImage(sSharedCacheLoadInfo, resolvedAsCacheKnowsIt, &found);
+}
+
+
 // try to open file
 static ImageLoader* loadPhase5load(const char* path, const char* orgPath, const LoadContext& context, unsigned& cacheIndex, std::vector<const char*>* exceptions)
 {
@@ -3903,7 +4052,8 @@ static ImageLoader* loadPhase5load(const char* path, const char* orgPath, const 
 #else
 
 	auto findSharedCacheImage = ^() {
-		return dyld3::findInSharedCacheImage(sSharedCacheLoadInfo, pathWithoutRoot(path), &shareCacheResults);
+		char resolved[PATH_MAX];
+		return findInSharedCacheImageBySpelling(path, resolved, shareCacheResults);
 	};
 
 #endif
@@ -4341,8 +4491,20 @@ static ImageLoader* loadPhase1(const char* path, const char* orgPath, const Load
 
 	bool pathIsInDyldCacheWhichCannotBeOverridden = false;
 	if ( sSharedCacheLoadInfo.loadAddress != nullptr ) {
-		pathIsInDyldCacheWhichCannotBeOverridden = sSharedCacheLoadInfo.loadAddress->hasNonOverridablePath(path)
-												|| dyld3::pathIsPinnedToSharedCache(sSharedCacheLoadInfo, path);
+		char resolved[PATH_MAX];
+		dyld3::SharedCacheFindDylibResults found;
+		bool pathIsACachePath = findInSharedCacheImageBySpelling(path, resolved, found);
+		bool pinned = pathIsACachePath && dyld3::pathIsPinnedToSharedCache(sSharedCacheLoadInfo, found);
+		// A Mac Catalyst process tries /System/iOSSupport + path before path itself (loadPhase0). When the cache has no image at
+		// the prefixed spelling, the attempt is for the macOS image at the plain one: it gets the plain one's pin, or a
+		// DYLD_FRAMEWORK_PATH copy of a listed image would be loaded by this first attempt, before the pinned plain spelling is tried.
+		const char* const withoutIOSMacRoot = pathWithoutIOSMacRoot(path);
+		if ( !pathIsACachePath && (withoutIOSMacRoot != path) ) {
+			dyld3::SharedCacheFindDylibResults foundPlain;
+			pinned = findInSharedCacheImageBySpelling(withoutIOSMacRoot, resolved, foundPlain)
+				  && dyld3::pathIsPinnedToSharedCache(sSharedCacheLoadInfo, foundPlain);
+		}
+		pathIsInDyldCacheWhichCannotBeOverridden = sSharedCacheLoadInfo.loadAddress->hasNonOverridablePath(path) || pinned;
 	}
 
 	// <rdar://problem/48490116> dyld customer cache cannot be overridden
@@ -5548,6 +5710,9 @@ void link(ImageLoader* image, bool forceLazysBound, bool neverUnload, const Imag
 #if SUPPORT_ACCELERATE_TABLES
 		if ( image == sAllCacheImagesProxy )
 			path = sAllCacheImagesProxy->getIndexedPath(cacheIndex);
+#endif
+#ifdef DARLING
+		forceLazysBound = forceLazysBound || dyld3::darling::collectMissingEnabled();
 #endif
 		image->link(gLinkContext, forceLazysBound, false, neverUnload, loaderRPaths, path);
 #if defined(DARLING) && defined(__arm64__)
