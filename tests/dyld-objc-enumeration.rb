@@ -93,6 +93,7 @@ STUBS = <<~'CPP'.chomp
           void* mapped2 = nullptr;
           void* mapped3 = nullptr;
           void (*markImageMutableInvoke)(void*, uint32_t) = nullptr;
+          bool ptrauthDisabled = false;
           void (*logSkip)(const char*, const char*) = nullptr;
           void (*logRegistered)(unsigned) = nullptr;
           void (*logDelivered)(const char*, const char*, unsigned) = nullptr;
@@ -135,6 +136,7 @@ STUBS = <<~'CPP'.chomp
       static void log(const char*, ...) {}
       static const void* imMemorySharedCacheHeader() { return gCachePtr; }
       static bool gLogObjCNotifications = false;
+      static bool gObjCPtrauthDisabled = false;
       static bool gObjCRuntimeIsSharedCache = false;
       static ImageLoader* findImageContainingAddress(const void* address);
       static void halt(const char*) { __builtin_trap(); }

@@ -145,6 +145,7 @@ struct ObjCCallbackState {
 	_dyld_objc_notify_patch_class	patches		= nullptr;
 	ObjCBlockInvoke					markImageMutableInvoke = nullptr;
 	ObjCBlockLayout					markImageMutable = { nullptr, 0, 0, 0, nullptr };
+	bool							ptrauthDisabled = false;
 	bool							arm64eRuntime = false;	// a v4 registration on arm64: libobjc authenticates the metadata it reads
 	void							(*logSkip)(const char* format, const char* path) = nullptr;
 	// DARLING_DYLD_OBJC_LOG: the registered version, and each image actually handed to the runtime.
@@ -196,6 +197,8 @@ struct ObjCCallbackState {
 		}
 		version = callbacksVersion;
 		arm64eRuntime = kV4RuntimeIsArm64e && callbacksVersion == 4;
+		if ( ptrauthDisabled )
+			arm64eRuntime = false;
 		if ( logRegistered != nullptr )
 			logRegistered((unsigned)callbacksVersion);
 		return true;

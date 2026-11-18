@@ -560,6 +560,18 @@ DRIVER = <<~'CPP'
         expect("init for a disk arm64e image makes one call", initCalls == 2 && recordedMhs[1] == &diskArm64e && recordedRefs[1] == 0);
         expect("init makes no log line", loggedLines == 5);
 
+        ObjCCallbackState sPtrauthOff;
+        sPtrauthOff.ptrauthDisabled = true;
+        sPtrauthOff.logSkip = recordSkipLog;
+        expect("v4 registers with ptrauthDisabled", registerV4(sPtrauthOff));
+        resetRecorder();
+        loggedLines = 0;
+        sPtrauthOff.notifyMapped(4, mixPaths, mix);
+        expect("ptrauthDisabled delivers plain and arm64e images on v4 quietly", mappedCalls == 1 && recordedCount == 4 && loggedLines == 0);
+        resetRecorder();
+        sPtrauthOff.notifyInit(mixPaths[0], &plainA);
+        expect("ptrauthDisabled delivers init for plain arm64 image", initCalls == 1 && recordedMhs[0] == &plainA && loggedLines == 0);
+
         resetRecorder();
         s.notifyUnmapped(mixPaths[0], &plainA);
         expect("v4 unmapped is still delivered for a plain image", unmappedCalls == 1);

@@ -2343,6 +2343,7 @@ void _dyld_objc_register_callbacks(const struct _dyld_objc_callbacks* callbacks)
 
 	dyld3::darling::ObjCCallbackState& state = dyld3::darling::objcCallbackState();
 	state.markImageMutableInvoke = markImageMutableImpl;
+	state.ptrauthDisabled = dyld::gObjCPtrauthDisabled;
 	if ( dyld::gLogObjCNotifications ) {
 		state.logSkip = logObjCSkip;
 		state.logRegistered = logObjCRegistered;

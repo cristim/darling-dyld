@@ -153,7 +153,7 @@ Dir.mktmpdir('patch-info-v4-wiring-') do |dir|
     };
     namespace dyld {
       #{record_struct}
-      ImageLoader::LinkContext gLinkContext; bool gLogCachePolicy = false;
+      ImageLoader::LinkContext gLinkContext; bool gLogCachePolicy = false; bool gObjCPtrauthDisabled = false;
       dyld3::SharedCacheLoadInfo sSharedCacheLoadInfo = {nullptr};
       void *sNotifyObjCMapped = nullptr;                     // objc's mapped notifier: null until the runtime registers
       std::vector<ImageLoader*> sAllImages;
@@ -490,6 +490,11 @@ Dir.mktmpdir('patch-info-v4-wiring-') do |dir|
         CHECK(redirected() == 0 && lines("objc class") == 0);
         run({{"/usr/lib/system/libsystem_c.dylib", 1, true, false, A}});              // a plain image's class is refused (the arm64e runtime cannot realize it): the cache keeps its own
         CHECK(redirected() == 0 && lines("class export of a non-arm64e image") == 1);
+        gObjCPtrauthDisabled = true;
+        logged.clear();
+        run({{"/usr/lib/system/libsystem_c.dylib", 1, true, false, A}});              // with ptrauth disabled, plain stand-in classes are realized and patched
+        CHECK(redirected() == (A | dyld3::darling::kThunkBit) && lines("class export of a non-arm64e image") == 0);
+        gObjCPtrauthDisabled = false;
         // two definers: the first arm64e one in load order, however the plain ones sit around it, and the conflict named once
         run({{"/usr/lib/system/libsystem_c.dylib", 1, true, false, B}, {"/usr/lib/system/libsystem_info.dylib", 2, true, false, A}});
         CHECK(redirected() == A && lines("is defined by") == 1 && lines("and by") == 0);   // a plain first match does not shadow a later arm64e definer

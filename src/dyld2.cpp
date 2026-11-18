@@ -333,6 +333,7 @@ static const char*					sSharedCacheSplitPolicy;	// DYLD_SHARED_CACHE_SPLIT_POLIC
 ImageLoader::LinkContext			gLinkContext;
 bool								gLogAPIs = false;
 bool								gLogObjCNotifications = false;
+bool								gObjCPtrauthDisabled = false;
 bool								gLogCachePolicy = false;
 bool								gObjCRuntimeIsSharedCache = false;
 #if SUPPORT_ACCELERATE_TABLES
@@ -1959,7 +1960,7 @@ static void overrideSplitCacheGotSlots()
 			if ( resolved ) {
 				const bool foundInIsArm64e = dyld3::darling::cpusubtypeIsArm64e(foundIn->machHeader()->cpusubtype);
 				// an arm64e runtime never realizes the classes of a plain image, so cache code would get an unsigned class pointer
-				if ( classExport && !foundInIsArm64e ) {
+				if ( !gObjCPtrauthDisabled && classExport && !foundInIsArm64e ) {
 					if ( verbose || gLogCachePolicy )
 						dyld::log("dyld: split cache GOT override: %s of %s is a class export of a non-arm64e image, the cache's pointer stays\n", symbol, foundIn->getPath());
 					return false;
@@ -2857,10 +2858,39 @@ static void processDarlingLogVariable(const char* keyEqualsValue)
 		gLogObjCNotifications = true;
 }
 
+#ifdef DARLING
+// Fail closed: matches mldr's getauxval(AT_SECURE) gate so capabilities-elevated processes never disable ptrauth checks.
+static bool isAtSecureProcess()
+{
+	static const uintptr_t kAtNull = 0;
+	static const uintptr_t kAtSecure = 23;
+	const int fd = open("/proc/self/auxv", O_RDONLY);
+	if ( fd == -1 )
+		return true;
+	bool secure = true;
+	uintptr_t entry[2];
+	while ( read(fd, entry, sizeof(entry)) == (ssize_t)sizeof(entry) ) {
+		if ( entry[0] == kAtNull )
+			break;
+		if ( entry[0] == kAtSecure ) {
+			secure = (entry[1] != 0);
+			break;
+		}
+	}
+	close(fd);
+	return secure;
+}
+#endif
+
 static void checkEnvironmentVariables(const char* envp[])
 {
 	if ( !gLinkContext.allowEnvVarsPath && !gLinkContext.allowEnvVarsPrint )
 		return;
+#ifdef DARLING
+	bool explicitAdapters = false;
+	bool ptrauthDisableRequested = false;
+	bool ptrauthDisableDecided = false;
+#endif
 	const char** p;
 	for(p = envp; *p != NULL; p++) {
 		const char* keyEqualsValue = *p;
@@ -2876,6 +2906,10 @@ static void checkEnvironmentVariables(const char* envp[])
 				key[keyLen] = '\0';
 				if ( (strncmp(key, "DYLD_PRINT_", 11) == 0) && !gLinkContext.allowEnvVarsPrint )
 					continue;
+#ifdef DARLING
+				if ( strcmp(key, "DYLD_DARLING_ARM64E_ADAPTERS") == 0 )
+					explicitAdapters = true;
+#endif
 				processDyldEnvironmentVariable(key, value, NULL);
 			}
 		}
@@ -2894,11 +2928,23 @@ static void checkEnvironmentVariables(const char* envp[])
 			dyld3::darling::collectMissingEnable(&keyEqualsValue[29]);
 			sEnv.DYLD_BIND_AT_LAUNCH = dyld3::darling::collectMissingEnabled() || sEnv.DYLD_BIND_AT_LAUNCH;
 		}
+		else if ( !ptrauthDisableDecided && (strcmp(keyEqualsValue, "DARLING_DISABLE_PTRAUTH=1") == 0) ) {
+			ptrauthDisableDecided = true;
+			if ( gLinkContext.allowEnvVarsSharedCache && gLinkContext.allowEnvVarsPath && !issetugid() && !isAtSecureProcess() )
+				ptrauthDisableRequested = true;
+		}
 #endif
 		else if ( (strncmp(keyEqualsValue, "DARLING_DYLD_", 13) == 0) && gLinkContext.allowEnvVarsPrint ) {
 			processDarlingLogVariable(keyEqualsValue);
 		}
 	}
+#ifdef DARLING
+	if ( ptrauthDisableRequested ) {
+		gObjCPtrauthDisabled = true;
+		if ( !explicitAdapters )
+			dyld3::darling::setAdapterMode(dyld3::darling::AdapterMode::Off);
+	}
+#endif
 
 #if SUPPORT_LC_DYLD_ENVIRONMENT
 	checkLoadCommandEnvironmentVariables();
