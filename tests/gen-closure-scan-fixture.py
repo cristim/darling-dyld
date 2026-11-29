@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Synthetic split dyld cache for tests/cache-closure-scan.rb. Synthetic data only, no Apple content.
 
-Usage: python3 -I tests/gen-closure-scan-fixture.py OUTDIR [--hazard] [--break NAME]
+Usage: python3 -I tests/gen-closure-scan-fixture.py OUTDIR [--hazard] [--data-const] [--break NAME]
 
 Writes OUTDIR/dyld_shared_cache_arm64e (main) and OUTDIR/dyld_shared_cache_arm64e.01 (eight images, slide info v5).
 Dependencies: A loads C and weakly loads E, E re-exports F, F upward-links G (so G and F are in A's closure only through
@@ -16,6 +16,8 @@ the weak, re-export and upward edges); B, C, D, G, H have none. Data pages (16 K
   E, F    one self slot each
   G       one self slot; its page also holds a __OBJC_RO segment (an excluded kind)
   H       no slide chain
+--data-const makes the data mapping a read-only DATA_CONST one (flags AUTH_DATA | CONST_DATA, initProt r--).
+The legacy mapping tables (mappingOffset 0x228) are written too, so the main file passes mapSplitCachePrivate's cross-check.
 --break NAME makes the cache malformed: cmdsize-wrap, short-seg-cmd, path-unterminated, bad-uuid, suffix-slash,
 segment-overlap, dylib-name-unterminated, bad-magic, mapping-wrap, mapping-outside-file (exit status 2 expected),
 chain-leaves-page or misaligned-chain (a chain error, exit status 1).
@@ -108,6 +110,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("outdir")
     ap.add_argument("--hazard", action="store_true")
+    ap.add_argument("--data-const", action="store_true")
     ap.add_argument("--break", dest="brk", default="")
     args = ap.parse_args()
     brk = args.brk
@@ -169,9 +172,13 @@ def main():
     sub[TEXT_PAGES * PAGE:slide_off] = data
     data_address = 0xFFFFFFFFFFFE0000 if brk == "mapping-wrap" else BASE + DATA_VM
     data_file_offset = 0x100000000 if brk == "mapping-outside-file" else TEXT_PAGES * PAGE
+    data_flags, data_init = (5, 1) if args.data_const else (1, 3)
     sub[0x280:0x280 + 112] = (
         struct.pack("<QQQQQQII", BASE + TEXT_VM, TEXT_PAGES * PAGE, 0, 0, 0, 0, 5, 5)
-        + struct.pack("<QQQQQQII", data_address, DATA_PAGES * PAGE, data_file_offset, slide_off, len(slide), 1, 3, 3))
+        + struct.pack("<QQQQQQII", data_address, DATA_PAGES * PAGE, data_file_offset, slide_off, len(slide), data_flags, 3, data_init))
+    struct.pack_into("<I", sub, 0x14, 2)                    # mappingCount, and the legacy table (address, size, file offset, maxProt, initProt)
+    sub[0x228:0x228 + 64] = (struct.pack("<QQQII", BASE + TEXT_VM, TEXT_PAGES * PAGE, 0, 5, 5)
+                             + struct.pack("<QQQII", data_address, DATA_PAGES * PAGE, data_file_offset, 3, data_init))
 
     # main file: header | mapping | sub-cache entry | image table | paths, all in one page
     main_uuid = bytes(range(16))
@@ -182,6 +189,8 @@ def main():
     struct.pack_into("<II", mh, 0x1C0, 0x400, len(NAMES))   # imagesOffsetSplit, imagesCountSplit
     main[:HEADER_SIZE] = mh
     main[0x280:0x280 + 56] = struct.pack("<QQQQQQII", BASE, PAGE, 0, 0, 0, 0, 5, 5)
+    struct.pack_into("<I", main, 0x14, 1)
+    main[0x228:0x228 + 32] = struct.pack("<QQQII", BASE, PAGE, 0, 5, 5)
     entry_uuid = bytes(16) if brk == "bad-uuid" else sub_uuid
     suffix = b"/../x" if brk == "suffix-slash" else b".01"
     main[0x300:0x300 + 56] = struct.pack("<16sQ32s", entry_uuid, TEXT_VM, suffix)
