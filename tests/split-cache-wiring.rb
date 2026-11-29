@@ -372,9 +372,11 @@ Dir.mktmpdir('split-cache-wiring-') do |dir|
   # --- DYLD_SHARED_CACHE_SPLIT_DIR: parsed like DYLD_SHARED_CACHE_DIR, ignored by restricted processes ---
   env_branch = dyld2[/^\telse if \( \(strcmp\(key, "DYLD_SHARED_CACHE_SPLIT_DIR"\) == 0\).*?^\t\}/m] or abort 'environment branch missing'
   policy_branch = dyld2[/^\telse if \( \(strcmp\(key, "DYLD_SHARED_CACHE_SPLIT_POLICY"\) == 0\).*?^\t\}/m] or abort 'policy environment branch missing'
+  lazy_branch = dyld2[/^\telse if \( \(strcmp\(key, "DYLD_SHARED_CACHE_SPLIT_LAZY"\) == 0\).*?^\t\}/m] or abort 'lazy environment branch missing'
   abort 'the DYLD_SHARED_CACHE_SPLIT_DIR branch is not inside #ifdef DARLING' unless dyld2.include?("#ifdef DARLING\n\t// A restricted process must not choose which cache it maps, so this needs the path permission as well.\n\telse if")
   abort 'processDyldEnvironmentVariable does not hold the branch' unless dyld2[/^void processDyldEnvironmentVariable\(.*?^\}/m].to_s.include?(env_branch)
   abort 'processDyldEnvironmentVariable does not hold the policy branch' unless dyld2[/^void processDyldEnvironmentVariable\(.*?^\}/m].to_s.include?(policy_branch)
+  abort 'processDyldEnvironmentVariable does not hold the lazy branch' unless dyld2[/^void processDyldEnvironmentVariable\(.*?^\}/m].to_s.include?(lazy_branch)
   # LC_DYLD_ENVIRONMENT load commands only feed *_PATH variables, so a binary cannot name a cache directory
   lc_filter = dyld2[/^static void checkLoadCommandEnvironmentVariables\(\).*?^\}/m].to_s
   abort 'the load command filter changed' unless lc_filter.include?('strncmp(&equals[-5], "_PATH", 5) == 0') && !'DYLD_SHARED_CACHE_SPLIT_DIR'.end_with?('_PATH')
@@ -384,10 +386,14 @@ Dir.mktmpdir('split-cache-wiring-') do |dir|
     static struct { bool allowEnvVarsSharedCache, allowEnvVarsPath; } gLinkContext;
     static const char* sSharedCacheSplitDir;
     static const char* sSharedCacheSplitPolicy;
+    static bool sSharedCacheSplitLazy;
+    static std::string warned;
+    namespace dyld { static void warn(const char* message) { warned += message; } }
     static void process(const char* key, const char* value) {
       if ( false ) {}
       #{env_branch}
       #{policy_branch}
+      #{lazy_branch}
     }
     int main() {
       const char* kDir = "/some/dir";
@@ -425,6 +431,20 @@ Dir.mktmpdir('split-cache-wiring-') do |dir|
       sSharedCacheSplitDir = nullptr; gLinkContext.allowEnvVarsSharedCache = true; gLinkContext.allowEnvVarsPath = true;
       process("DYLD_SHARED_CACHE_SPLIT_DIR", "");
       CHECK(sSharedCacheSplitDir != nullptr && sSharedCacheSplitDir[0] == '\\0');
+      // DYLD_SHARED_CACHE_SPLIT_LAZY: 1 turns it on, 0 and empty keep it off, anything else warns and keeps it off; restricted like the directory
+      for (const Case& c : cases) {
+        sSharedCacheSplitLazy = false;
+        gLinkContext.allowEnvVarsSharedCache = c.shared; gLinkContext.allowEnvVarsPath = c.path;
+        process(!strcmp(c.key, "DYLD_SHARED_CACHE_SPLIT_DIR") ? "DYLD_SHARED_CACHE_SPLIT_LAZY" : c.key, "1");
+        CHECK(sSharedCacheSplitLazy == (!strcmp(c.key, "DYLD_SHARED_CACHE_SPLIT_DIR") && c.stored));
+      }
+      gLinkContext.allowEnvVarsSharedCache = true; gLinkContext.allowEnvVarsPath = true;
+      process("DYLD_SHARED_CACHE_SPLIT_LAZY", "1"); CHECK(sSharedCacheSplitLazy && warned.empty());
+      process("DYLD_SHARED_CACHE_SPLIT_LAZY", "0"); CHECK(!sSharedCacheSplitLazy && warned.empty());
+      process("DYLD_SHARED_CACHE_SPLIT_LAZY", "1"); process("DYLD_SHARED_CACHE_SPLIT_LAZY", ""); CHECK(!sSharedCacheSplitLazy && warned.empty());
+      process("DYLD_SHARED_CACHE_SPLIT_LAZY", "1"); process("DYLD_SHARED_CACHE_SPLIT_LAZY", "yes");
+      CHECK(sSharedCacheSplitLazy && warned.find("DYLD_SHARED_CACHE_SPLIT_LAZY") != std::string::npos);   // an unknown value changes nothing
+      sSharedCacheSplitLazy = false; process("DYLD_SHARED_CACHE_SPLIT_LAZY_X", "1"); process("dyld_shared_cache_split_lazy", "1"); CHECK(!sSharedCacheSplitLazy);
       if (failures) { printf("%d failure(s)\\n", failures); return 1; }
       puts("PASS DYLD_SHARED_CACHE_SPLIT_DIR and _POLICY parsing and restricted processes");
       return 0;
@@ -433,7 +453,7 @@ Dir.mktmpdir('split-cache-wiring-') do |dir|
 
   # --- the only entry into the new code is guarded by the variable and by DARLING ---
   # Every use of the split wiring must sit in a DARLING-only region of the preprocessor.
-  wiring = /sSharedCacheSplitDir|sSharedCacheSplitPolicy|mapSplitSharedCache|mapSplitCachePrivate|splitCacheMainFilePath|splitCacheMainFileIsMissing|loadSplitCachePolicy/
+  wiring = /sSharedCacheSplitDir|sSharedCacheSplitPolicy|sSharedCacheSplitLazy|slideSplitCacheImagePages|mapSplitSharedCache|mapSplitCachePrivate|splitCacheMainFilePath|splitCacheMainFileIsMissing|loadSplitCachePolicy/
   stack = []
   stray = []
   dyld2.each_line.with_index(1) do |line, number|
@@ -448,6 +468,8 @@ Dir.mktmpdir('split-cache-wiring-') do |dir|
     end
   end
   abort "split wiring outside a DARLING-only region at dyld2.cpp lines #{stray}" unless stray.empty?
+  # every cache image is slid right before it is instantiated, in a DARLING-only region (a lazy mapping has unslid data until then)
+  abort 'the lazy slide call does not precede instantiateFromCache' unless dyld2.match?(/^#ifdef DARLING\n\t\t\tif \( const char\* slideError = dyld3::slideSplitCacheImagePages\(sSharedCacheLoadInfo, shareCacheResults\.mhInCache\) \)\n\t\t\t\thalt\([^\n]*\n#endif\n\t\t\tImageLoader\* imageLoader = ImageLoaderMachO::instantiateFromCache\(/)
   abort 'mapSplitSharedCache has an unexpected number of uses' unless dyld2.scan(/\bmapSplitSharedCache\(/).size == 2
   entry = dyld2[/^#else\n(\t\/\/ Off unless DYLD_SHARED_CACHE_SPLIT_DIR.*?)^#endif \/\/ !DARLING/m, 1] or abort 'DARLING branch of the cache block missing'
   abort 'the call is not guarded by the variable' unless entry =~ /\A[^\n]*\n\s*if \( sSharedCacheSplitDir != nullptr \) \{\n(?:\s*\/\/[^\n]*\n)?\s*gLinkContext\.sharedRegionMode = ImageLoader::kUsePrivateSharedRegion;\n\s*if \( mapSplitSharedCache\(mainExecutableMH\) \) \{/
@@ -527,6 +549,8 @@ Dir.mktmpdir('split-cache-wiring-') do |dir|
     namespace dyld3 {
       struct SharedCacheLoadInfo { const void* loadAddress; long slide; const char* errorMessage; char path[256]; };
       struct SplitCacheMapStats {};
+      enum SplitCacheAuthMode { kSplitCacheAuthSign, kSplitCacheAuthLeaveAlone };
+      enum SplitCacheSlideMode { kSplitCacheSlideEager, kSplitCacheSlideLazy };
       struct SharedCacheAllowList { const char* const* paths; size_t count; };
       struct SharedCacheFindDylibResults { const char* pathInCache; };
       static int stat(const char* path, struct stat* buf) { return ::stat(path, buf); }
@@ -534,9 +558,11 @@ Dir.mktmpdir('split-cache-wiring-') do |dir|
       #{missing_decl}
       #{names_src}
       #{missing_src}
-      static struct { bool ok = true; const char* error = "the cache is gone"; int calls = 0; std::string path; bool verbose = false; } mapper;
-      bool mapSplitCachePrivate(const char* path, bool verbose, SharedCacheLoadInfo* results, SplitCacheMapStats*) {
-        ++mapper.calls; mapper.path = path; mapper.verbose = verbose;
+      static struct { bool ok = true; const char* error = "the cache is gone"; int calls = 0; std::string path; bool verbose = false;
+                      SplitCacheAuthMode auth = kSplitCacheAuthLeaveAlone; SplitCacheSlideMode slide = kSplitCacheSlideLazy; } mapper;
+      bool mapSplitCachePrivate(const char* path, bool verbose, SharedCacheLoadInfo* results, SplitCacheMapStats*,
+                                SplitCacheAuthMode auth, SplitCacheSlideMode slide) {
+        ++mapper.calls; mapper.path = path; mapper.verbose = verbose; mapper.auth = auth; mapper.slide = slide;
         results->errorMessage = mapper.ok ? nullptr : mapper.error;
         return mapper.ok;
       }
@@ -557,6 +583,7 @@ Dir.mktmpdir('split-cache-wiring-') do |dir|
     static struct { bool verboseMapping = false; } gLinkContext;
     static const char* sSharedCacheSplitDir;
     static const char* sSharedCacheSplitPolicy;
+    static bool sSharedCacheSplitLazy = false;
     static int installCalls = 0; static bool installArg = false;
     static void installSharedCacheGlobalState(bool forcePrivate) { ++installCalls; installArg = forcePrivate; }
     static std::vector<std::string> logs;
@@ -588,6 +615,10 @@ Dir.mktmpdir('split-cache-wiring-') do |dir|
       m = attempt("/cache", CPU_TYPE_ARM64, 0x80000002);
       CHECK(m.empty() && lastResult && dyld3::mapper.calls == 1 && dyld3::mapper.path == "/cache/dyld_shared_cache_arm64e" && installCalls == 1 && installArg == true);
       gLinkContext.verboseMapping = true; attempt("/cache", CPU_TYPE_ARM64, 2); CHECK(dyld3::mapper.verbose); gLinkContext.verboseMapping = false;
+      // the slide mode follows DYLD_SHARED_CACHE_SPLIT_LAZY, and the cache is always signed for this process
+      CHECK(dyld3::mapper.slide == dyld3::kSplitCacheSlideEager && dyld3::mapper.auth == dyld3::kSplitCacheAuthSign);
+      sSharedCacheSplitLazy = true; attempt("/cache", CPU_TYPE_ARM64, 2);
+      CHECK(dyld3::mapper.slide == dyld3::kSplitCacheSlideLazy && dyld3::mapper.auth == dyld3::kSplitCacheAuthSign); sSharedCacheSplitLazy = false;
       // the mapper fails: halt, with the file and the mapper's reason; the state is not installed
       dyld3::mapper.ok = false;
       m = attempt("/cache", CPU_TYPE_ARM64, CPU_SUBTYPE_ARM64E);

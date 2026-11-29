@@ -253,6 +253,7 @@ struct EnvironmentVariables {
                             //  DYLD_SHARED_CACHE_DIR           ==> sSharedCacheOverrideDir
                             //  DYLD_SHARED_CACHE_SPLIT_DIR     ==> sSharedCacheSplitDir (Darling only)
                             //  DYLD_SHARED_CACHE_SPLIT_POLICY  ==> sSharedCacheSplitPolicy (Darling only)
+                            //  DYLD_SHARED_CACHE_SPLIT_LAZY    ==> sSharedCacheSplitLazy (Darling only)
 							//	DYLD_ROOT_PATH					==> gLinkContext.rootPaths
 							//	DYLD_IMAGE_SUFFIX				==> gLinkContext.imageSuffix
 							//	DYLD_PRINT_OPTS					==> gLinkContext.verboseOpts
@@ -325,6 +326,7 @@ static const char*					sSharedCacheOverrideDir;
 #ifdef DARLING
 static const char*					sSharedCacheSplitDir;	// DYLD_SHARED_CACHE_SPLIT_DIR, null when not set
 static const char*					sSharedCacheSplitPolicy;	// DYLD_SHARED_CACHE_SPLIT_POLICY, null when not set
+static bool							sSharedCacheSplitLazy;	// DYLD_SHARED_CACHE_SPLIT_LAZY=1: slide each cache image when it is instantiated
 #endif
        bool							gSharedCacheOverridden = false;
 ImageLoader::LinkContext			gLinkContext;
@@ -2389,6 +2391,14 @@ void processDyldEnvironmentVariable(const char* key, const char* value, const ch
 	else if ( (strcmp(key, "DYLD_SHARED_CACHE_SPLIT_POLICY") == 0) && gLinkContext.allowEnvVarsSharedCache && gLinkContext.allowEnvVarsPath ) {
 		sSharedCacheSplitPolicy = value;
 	}
+	// Experimental: unsafe for libobjc, libswiftPrespecialized and libramrod and for a dependency overridden from disk
+	// (tests/README-cache-closure-scan.md), whose pointers leave the loaded closure.
+	else if ( (strcmp(key, "DYLD_SHARED_CACHE_SPLIT_LAZY") == 0) && gLinkContext.allowEnvVarsSharedCache && gLinkContext.allowEnvVarsPath ) {
+		if ( (strcmp(value, "1") == 0) || (strcmp(value, "0") == 0) || (value[0] == '\0') )
+			sSharedCacheSplitLazy = (strcmp(value, "1") == 0);
+		else
+			dyld::warn("unknown option to DYLD_SHARED_CACHE_SPLIT_LAZY. Valid options are: 0, 1\n");
+	}
 #endif
 	else if ( strcmp(key, "DYLD_USE_CLOSURES") == 0 ) {
 		// Handled elsewhere
@@ -3872,6 +3882,10 @@ static ImageLoader* loadPhase5load(const char* path, const char* orgPath, const 
 			if ( !cacheDylibMH->loadableIntoProcess((dyld3::Platform)gProcessInfo->platform, path) )
 				throwf("mach-o, but not built for platform %s", dyld3::MachOFile::platformName((dyld3::Platform)gProcessInfo->platform));
 
+#ifdef DARLING
+			if ( const char* slideError = dyld3::slideSplitCacheImagePages(sSharedCacheLoadInfo, shareCacheResults.mhInCache) )
+				halt(mkstringf("could not slide split dyld cache image '%s': %s\n", shareCacheResults.pathInCache, slideError));
+#endif
 			ImageLoader* imageLoader = ImageLoaderMachO::instantiateFromCache((macho_header*)cacheDylibMH, shareCacheResults.pathInCache, shareCacheResults.slideInCache, statBuf, gLinkContext);
 			return checkandAddImage(imageLoader, context);
 		}
@@ -4525,7 +4539,8 @@ static bool mapSplitSharedCache(const macho_header* mainExecutableMH)
 		}
 	}
 	dyld3::SplitCacheMapStats stats;
-	if ( !dyld3::mapSplitCachePrivate(path, gLinkContext.verboseMapping, &sSharedCacheLoadInfo, &stats) )
+	if ( !dyld3::mapSplitCachePrivate(path, gLinkContext.verboseMapping, &sSharedCacheLoadInfo, &stats, dyld3::kSplitCacheAuthSign,
+									  sSharedCacheSplitLazy ? dyld3::kSplitCacheSlideLazy : dyld3::kSplitCacheSlideEager) )
 		halt(mkstringf("could not map the split dyld cache '%s': %s\n", basename(path), sSharedCacheLoadInfo.errorMessage ? sSharedCacheLoadInfo.errorMessage : "no reason given"));
 	installSharedCacheGlobalState(true);
 	if ( gLinkContext.verboseMapping ) {
