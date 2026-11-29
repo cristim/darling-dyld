@@ -1296,94 +1296,113 @@ static bool splitTarget(const dyld_cache_slide_info5& header, uint64_t runtimeOf
     }
     return true;
 }
-
-// Rebases the entries of one mapping's slide info in place (slide 0): plain ones become pointers, authenticated
-// ones are signed (or left, per the policy). Any structural doubt is an error: nothing here is allowed to
-// write outside the page its chain started in.
-static bool rebaseSlideInfoV5(uint8_t* mappingContent, uint64_t mappingSize,
-                              uint64_t sharedRegionStart, uint64_t sharedRegionSize,
-                              const uint8_t* slideInfo, uint64_t slideInfoSize,
-                              SplitAuthPolicy* policy, SplitCacheMapStats* stats, const char** error)
+// Validated against size >= sizeof(header), version == 5, power-of-two page_size in [8, 65536] and page_starts
+// fitting inside both the slide info blob and the mapping.
+static bool validateSlideInfoV5Header(const uint8_t* slideInfo, uint64_t slideInfoSize, uint64_t mappingSize,
+                                      dyld_cache_slide_info5* header, const char** error)
 {
     if ( slideInfoSize < sizeof(dyld_cache_slide_info5) ) {
         *error = "split cache slide info is truncated";
         return false;
     }
-    dyld_cache_slide_info5 header;
-    memcpy(&header, slideInfo, sizeof(header));
-    if ( header.version != 5 ) {
+    memcpy(header, slideInfo, sizeof(*header));
+    if ( header->version != 5 ) {
         *error = "split cache slide info has an unknown version";
         return false;
     }
-    const uint64_t pageSize = header.page_size;
+    const uint64_t pageSize = header->page_size;
     if ( (pageSize < sizeof(uint64_t)) || ((pageSize & (pageSize - 1)) != 0) || (pageSize > UINT16_MAX + 1ULL) ) {
         *error = "split cache slide info has an invalid page size";
         return false;
     }
-    if ( header.page_starts_count > (slideInfoSize - sizeof(header)) / sizeof(uint16_t) ) {
+    if ( header->page_starts_count > (slideInfoSize - sizeof(*header)) / sizeof(uint16_t) ) {
         *error = "split cache slide info page_starts exceed the slide info";
         return false;
     }
-    if ( header.page_starts_count > mappingSize / pageSize ) {
+    if ( header->page_starts_count > mappingSize / pageSize ) {
         *error = "split cache slide info covers more pages than its mapping";
         return false;
     }
-    const uint8_t* pageStarts = slideInfo + sizeof(header);
-    for (uint32_t page = 0; page != header.page_starts_count; ++page) {
-        uint16_t start;
-        memcpy(&start, pageStarts + page * sizeof(uint16_t), sizeof(start));
-        if ( start == DYLD_CACHE_SLIDE_V5_PAGE_ATTR_NO_REBASE )
-            continue;
-        if ( (start & 7) != 0 ) {
-            *error = "split cache slide info chain start is misaligned";
-            return false;
-        }
-        if ( start > pageSize - sizeof(uint64_t) ) {
-            *error = "split cache slide info chain starts outside its page";
-            return false;
-        }
-        uint8_t* pageContent = mappingContent + (uint64_t)page * pageSize;
-        uint64_t offset = start;
-        for (;;) {
-            uint64_t* location = (uint64_t*)(pageContent + offset);
-            dyld_cache_slide_pointer5 pointer;
-            pointer.raw = *location;
-            uint64_t target;
-            if ( pointer.auth.auth ) {
-                if ( policy->mode == kSplitCacheAuthLeaveAlone ) {
-                    ++stats->authLeftAlone;
-                }
-                else {
-                    if ( !policy->verified ) {
-                        if ( (*error = splitCachePointerAuthError()) != nullptr )
-                            return false;
-                        policy->verified = true;
-                    }
-                    if ( !splitTarget(header, pointer.auth.runtimeOffset, sharedRegionStart, sharedRegionSize, &target, error) )
-                        return false;
-                    // Slide info key bit: 0 = IA, 1 = DA; signPointer() numbers the keys IA, IB, DA, DB.
-                    *location = MachOLoaded::ChainedFixupPointerOnDisk::Arm64e::signPointer(target, location, pointer.auth.addrDiv,
-                                    (uint16_t)pointer.auth.diversity, pointer.auth.keyIsData ? 2 : 0);
-                    ++stats->authSigned;
-                }
+    return true;
+}
+static bool rebaseSlideInfoV5Page(uint8_t* mappingContent, uint32_t page, const dyld_cache_slide_info5& header,
+                                  const uint8_t* pageStarts, uint64_t sharedRegionStart, uint64_t sharedRegionSize,
+                                  uint8_t* processedBitmap, SplitAuthPolicy* policy, SplitCacheMapStats* stats,
+                                  const char** error)
+{
+    if ( page >= header.page_starts_count ) { *error = "split cache slide info page index is out of range"; return false; }
+    const uint8_t bit = (uint8_t)(1u << (page & 7));
+    uint16_t start;
+    memcpy(&start, pageStarts + (uint64_t)page * sizeof(uint16_t), sizeof(start));
+    if ( start == DYLD_CACHE_SLIDE_V5_PAGE_ATTR_NO_REBASE )
+        return true;
+    const uint64_t pageSize = header.page_size;
+    if ( (start & 7) != 0 ) {
+        *error = "split cache slide info chain start is misaligned";
+        return false;
+    }
+    if ( start > pageSize - sizeof(uint64_t) ) {
+        *error = "split cache slide info chain starts outside its page";
+        return false;
+    }
+    uint8_t* pageContent = mappingContent + (uint64_t)page * pageSize;
+    uint64_t offset = start, plainRebased = 0, authSigned = 0, authLeftAlone = 0;
+    for (;;) {
+        uint64_t* location = (uint64_t*)(pageContent + offset);
+        dyld_cache_slide_pointer5 pointer;
+        pointer.raw = *location;
+        uint64_t target;
+        if ( pointer.auth.auth ) {
+            if ( policy->mode == kSplitCacheAuthLeaveAlone ) {
+                ++authLeftAlone;
             }
             else {
-                if ( !splitTarget(header, pointer.regular.runtimeOffset, sharedRegionStart, sharedRegionSize, &target, error) )
+                if ( !policy->verified ) {
+                    if ( (*error = splitCachePointerAuthError()) != nullptr )
+                        return false;
+                    policy->verified = true;
+                }
+                if ( !splitTarget(header, pointer.auth.runtimeOffset, sharedRegionStart, sharedRegionSize, &target, error) )
                     return false;
-                *location = target | ((uint64_t)pointer.regular.high8 << 56);
-                ++stats->plainRebased;
+                // Slide info key bit: 0 = IA, 1 = DA; signPointer() numbers the keys IA, IB, DA, DB.
+                *location = MachOLoaded::ChainedFixupPointerOnDisk::Arm64e::signPointer(target, location, pointer.auth.addrDiv,
+                                (uint16_t)pointer.auth.diversity, pointer.auth.keyIsData ? 2 : 0);
+                ++authSigned;
             }
-            const uint64_t strides = pointer.regular.next;
-            if ( strides == 0 )
-                break;
-            if ( strides * sizeof(uint64_t) > (pageSize - sizeof(uint64_t)) - offset ) {
-                *error = "split cache slide info chain leaves its page";
-                return false;
-            }
-            offset += strides * sizeof(uint64_t);
         }
+        else {
+            if ( !splitTarget(header, pointer.regular.runtimeOffset, sharedRegionStart, sharedRegionSize, &target, error) )
+                return false;
+            *location = target | ((uint64_t)pointer.regular.high8 << 56);
+            ++plainRebased;
+        }
+        const uint64_t strides = pointer.regular.next;
+        if ( strides == 0 )
+            break;
+        if ( strides * sizeof(uint64_t) > (pageSize - sizeof(uint64_t)) - offset ) {
+            *error = "split cache slide info chain leaves its page";
+            return false;
+        }
+        offset += strides * sizeof(uint64_t);
+    }
+    if ( processedBitmap != nullptr ) processedBitmap[page >> 3] |= bit;
+    if ( stats != nullptr ) {
+        stats->plainRebased += plainRebased; stats->authSigned += authSigned; stats->authLeftAlone += authLeftAlone;
         ++stats->pagesWithChains;
     }
+    return true;
+}
+static bool rebaseSlideInfoV5(uint8_t* mappingContent, uint64_t mappingSize,
+                              uint64_t sharedRegionStart, uint64_t sharedRegionSize,
+                              const uint8_t* slideInfo, uint64_t slideInfoSize,
+                              SplitAuthPolicy* policy, SplitCacheMapStats* stats, const char** error)
+{
+    dyld_cache_slide_info5 header;
+    if ( !validateSlideInfoV5Header(slideInfo, slideInfoSize, mappingSize, &header, error) ) return false;
+    const uint8_t* pageStarts = slideInfo + sizeof(header);
+    for (uint32_t page = 0; page != header.page_starts_count; ++page)
+        if ( !rebaseSlideInfoV5Page(mappingContent, page, header, pageStarts, sharedRegionStart, sharedRegionSize,
+                                    nullptr, policy, stats, error) ) return false;
     return true;
 }
 
@@ -1459,6 +1478,127 @@ static const char* loadSplitFileMappings(int fd, uint64_t fileLength, const dyld
     return nullptr;
 }
 
+static bool splitAddressRangeIsMapped(const SplitMapping* mappings, uint32_t mappingCount, uint64_t address, uint64_t size)
+{
+    for (uint32_t i = 0; i != mappingCount; ++i)
+        if ( cacheRangeContains(mappings[i].info.address, mappings[i].info.size, address, size) ) return true;
+    return false;
+}
+static bool isSplitDataSegmentName(const char* segname)
+{
+    return (strncmp(segname, "__TEXT", 16) != 0) && (strncmp(segname, "__LINKEDIT", 16) != 0) && (strncmp(segname, "__OBJC_RO", 16) != 0);
+}
+static const char* forEachSplitCacheImageDataSegment(const SplitMapping* mappings, uint32_t mappingCount, uint64_t mhAddress,
+                                                     void (^callback)(uint64_t segStart, uint64_t segSize))
+{
+    if ( !splitAddressRangeIsMapped(mappings, mappingCount, mhAddress, sizeof(mach_header_64)) )
+        return "split cache image header lies outside the mapped regions";
+    mach_header_64 mh;
+    memcpy(&mh, (const void*)(uintptr_t)mhAddress, sizeof(mh));
+    if ( mh.magic != MH_MAGIC_64 ) return "split cache image has no 64-bit Mach-O header";
+    if ( (mhAddress > UINT64_MAX - (sizeof(mach_header_64) + mh.sizeofcmds))
+      || !splitAddressRangeIsMapped(mappings, mappingCount, mhAddress + sizeof(mach_header_64), mh.sizeofcmds) )
+        return "split cache image load commands lie outside the mapped regions";
+    const uint8_t* cmds = (const uint8_t*)(uintptr_t)(mhAddress + sizeof(mach_header_64));
+    for (uint32_t c = 0, off = 0; c != mh.ncmds; ++c) {
+        if ( (uint64_t)off + sizeof(load_command) > mh.sizeofcmds ) return "split cache image load command overruns its header";
+        load_command lc;
+        memcpy(&lc, cmds + off, sizeof(lc));
+        if ( (lc.cmdsize < sizeof(load_command)) || ((lc.cmdsize & 3) != 0) || (lc.cmdsize > mh.sizeofcmds - off) )
+            return "split cache image load command has an invalid size";
+        if ( lc.cmd == LC_SEGMENT_64 ) {
+            if ( lc.cmdsize < sizeof(segment_command_64) ) return "split cache image segment command is too small";
+            segment_command_64 seg;
+            memcpy(&seg, cmds + off, sizeof(seg));
+            if ( seg.vmsize > UINT64_MAX - seg.vmaddr ) return "split cache image segment range overflows";
+            if ( (seg.vmsize != 0) && isSplitDataSegmentName(seg.segname) ) callback(seg.vmaddr, seg.vmsize);
+        }
+        off += lc.cmdsize;
+    }
+    return nullptr;
+}
+struct SplitLazyState {
+    bool                    active = false;
+    uint64_t                regionStart = 0, regionSize = 0;
+    SplitAuthPolicy         policy = { kSplitCacheAuthSign, false };
+    uint32_t                mappingCount = 0;
+    SplitMapping            mappings[kSplitMaxMappings];
+    dyld_cache_slide_info5  headers[kSplitMaxMappings] = {};
+    uint8_t*                slideInfos[kSplitMaxMappings] = {};
+    uint8_t*                processedBitmaps[kSplitMaxMappings] = {};
+    ~SplitLazyState() { reset(); }
+    void reset() {
+        for (uint32_t i = 0; i != kSplitMaxMappings; ++i) {
+            ::free(slideInfos[i]); ::free(processedBitmaps[i]);
+            slideInfos[i] = nullptr; processedBitmaps[i] = nullptr;
+        }
+        active = false; mappingCount = 0;
+    }
+    void adoptFrom(SplitLazyState& other) {
+        reset();
+        *this = other;
+        for (uint32_t i = 0; i != kSplitMaxMappings; ++i) {
+            other.slideInfos[i] = nullptr; other.processedBitmaps[i] = nullptr;
+        }
+        other.active = false; other.mappingCount = 0;
+    }
+};
+static SplitLazyState sSplitLazy;
+static bool splitPageRangeForSegment(const dyld_cache_mapping_and_slide_info& info, uint64_t pageSize, uint32_t pageCount,
+                                     uint64_t segStart, uint64_t segSize, uint32_t* firstOut, uint32_t* limitOut)
+{
+    const uint64_t mapEnd = info.address + info.size, segEnd = segStart + segSize;
+    if ( (info.slideInfoFileSize == 0) || (segEnd <= info.address) || (segStart >= mapEnd) ) return false;
+    const uint64_t start = (segStart > info.address) ? segStart : info.address, end = (segEnd < mapEnd) ? segEnd : mapEnd;
+    const uint64_t first = (start - info.address) / pageSize, last = (end - info.address - 1) / pageSize + 1;
+    *firstOut = (uint32_t)first;
+    *limitOut = (last < pageCount) ? (uint32_t)last : pageCount;
+    return *firstOut < *limitOut;
+}
+const char* slideSplitCacheImagePages(const SharedCacheLoadInfo& cache, const mach_header* mh, SplitCacheMapStats* stats)
+{
+    if ( stats != nullptr ) memset(stats, 0, sizeof(*stats));
+    if ( !sSplitLazy.active || (cache.loadAddress != (const DyldSharedCache*)(uintptr_t)sSplitLazy.regionStart) ) return nullptr;
+    if ( mh == nullptr ) return "split cache image header is null";
+    __block const char* slideError = nullptr;
+    const char* walkError = forEachSplitCacheImageDataSegment(sSplitLazy.mappings, sSplitLazy.mappingCount,
+                                                              (uint64_t)(uintptr_t)mh, ^(uint64_t segStart, uint64_t segSize) {
+        for (uint32_t i = 0; (slideError == nullptr) && (i != sSplitLazy.mappingCount); ++i) {
+            const dyld_cache_mapping_and_slide_info& info = sSplitLazy.mappings[i].info;
+            const dyld_cache_slide_info5& header = sSplitLazy.headers[i];
+            uint32_t page = 0, limit = 0;
+            if ( !splitPageRangeForSegment(info, header.page_size, header.page_starts_count, segStart, segSize, &page, &limit) ) continue;
+            const uint64_t pageSize = header.page_size;
+            const uint8_t* pageStarts = sSplitLazy.slideInfos[i] + sizeof(header);
+            uint8_t* bitmap = sSplitLazy.processedBitmaps[i];
+            uint8_t* mappingContent = (uint8_t*)(uintptr_t)info.address;
+            const bool runtimeWritable = ((info.initProt & VM_PROT_WRITE) != 0)
+                                      || (((info.flags & DYLD_CACHE_MAPPING_CONST_DATA) != 0) && !gEnableSharedCacheDataConst);
+            const int restoreProt = runtimeWritable ? (PROT_READ | PROT_WRITE) : mmapProtection(info.initProt);
+            auto isSkipPage = [&](uint32_t p) {
+                uint16_t s; memcpy(&s, pageStarts + (uint64_t)p * sizeof(uint16_t), sizeof(s));
+                return ((bitmap[p >> 3] & (1u << (p & 7))) != 0) || (s == DYLD_CACHE_SLIDE_V5_PAGE_ATTR_NO_REBASE);
+            };
+            while ( (slideError == nullptr) && (page < limit) ) {
+                if ( isSkipPage(page) ) { ++page; continue; }
+                const uint32_t runStart = page;
+                while ( (page < limit) && !isSkipPage(page) ) ++page;
+                void* runAddr = mappingContent + (uint64_t)runStart * pageSize;
+                const size_t runBytes = (size_t)(page - runStart) * (size_t)pageSize;
+                if ( !runtimeWritable && (::mprotect(runAddr, runBytes, PROT_READ | PROT_WRITE) != 0) ) {
+                    slideError = "could not make split cache page writable for lazy rebasing"; break;
+                }
+                for (uint32_t p = runStart; p != page; ++p)
+                    if ( !rebaseSlideInfoV5Page(mappingContent, p, header, pageStarts, sSplitLazy.regionStart,
+                                                sSplitLazy.regionSize, bitmap, &sSplitLazy.policy, stats, &slideError) ) break;
+                if ( !runtimeWritable && (::mprotect(runAddr, runBytes, restoreProt) != 0) && (slideError == nullptr) )
+                    slideError = "could not restore split cache page protections after lazy rebasing";
+            }
+        }
+    });
+    return (walkError != nullptr) ? walkError : slideError;
+}
+
 // Deferred on purpose, not oversights:
 // - No translateDarlingCacheTSD pass (it scans whole mappings and its veneers reach 128 MB of 3.7 GB): the TSD reads of a split
 //   cache are translated per image by translateSplitCacheTSD() from a sidecar table.
@@ -1469,8 +1609,11 @@ static const char* loadSplitFileMappings(int fd, uint64_t fileLength, const dyld
 // - authMode defaults to signing, the production behaviour; kSplitCacheAuthLeaveAlone (and authLeftAlone) exist for
 //   host tests on machines without PAC and for no other caller.
 bool mapSplitCachePrivate(const char* mainCachePath, bool verbose, SharedCacheLoadInfo* results, SplitCacheMapStats* stats,
-                          SplitCacheAuthMode authMode)
+                          SplitCacheAuthMode authMode, SplitCacheSlideMode slideMode)
 {
+    SplitCacheMapStats localStats = {};
+    if ( stats == nullptr )
+        stats = &localStats;
     memset(stats, 0, sizeof(*stats));
     results->loadAddress = nullptr;
     results->slide = 0;
@@ -1578,29 +1721,90 @@ bool mapSplitCachePrivate(const char* mainCachePath, bool verbose, SharedCacheLo
         }
     }
 
-    for (uint32_t i = 0; i != mappingCount; ++i) {
-        const dyld_cache_mapping_and_slide_info& info = mappings[i].info;
-        if ( info.slideInfoFileSize == 0 )
-            continue;
-        uint8_t* slideInfo = (uint8_t*)::malloc((size_t)info.slideInfoFileSize);
-        bool ok = (slideInfo != nullptr) && preadAll(files.fds[mappings[i].file], info.slideInfoFileOffset, slideInfo, (size_t)info.slideInfoFileSize);
-        if ( !ok ) {
+    if ( slideMode != kSplitCacheSlideLazy ) {
+        for (uint32_t i = 0; i != mappingCount; ++i) {
+            const dyld_cache_mapping_and_slide_info& info = mappings[i].info;
+            if ( info.slideInfoFileSize == 0 )
+                continue;
+            uint8_t* slideInfo = (uint8_t*)::malloc((size_t)info.slideInfoFileSize);
+            bool ok = (slideInfo != nullptr) && preadAll(files.fds[mappings[i].file], info.slideInfoFileOffset, slideInfo, (size_t)info.slideInfoFileSize);
+            if ( !ok ) {
+                ::free(slideInfo);
+                results->errorMessage = "split cache slide info unreadable";
+                return false;
+            }
+            // The file mapping is private, so writing to it copies pages on demand and never touches the file.
+            void* content = (void*)(uintptr_t)info.address;
+            ok = (::mprotect(content, (size_t)info.size, PROT_READ | PROT_WRITE) == 0);
+            if ( ok )
+                ok = rebaseSlideInfoV5((uint8_t*)content, info.size, regionStart, regionSize, slideInfo, info.slideInfoFileSize, &policy, stats, &error);
+            else
+                error = "could not make split cache data writable for rebasing";
             ::free(slideInfo);
-            results->errorMessage = "split cache slide info unreadable";
-            return false;
+            if ( !ok ) {
+                results->errorMessage = error;
+                return false;
+            }
         }
-        // The file mapping is private, so writing to it copies pages on demand and never touches the file.
-        void* content = (void*)(uintptr_t)info.address;
-        ok = (::mprotect(content, (size_t)info.size, PROT_READ | PROT_WRITE) == 0);
-        if ( ok )
-            ok = rebaseSlideInfoV5((uint8_t*)content, info.size, regionStart, regionSize, slideInfo, info.slideInfoFileSize, &policy, stats, &error);
-        else
-            error = "could not make split cache data writable for rebasing";
-        ::free(slideInfo);
-        if ( !ok ) {
-            results->errorMessage = error;
-            return false;
+    }
+    SplitLazyState nextLazy;
+    if ( slideMode == kSplitCacheSlideLazy ) {
+        nextLazy.active = true; nextLazy.regionStart = regionStart; nextLazy.regionSize = regionSize;
+        nextLazy.mappingCount = mappingCount;
+        // The first authenticated slot would otherwise report a PAC-less host from inside a dlopen.
+        if ( (policy.mode != kSplitCacheAuthLeaveAlone) && ((error = splitCachePointerAuthError()) != nullptr) ) { results->errorMessage = error; return false; }
+        policy.verified = true;
+        memcpy(nextLazy.mappings, mappings, mappingCount * sizeof(SplitMapping));
+        uint8_t* imageOwnedBitmaps[kSplitMaxMappings] = {};
+        const uint64_t hostPageSize = (uint64_t)getpagesize();
+        for (uint32_t i = 0; (error == nullptr) && (i != mappingCount); ++i) {
+            const dyld_cache_mapping_and_slide_info& info = mappings[i].info;
+            if ( info.slideInfoFileSize == 0 ) continue;
+            nextLazy.slideInfos[i] = (uint8_t*)::malloc((size_t)info.slideInfoFileSize);
+            if ( (nextLazy.slideInfos[i] == nullptr)
+              || !preadAll(files.fds[mappings[i].file], info.slideInfoFileOffset, nextLazy.slideInfos[i], (size_t)info.slideInfoFileSize) ) {
+                error = "split cache slide info unreadable"; break;
+            }
+            if ( !validateSlideInfoV5Header(nextLazy.slideInfos[i], info.slideInfoFileSize, info.size, &nextLazy.headers[i], &error) ) break;
+            if ( hostPageSize > nextLazy.headers[i].page_size ) {
+                error = "split cache lazy slide requires a host page size no larger than the slide page size"; break;
+            }
+            const size_t bitmapBytes = (size_t)(((uint64_t)nextLazy.headers[i].page_starts_count + 7) / 8);
+            nextLazy.processedBitmaps[i] = (uint8_t*)::calloc(bitmapBytes ? bitmapBytes : 1, 1);
+            imageOwnedBitmaps[i] = (uint8_t*)::calloc(bitmapBytes ? bitmapBytes : 1, 1);
+            if ( (nextLazy.processedBitmaps[i] == nullptr) || (imageOwnedBitmaps[i] == nullptr) )
+                error = "out of memory allocating split cache lazy slide bitmaps";
         }
+        const dyld_cache_image_info* images = (const dyld_cache_image_info*)(uintptr_t)(regionStart + mainHeader.imagesOffsetSplit);
+        for (uint32_t img = 0; (error == nullptr) && (img != mainHeader.imagesCountSplit); ++img) {
+            uint8_t* const* ownedPtr = imageOwnedBitmaps;
+            const SplitLazyState* lazyPtr = &nextLazy;
+            error = forEachSplitCacheImageDataSegment(mappings, mappingCount, images[img].address, ^(uint64_t segStart, uint64_t segSize) {
+                for (uint32_t m = 0; m != mappingCount; ++m) {
+                    uint32_t first = 0, limit = 0;
+                    if ( splitPageRangeForSegment(lazyPtr->mappings[m].info, lazyPtr->headers[m].page_size,
+                                                  lazyPtr->headers[m].page_starts_count, segStart, segSize, &first, &limit) )
+                        for (uint32_t p = first; p < limit; ++p) ownedPtr[m][p >> 3] |= (uint8_t)(1u << (p & 7));
+                }
+            });
+        }
+        for (uint32_t i = 0; (error == nullptr) && (i != mappingCount); ++i) {
+            const dyld_cache_mapping_and_slide_info& info = mappings[i].info;
+            if ( info.slideInfoFileSize == 0 ) continue;
+            void* content = (void*)(uintptr_t)info.address;
+            if ( ::mprotect(content, (size_t)info.size, PROT_READ | PROT_WRITE) != 0 ) {
+                error = "could not make split cache data writable for rebasing"; break;
+            }
+            const dyld_cache_slide_info5& header = nextLazy.headers[i];
+            const uint8_t* pageStarts = nextLazy.slideInfos[i] + sizeof(header);
+            for (uint32_t page = 0; page != header.page_starts_count; ++page)
+                if ( ((imageOwnedBitmaps[i][page >> 3] & (1u << (page & 7))) == 0)
+                  && !rebaseSlideInfoV5Page((uint8_t*)content, page, header, pageStarts, regionStart, regionSize,
+                                            nextLazy.processedBitmaps[i], &policy, stats, &error) ) break;
+        }
+        for (uint32_t i = 0; i != mappingCount; ++i) ::free(imageOwnedBitmaps[i]);
+        if ( error != nullptr ) { results->errorMessage = error; return false; }
+        nextLazy.policy = policy;
     }
 
     for (uint32_t i = 0; i != mappingCount; ++i) {
@@ -1622,6 +1826,7 @@ bool mapSplitCachePrivate(const char* mainCachePath, bool verbose, SharedCacheLo
                   (fileName != nullptr) ? fileName + 1 : results->path, mappingCount, files.count, (unsigned long long)stats->plainRebased,
                   (unsigned long long)stats->authSigned, (unsigned long long)stats->authLeftAlone);
     }
+    sSplitLazy.adoptFrom(nextLazy);
     reservation.keep();
     return true;
 }

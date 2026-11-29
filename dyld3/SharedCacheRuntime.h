@@ -74,11 +74,22 @@ struct SplitCacheMapStats {
     uint64_t    authLeftAlone;      // authenticated pointers, still in their on-disk form
 };
 
+// Whether mapSplitCachePrivate() rebases all chain pages eagerly or only the global pages outside any image.
+enum SplitCacheSlideMode {
+    kSplitCacheSlideEager,
+    kSplitCacheSlideLazy,
+};
+
 // Maps a split cache (the main file at mainCachePath plus the sub-cache files its header lists, found by
 // appending each suffix to that path) privately at its preferred address. dyld calls it only when
 // DYLD_SHARED_CACHE_SPLIT_DIR is set.
 bool mapSplitCachePrivate(const char* mainCachePath, bool verbose, SharedCacheLoadInfo* results, SplitCacheMapStats* stats,
-                          SplitCacheAuthMode authMode = kSplitCacheAuthSign);
+                          SplitCacheAuthMode authMode = kSplitCacheAuthSign, SplitCacheSlideMode slideMode = kSplitCacheSlideEager);
+
+// In kSplitCacheSlideLazy mode, rebases and signs any unclaimed chain pages overlapping mh's data segments.
+// nullptr on success (or when lazy mode is not active for cache), else why not (fatal: pages may be half rebased).
+// The caller holds the loader lock and is outside any DATA_CONST writer scope: this restores each mapping's own protection.
+const char* slideSplitCacheImagePages(const SharedCacheLoadInfo& cache, const mach_header* mh, SplitCacheMapStats* stats = nullptr);
 
 // The architecture part of the split cache's main file name for a main executable (dyld_shared_cache_<name>), or
 // nullptr when no cache exists for it. Subtype flag bits are ignored. x86_64 has a name but no split mapper.

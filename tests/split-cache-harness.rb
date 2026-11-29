@@ -19,10 +19,6 @@ module SplitCacheHarness
   # forEachSection gives the accessor. cachedDylibsImageArray is null by construction: a split cache
   # has no image array and reaching it is a test failure.
   OBJC_TYPES = <<~'CPP'.strip
-    struct mach_header_64 { uint32_t magic, cputype, cpusubtype, filetype, ncmds, sizeofcmds, flags, reserved; };
-    struct load_command { uint32_t cmd, cmdsize; };
-    struct segment_command_64 { uint32_t cmd, cmdsize; char segname[16]; uint64_t vmaddr, vmsize, fileoff, filesize; uint32_t maxprot, initprot, nsects, flags; };
-    struct section_64 { char sectname[16], segname[16]; uint64_t addr, size; uint32_t offset, align, reloff, nreloc, flags, reserved1, reserved2, reserved3; };
     namespace dyld3 { namespace closure {
       struct Image { uint32_t cacheOffset() const { return 0; } };
       struct ImageArray { const Image *imageForNum(uint32_t) const { return nullptr; } };
@@ -90,7 +86,9 @@ module SplitCacheHarness
     split_code = runtime[/^static const uint32_t kSplitMaxFileMappings.*?^bool mapSplitCachePrivate\(.*?^\}/m] or abort 'split mapper missing'
     stats_struct = (runtime_h[/enum SplitCacheAuthMode \{.*?^\};/m] or abort 'auth mode enum missing') + "\n" +
                    (runtime_h[/struct SplitCacheMapStats \{.*?^\};/m] or abort 'stats struct missing') + "\n" +
-                   (runtime_h[/^bool mapSplitCachePrivate\(.*?;/m] or abort 'mapper declaration missing')
+                   (runtime_h[/enum SplitCacheSlideMode \{.*?^\};/m] or abort 'slide mode enum missing') + "\n" +
+                   (runtime_h[/^bool mapSplitCachePrivate\(.*?;/m] or abort 'mapper declaration missing') + "\n" +
+                   (runtime_h[/^const char\* slideSplitCacheImagePages\(.*?;/m] or abort 'lazy slide declaration missing')
     image_funcs = %w[imageTable isSplitCache forEachRegion forEachImage getIndexedImageEntry getIndexedImagePath
                      findMachHeaderImageIndex hasImagePath mappedSize unslidLoadAddress].map do |name|
       cache_src[/^[^\n]*\bDyldSharedCache::#{name}\(.*?^\}/m] or abort "#{name} missing"
@@ -144,6 +142,12 @@ module SplitCacheHarness
                  void _Block_object_assign(void*, const void*, const int) {}
                  void _Block_object_dispose(const void*, const int) {} }
     struct mach_header { uint32_t magic, cputype, cpusubtype, filetype, ncmds, sizeofcmds, flags; };
+    struct mach_header_64 { uint32_t magic, cputype, cpusubtype, filetype, ncmds, sizeofcmds, flags, reserved; };
+    struct load_command { uint32_t cmd, cmdsize; };
+    struct segment_command_64 { uint32_t cmd, cmdsize; char segname[16]; uint64_t vmaddr, vmsize, fileoff, filesize; uint32_t maxprot, initprot, nsects, flags; };
+    struct section_64 { char sectname[16], segname[16]; uint64_t addr, size; uint32_t offset, align, reloff, nreloc, flags, reserved1, reserved2, reserved3; };
+    #define MH_MAGIC_64 0xfeedfacfu
+    #define LC_SEGMENT_64 0x19u
     struct Diagnostics {};
     namespace dyld3 {
       #{real_trie ? REAL_TRIE : NO_TRIE}
