@@ -24,7 +24,7 @@ No instruction is read and no cache bytes are printed or stored.
 | owned by no image (coalesced GOT and similar) / by one image / by two or more | 221 / 17,042 / 6,000 |
 | chain pages overlapping a TEXT, LINKEDIT or OBJC_RO segment | 0 |
 | Chain slots (authenticated) | 26,905,776 (9,662,753) |
-| Slots in pages owned by no image (the global pass) | 457,863 (99,005 point into some image's chain page) |
+| Slots whose own address is in no image segment (the global pass; as many as the patch info lists GOT slots, 5,507 of those in 6 image-owned pages, see the end) | 457,863 (99,005 point into some image's chain page) |
 | Image-owned slots: self | 19,165,567 |
 | in the source's closure | 6,949,888 |
 | outside every image | 3,950 |
@@ -35,7 +35,7 @@ No instruction is read and no cache bytes are printed or stored.
 | libSystem closure (incl. weak, upward, re-export): images / chain pages | 597 / 6,323 |
 
 The slot rows add up: 19,165,567 + 6,949,888 + 3,950 + 276,910 + 730 + 50,868 = 26,447,913 image-owned slots, plus
-457,863 in global pages = 26,905,776.
+457,863 outside every image segment = 26,905,776.
 
 All 50,868 hazard slots come from three images: `libobjc.A.dylib` (45,873 slots, all in `__OBJC_RW`, pointing at
 `__objc_const` over 3,898 distinct pages of 1,269 images), `libswiftPrespecialized.dylib` (4,993 slots over 447 pages of
@@ -56,3 +56,13 @@ dependencies: a weakly linked image that is missing at run time would not rebase
 
 Not covered: reads of other images' data through `dlsym` results or the ObjC runtime's own tables at run time. The
 scan only sees pointers that are already in the cache. Dependencies are matched by exact install name.
+
+## Lazy slide on the real cache
+
+`tests/real-cache-lazy-check.rb` (opt-in, `DYLD_REAL_CACHE_DIR`) maps the cache with the lazy mapper and checks it against
+an independent read of the files. At map time 227 pages are processed: the 221 global pages and 6 image-owned pages
+(libobjc, libdyld, ANECompiler, HomeDataModel) that hold 5,507 of the 457,863 GOT slots of the patch info. The GOT override
+writes those slots whoever owns the page, and rebasing a page after such a write would read the written pointer as a chain
+entry, so the lazy mapper slides them at map time. Sliding libz then processes its 2 pages, sliding the 597 images of the
+libSystem closure processes the 6,317 of its 6,323 pages not done yet, every other chain page still equals its file, and the
+6,546 processed pages equal the eager mapper's result byte for byte.
