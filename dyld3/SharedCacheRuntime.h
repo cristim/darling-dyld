@@ -74,7 +74,9 @@ struct SplitCacheMapStats {
     uint64_t    authLeftAlone;      // authenticated pointers, still in their on-disk form
 };
 
-// Whether mapSplitCachePrivate() rebases all chain pages eagerly or only the global pages outside any image.
+// Whether mapSplitCachePrivate() rebases all chain pages eagerly or only the global pages outside any image and the
+// pages holding a GOT slot of the patch info (the GOT override writes those whoever owns them). A lazy mapping of a
+// cache whose patch info is malformed fails at map time, where an eager one fails when the override reaches the exporter.
 enum SplitCacheSlideMode {
     kSplitCacheSlideEager,
     kSplitCacheSlideLazy,

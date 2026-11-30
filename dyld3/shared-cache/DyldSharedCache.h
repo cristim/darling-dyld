@@ -506,6 +506,9 @@ public:
     // writable, each around its writes. Not thread safe: the caller holds dyld's lock. Returns nullptr or why it stopped.
     const char* overridePatchGotSlots(uint32_t imageIndex, bool (^resolve)(const char* symbol, uint64_t* address),
                                       DataConstLogFunc logFunc, PatchOverrideStats* stats) const;
+    // Calls handler with the unslid address of every GOT slot of every exporter, which is every slot the override can
+    // write, after checking each exporter's slices. Returns nullptr or why it stopped.
+    const char* forEachPatchGotSlotAddress(void (^handler)(uint64_t unslidAddress)) const;
 #endif
 
 #if !(BUILDING_LIBDYLD || BUILDING_DYLD)

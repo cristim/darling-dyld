@@ -1788,6 +1788,21 @@ bool mapSplitCachePrivate(const char* mainCachePath, bool verbose, SharedCacheLo
                 }
             });
         }
+        // The GOT override writes slots of the patch info into pages whoever owns them, and rebasing a page after such a write
+        // would read the written pointer as a chain entry: those pages are slid now, like the pages no image owns.
+        const DyldSharedCache* mappedCache = (const DyldSharedCache*)(uintptr_t)regionStart;
+        if ( (error == nullptr) && mappedCache->hasPatchInfoV4() ) {
+            uint8_t* const* ownedPtr = imageOwnedBitmaps;
+            const SplitLazyState* lazyPtr = &nextLazy;
+            error = mappedCache->forEachPatchGotSlotAddress(^(uint64_t slot) {
+                for (uint32_t m = 0; m != mappingCount; ++m) {
+                    uint32_t first = 0, limit = 0;
+                    if ( splitPageRangeForSegment(lazyPtr->mappings[m].info, lazyPtr->headers[m].page_size,
+                                                  lazyPtr->headers[m].page_starts_count, slot, sizeof(uint64_t), &first, &limit) )
+                        for (uint32_t p = first; p < limit; ++p) ownedPtr[m][p >> 3] &= (uint8_t)~(1u << (p & 7));
+                }
+            });
+        }
         for (uint32_t i = 0; (error == nullptr) && (i != mappingCount); ++i) {
             const dyld_cache_mapping_and_slide_info& info = mappings[i].info;
             if ( info.slideInfoFileSize == 0 ) continue;

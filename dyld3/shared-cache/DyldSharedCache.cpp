@@ -1448,6 +1448,27 @@ const char* DyldSharedCache::overridePatchGotSlots(uint32_t imageIndex, bool (^r
     sPatchedExporters[imageIndex / 64] |= 1ULL << (imageIndex % 64);
     return nullptr;
 }
+const char* DyldSharedCache::forEachPatchGotSlotAddress(void (^handler)(uint64_t unslidAddress)) const
+{
+    PatchMappings maps;
+    PatchTablesV4 t;
+    if ( !patchMappings(this, &maps) )
+        return kPatchErrNotMapped;
+    if ( const char* error = openPatchTablesV4(this, maps, &t) )
+        return error;
+    for (uint32_t image = 0; image != t.imageCount; ++image) {
+        PatchCursors cursors(UINT64_MAX);
+        if ( const char* error = checkPatchExporterV4(t, maps, image, false, &cursors) )
+            return error;
+        const dyld_cache_image_got_clients_v4& g = t.gotClients[image];
+        for (uint64_t i = g.exportsStartIndex; i != (uint64_t)g.exportsStartIndex + g.exportsCount; ++i) {
+            const dyld_cache_got_client_export_v4& e = t.gotExports[i];
+            for (uint64_t k = e.locationsStartIndex; k != (uint64_t)e.locationsStartIndex + e.locationsCount; ++k)
+                handler(t.unslidBase + (((uint64_t)t.gotLocations[k].cacheOffsetHi << 32) | t.gotLocations[k].cacheOffsetLo));
+        }
+    }
+    return nullptr;
+}
 // ---- end of the patch info reader and override ----
 #endif
 

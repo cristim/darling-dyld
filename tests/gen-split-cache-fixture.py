@@ -4,7 +4,7 @@
 Usage: python3 -I tests/gen-split-cache-fixture.py OUTDIR [--base 0x180000000] [--variant NAME]
 
 Writes OUTDIR/cache (main), OUTDIR/cache.01 (text), OUTDIR/cache.02.dylddata (data with slide info v5)
-and OUTDIR/manifest.txt, which holds the values the tests expect. The variants "patch" and "patch_high" (the same with the GOT above 4 GiB) add a fourth file,
+and OUTDIR/manifest.txt, which holds the values the tests expect. The variants "patch", "patch_high" (the same with the GOT above 4 GiB) and "patch_owned" (the last image owns the GOT page) add a fourth file,
 cache.03.patch: three more images, a coalesced GOT mapping (DATA_CONST, read-only) and a version-4 patch info. The offsets below are written
 independently of dyld_cache_format.h so that the header's static_asserts are checked against them.
 """
@@ -35,7 +35,7 @@ VARIANTS = [
     "sub_first_mapping_offset", "bad_alignment", "sub_bad_magic", "sub_bad_platform", "sub_wx_prot", "sub_bad_prot_bits",
     "main_wx", "slide_outside_file", "sub_outside_region", "chain_start_unaligned", "main_count_mismatch", "page_starts_range",
     "page_starts_truncated", "chain_leaves_page", "chain_start_outside", "unknown_slide_version",
-    "target_outside_region", "bad_page_size", "auth_target_outside_region", "no_auth", "patch", "patch_high",
+    "target_outside_region", "bad_page_size", "auth_target_outside_region", "no_auth", "patch", "patch_high", "patch_owned",
     "objc", "objc_no_ro", "objc_no_ptrs", "objc_short_ro", "objc_mid_ro", "objc_edge_ro",
 ]
 
@@ -115,7 +115,7 @@ GOT_SLOT_OFF = 0x40         # slot i of the GOT page is at GOT_SLOT_OFF + 8 * i
 CONTROL_OFFS = (0x200, 0x208)   # chain entries in the GOT mapping that the patch info does not list
 
 
-def build_patch(base, value_add, rt, image0_addr, image0_path, patch_vm):
+def build_patch(base, value_add, rt, image0_addr, image0_path, patch_vm, owned=False):
     """The extra sub-cache file plus what the main file and the manifest need. Layout written independently of the C header."""
     text_addr = base + patch_vm
     got_addr = text_addr + 4 * PAGE
@@ -244,6 +244,9 @@ def build_patch(base, value_add, rt, image0_addr, image0_path, patch_vm):
     text[:HEADER_SIZE] = h
     for i in range(1, 4):   # a bare mach_header_64 per image: magic, arm64, dylib
         struct.pack_into("<IIIIIIII", text, i * PAGE, 0xFEEDFACF, 0x0100000C, 0x80000002, 6, 0, 0, 0, 0)
+    if owned:   # variant patch_owned: the last image owns the GOT page that holds every listed slot, with a __DATA segment
+        struct.pack_into("<IIIIIIII", text, 3 * PAGE, 0xFEEDFACF, 0x0100000C, 0x80000002, 6, 1, 72, 0, 0)
+        struct.pack_into("<II16sQQQQIIII", text, 3 * PAGE + 32, 0x19, 72, b"__DATA", got_addr, PAGE, 0, 0, 3, 3, 0, 0)
     slide_off = 10 * PAGE
     f = bytearray(10 * PAGE) + slide
     f[:4 * PAGE] = text
@@ -307,7 +310,7 @@ def libobjc_macho(addr, with_ro, with_ptrs, ro_size=0x30):
 def build(base, variant):
     files = {}
     v = variant
-    patch = v in ("patch", "patch_high")
+    patch = v in ("patch", "patch_high", "patch_owned")
     with_objc = v in ("objc", "objc_no_ro", "objc_no_ptrs", "objc_short_ro", "objc_mid_ro", "objc_edge_ro")
     patch_vm = PATCH_VM_HIGH if v == "patch_high" else PATCH_VM
     region_size = patch_vm + 0x40000 if patch else REGION_SIZE
@@ -460,7 +463,7 @@ def build(base, variant):
     struct.pack_into("<II", h, H_MAPSLIDE_OFF, 0x280, slide_count)
     extra = None
     if patch:
-        extra = build_patch(base, value_add, rt, image_addr, INSTALL_NAME.decode(), patch_vm)
+        extra = build_patch(base, value_add, rt, image_addr, INSTALL_NAME.decode(), patch_vm, v == "patch_owned")
         struct.pack_into("<QQ", h, 0x98, extra["blob_addr"], extra["blob_size"])
     struct.pack_into("<II", h, H_SUBCACHE_OFF, 0x300, 3 if patch else 2)
     struct.pack_into("<II", h, H_IMAGES_OFF_SPLIT, main_len - 16 if v == "image_table_outside" else 0x400,

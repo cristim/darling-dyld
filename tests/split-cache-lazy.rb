@@ -13,6 +13,7 @@ require 'rbconfig'
 require 'fileutils'
 root = File.realpath(ARGV.fetch(0, File.expand_path('..', __dir__)))
 require_relative 'split-cache-harness'
+require_relative 'patch-fixture-program'
 
 HWCAP_PACA = 1 << 30
 host_hwcap = File.binread('/proc/self/auxv').unpack('Q*').each_slice(2).find { |type, _| type == 16 }&.last.to_i
@@ -25,6 +26,7 @@ Dir.mktmpdir('split-cache-lazy-') do |dir|
   source = <<~CPP
     #{SplitCacheHarness.prefix(root)}
     #include <sys/wait.h>
+    #{PatchFixtureProgram::PREFIX}
 
     static const uint64_t kBase = 0x180000000ULL, kRegion = 0x80000, kPage = 0x4000, kData = kBase + 0x28000, kPages = 8;
     static const mach_header *image(char name) { return (const mach_header *)(kBase + 0x8000 + kPage * (unsigned)(name - 'A')); }
@@ -59,6 +61,32 @@ Dir.mktmpdir('split-cache-lazy-') do |dir|
       const std::string dir = argv[1], mode = argv[2], mainFile = dir + "/dyld_shared_cache_arm64e";
       const bool sign = !strcmp(argv[3], "sign");
       const SplitCacheAuthMode auth = sign ? kSplitCacheAuthSign : kSplitCacheAuthLeaveAlone;
+
+      if (mode == "gotpage") {
+        // tests/gen-split-cache-fixture.py --variant patch_owned: the last image owns the page of every GOT slot the patch info lists.
+        // The GOT override writes such a slot whoever owns the page, so the page must be slid when the cache is mapped.
+        const Fixture f = loadManifest(dir);
+        const uint64_t region = 0x80000, gotPage = f.gotMapAddr;
+        assert(f.images.size() == 4 && f.gotMapSize == 3 * kPage);
+        std::vector<uint8_t> onDisk(kPage);
+        int fd = ::open((dir + "/cache.03.patch").c_str(), O_RDONLY); assert(fd >= 0);
+        assert(pread(fd, onDisk.data(), kPage, 4 * kPage) == (ssize_t)kPage); close(fd);
+        SharedCacheLoadInfo lazy = {}; SplitCacheMapStats lazyStats = {};
+        assert(mapSplitCachePrivate((dir + "/cache").c_str(), false, &lazy, &lazyStats, auth, kSplitCacheSlideLazy));
+        assert(lazy.loadAddress == (const DyldSharedCache *)kBase && lazy.loadAddress->hasPatchInfoV4());
+        printf("lazy map: pagesWithChains=%llu\\n", (unsigned long long)lazyStats.pagesWithChains);
+        assert(memcmp((const void *)gotPage, onDisk.data(), kPage) != 0);
+        SplitCacheMapStats owner; memset(&owner, 0xAA, sizeof owner);
+        assert(slideSplitCacheImagePages(lazy, (const mach_header *)f.images[3].first, &owner) == nullptr);
+        assert(owner.pagesWithChains == 0);
+        std::vector<uint8_t> lazyPage((const uint8_t *)gotPage, (const uint8_t *)gotPage + kPage);
+        assert(munmap((void *)kBase, region) == 0);
+        SharedCacheLoadInfo eager = {}; SplitCacheMapStats eagerStats = {};
+        assert(mapSplitCachePrivate((dir + "/cache").c_str(), false, &eager, &eagerStats, auth, kSplitCacheSlideEager));
+        assert(lazyStats.pagesWithChains == eagerStats.pagesWithChains && memcmp(lazyPage.data(), (const void *)gotPage, kPage) == 0);
+        printf("RESULT ok\\n");
+        return 0;
+      }
       std::vector<uint8_t> onDisk(kPages * kPage);
       int fd = ::open((mainFile + ".01").c_str(), O_RDONLY); assert(fd >= 0);
       assert(pread(fd, onDisk.data(), onDisk.size(), 9 * kPage) == (ssize_t)onDisk.size()); close(fd);
@@ -198,6 +226,7 @@ Dir.mktmpdir('split-cache-lazy-') do |dir|
     'processed-page test of the image slider' => [SKIP_TEST, 'false'],
     'run grouping stops at a processed page' => ['while ( (page < limit) && !isSkipPage(page) ) ++page;', 'while ( page < limit ) ++page;'],
     'an eager mapping drops the lazy state' => ['sSplitLazy.adoptFrom(nextLazy);', 'if ( nextLazy.active ) sSplitLazy.adoptFrom(nextLazy);'],
+    'the pages of GOT slots are slid at map time' => ['if ( (error == nullptr) && mappedCache->hasPatchInfoV4() ) {', 'if ( false ) {'],
     'PAC is checked when a lazy mapping maps' => ['if ( (policy.mode != kSplitCacheAuthLeaveAlone) && ((error = splitCachePointerAuthError()) != nullptr) ) {', 'if ( false ) {'],
   }.freeze
   build = lambda do |name, text|
@@ -218,6 +247,8 @@ Dir.mktmpdir('split-cache-lazy-') do |dir|
     out, st = Open3.capture2e('python3', '-I', "#{root}/tests/gen-closure-scan-fixture.py", fixture, *flags)
     abort out unless st.success?
   end
+  out, st = Open3.capture2e('python3', '-I', "#{root}/tests/gen-split-cache-fixture.py", "#{dir}/patch-owned", '--variant', 'patch_owned')
+  abort out unless st.success?
   auxv_no_pac = "#{dir}/auxv-no-pac"
   File.binwrite(auxv_no_pac, [16, 3, 0, 0].pack('Q*'))
   run = lambda do |label, binary, fixture, mode, expected, *extra|
@@ -239,11 +270,13 @@ Dir.mktmpdir('split-cache-lazy-') do |dir|
   run.call('DATA_CONST disabled: the caller made the mapping writable and sliding keeps it so', 'test-real', 'data-const', 'dataconst-off', 'RESULT ok')
   run.call('a segment of an unprocessed page followed by a processed one slides only the first', 'test-real', 'data-const', 'grouping', 'RESULT ok')
   run.call('an eager mapping over a partly slid lazy one has nothing to slide', 'test-real', 'data-const', 'stale', 'RESULT ok')
+  run.call('a GOT slot in an image-owned page is slid at map time, and its owner does not slide it again', 'test-real', 'patch-owned', 'gotpage', 'RESULT ok')
   run.call('a lazy mapping that must sign is refused at map time on a host without PAC', 'test-real', 'data-const', 'nopac', 'RESULT ok', auxv_no_pac)
   run.call('mutation probe: without the processed-page test the second owner of a shared page fails', 'test-mutant0', 'data-const', 'mutant', /RESULT .*outside the cache region/)
-  { 1 => 'grouping', 2 => 'stale', 3 => 'nopac' }.each do |i, mode|
+  { 1 => 'grouping', 2 => 'stale', 4 => 'nopac' }.each do |i, mode|
     run.call("mutation probe: #{MUTANTS.keys[i]} is caught", "test-mutant#{i}", 'data-const', mode, :fails, *(auxv_no_pac if mode == 'nopac'))
   end
+  run.call("mutation probe: #{MUTANTS.keys[3]} is caught", 'test-mutant3', 'patch-owned', 'gotpage', :fails)
   abort "#{failures} lazy slide scenario(s) failed" unless failures.zero?
   puts 'PASS split cache lazy slide: global pages at map time, image pages once, equal to the eager mapper, mutation caught'
 end

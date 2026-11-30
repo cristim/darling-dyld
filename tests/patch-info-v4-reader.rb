@@ -12,6 +12,7 @@ require_relative 'split-cache-harness'
 require_relative 'patch-fixture-program'
 
 READER_MAIN = <<~CPP
+  #include <algorithm>
   int main(int argc, char **argv) {
     assert(argc >= 2);
     const std::string dir = argv[1];
@@ -72,6 +73,14 @@ READER_MAIN = <<~CPP
     for (unsigned image = 0; image < f.images.size(); ++image) cache->forEachPatchGotLocation(image, ^(const DyldSharedCache::PatchLocationV4 &) { ++listed; });
     CHECK(listed == f.got.size() && listed == 10);
     for (uint64_t c : f.control) for (const Got &g : f.got) CHECK(g.slot != c);
+
+    // --- the whole-cache slot enumeration (the lazy mapper's input) lists the same slots, as unslid addresses ---
+    const uint64_t slide = (uint64_t)cache - cache->unslidLoadAddress();
+    __block std::vector<uint64_t> every;
+    CHECK(cache->forEachPatchGotSlotAddress(^(uint64_t address) { every.push_back(address + slide); }) == nullptr);
+    std::vector<uint64_t> wantEvery; for (const Got &g : f.got) wantEvery.push_back(g.slot);
+    std::sort(every.begin(), every.end()); std::sort(wantEvery.begin(), wantEvery.end());
+    CHECK(every == wantEvery);
     printf(failures ? "RESULT failed (%d)\\n" : "RESULT ok\\n", failures);
     return failures != 0;
   }
@@ -97,6 +106,7 @@ Dir.mktmpdir('patch-info-v4-reader-') do |dir|
       CHECK(cache->header.patchInfoAddr == 0 && !cache->hasPatchInfoV4());
       CHECK_ERR(cache->checkPatchInfoV4Headers(), "outside the cache mappings");
       CHECK_ERR(cache->forEachPatchGotLocation(0, ^(const DyldSharedCache::PatchLocationV4 &) { CHECK(false); }), "outside the cache mappings");
+      CHECK_ERR(cache->forEachPatchGotSlotAddress(^(uint64_t) { CHECK(false); }), "outside the cache mappings");
       printf(failures ? "RESULT failed\\n" : "RESULT ok\\n"); return failures != 0;
     }
   CPP
