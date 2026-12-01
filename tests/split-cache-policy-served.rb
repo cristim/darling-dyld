@@ -15,7 +15,7 @@ spelling = dyld2[/^static bool findInSharedCacheImageBySpelling\(.*?^\}/m] or ab
 load5 = dyld2[/^static ImageLoader\* loadPhase5load\(.*?^\}/m] or abort 'loadPhase5load missing'
 relative = dyld2[/^static bool isFileRelativePath\(.*?^\}/m] or abort 'isFileRelativePath missing'
 records = (dyld2[/^static std::vector<DiskOverrideOfCacheImage> sDiskOverridesOfCacheImages;.*?^\}/m] or abort 'override vector missing') + "\n" +
-          (dyld2[/^static bool useCacheImageWithoutClosure\(.*?^static void recordDiskOverrideOfCacheImage\(.*?^\}/m] or abort 'override records missing')
+          (dyld2[/^static bool rootedCanonicalPath\(.*?^static bool useCacheImageWithoutClosure\(.*?^static void recordDiskOverrideOfCacheImage\(.*?^\}/m] or abort 'override records missing')
 forget = dyld2[/\t\/\/ a record of a cache image that this image stood in for.*?sDiskOverridesOfCacheImages\.end\(\)\);/m] or abort 'removeImage erase missing'
 record_struct = dyld2_h[/^\tstruct DiskOverrideOfCacheImage \{.*?^\t\};/m] or abort 'override record struct missing'
 in_cache = dyld2[/^bool inSharedCache\(const char\* path\)\n\{.*?^\}/m] or abort 'inSharedCache missing'
@@ -61,6 +61,7 @@ Dir.mktmpdir('shared-cache-precedence-wiring-') do |dir|
     struct mach_header { uint32_t magic; };
     typedef struct mach_header macho_header;
     struct dyld_cache_image_info { uint64_t address,modTime,inode; uint32_t pathFileOffset,pad; };
+    #include "#{root}/dyld3/DarlingCacheControl.cpp"
     namespace dyld3 {
       namespace closure {
         const unsigned kFormatVersion = 1;
@@ -105,7 +106,7 @@ Dir.mktmpdir('shared-cache-precedence-wiring-') do |dir|
     using namespace dyld3;
     class ImageLoader {
     public:
-      struct LinkContext { bool allowEnvVarsPath = true; const char* const* rootPaths = nullptr; };
+      struct LinkContext { bool allowEnvVarsPath = true; bool verboseLoading = false; const char* const* rootPaths = nullptr; };
       int tag = 0;                       // 1 = cache, 2 = disk
       const void* mh = nullptr;
       uint32_t overrides = 0;
@@ -138,9 +139,11 @@ Dir.mktmpdir('shared-cache-precedence-wiring-') do |dir|
       const char* mkstringf(const char*, ...) { return ""; }
       bool gLogCachePolicy = false;           // DYLD_PRINT_CACHE_POLICY is not exercised here
       void log(const char*, ...) {}
+      __attribute__((noreturn)) void halt(const char* message) { throw std::string(message); }
       __attribute__((noreturn)) void throwf(const char* fmt, ...) { char buf[256]; va_list ap; va_start(ap, fmt); vsnprintf(buf, sizeof buf, fmt, ap); va_end(ap); throw std::string(buf); }
       #{record_struct}
       #{relative}
+      static const char* pathWithoutRoot(const char* path);
       #{records}
       #{in_cache}
       #{without_root}

@@ -147,6 +147,7 @@ extern "C" int __fork();
 #include "DarlingArm64eAdapters.h"
 #include "DarlingCollectMissing.h"
 #endif
+#include "DarlingCacheControl.h"
 #include "StringUtils.h"
 #include "Tracing.h"
 #include "ClosureBuilder.h"
@@ -1802,7 +1803,8 @@ static void overrideSplitCacheGotSlots()
 	for (const DiskOverrideOfCacheImage& record : sDiskOverridesOfCacheImages) {
 		const ImageLoader* image = record.image;
 		const char* installPath = image->getInstallPath();
-		if ( dyld3::sharedCachePathIsAllowListed(cache->getIndexedImagePath(record.cacheImageIndex), dyld3::sharedCacheAllowList()) )
+		const char* cachePath = cache->getIndexedImagePath(record.cacheImageIndex);
+		if ( dyld3::darling::imageIsPinnedToCache(dyld3::darling::cacheControl(), cachePath, dyld3::sharedCachePathIsAllowListed(cachePath, dyld3::sharedCacheAllowList())) )
 			continue;
 		DyldSharedCache::PatchOverrideStats stats;
 		const char* error = cache->overridePatchGotSlots(record.cacheImageIndex, ^(const char* symbol, uint64_t* address) {
@@ -2639,6 +2641,29 @@ static void defaultUninitializedFallbackPaths(const char* envp[])
 }
 
 
+#ifdef DARLING
+// key is the variable name after "DARLING_DYLD_", still joined to its value by '='. Other DARLING_DYLD_ variables are not ours.
+static void processDarlingCacheControlVariable(const char* keyEqualsValue)
+{
+	if ( !gLinkContext.allowEnvVarsPrint || issetugid() )
+		return;
+	dyld3::darling::CacheControl& control = dyld3::darling::cacheControl();
+	const char* error;
+	if ( strncmp(keyEqualsValue, "SHARED_CACHE=", 13) == 0 ) {
+		if ( (error = dyld3::darling::parseCacheMode(&keyEqualsValue[13], &control.mode)) != nullptr )
+			halt(mkstringf("DARLING_DYLD_SHARED_CACHE='%s': %s\n", &keyEqualsValue[13], error));
+	}
+	else if ( strncmp(keyEqualsValue, "FROM_DARLING=", 13) == 0 ) {
+		if ( (error = dyld3::darling::parseImageSelectors(&keyEqualsValue[13], &control.fromDarling)) != nullptr )
+			halt(mkstringf("DARLING_DYLD_FROM_DARLING: %s\n", error));
+	}
+	else if ( strncmp(keyEqualsValue, "FROM_CACHE=", 11) == 0 ) {
+		if ( (error = dyld3::darling::parseImageSelectors(&keyEqualsValue[11], &control.fromCache)) != nullptr )
+			halt(mkstringf("DARLING_DYLD_FROM_CACHE: %s\n", error));
+	}
+}
+#endif
+
 static void checkEnvironmentVariables(const char* envp[])
 {
 	if ( !gLinkContext.allowEnvVarsPath && !gLinkContext.allowEnvVarsPrint )
@@ -2675,6 +2700,10 @@ static void checkEnvironmentVariables(const char* envp[])
 			dyld3::darling::collectMissingEnable(&keyEqualsValue[29]);
 			sEnv.DYLD_BIND_AT_LAUNCH = dyld3::darling::collectMissingEnabled() || sEnv.DYLD_BIND_AT_LAUNCH;
 		}
+		// per-launch control of the shared cache (dyld3/DarlingCacheControl.h). Read for the same reason and with the same
+		// gates as DARLING_DYLD_COLLECT_MISSING; a value that cannot be read is fatal, never a quiet default.
+		else if ( strncmp(keyEqualsValue, "DARLING_DYLD_", 13) == 0 )
+			processDarlingCacheControlVariable(&keyEqualsValue[13]);
 #endif
 	}
 
@@ -3694,6 +3723,36 @@ static bool isFileRelativePath(const char* path)
 static ImageLoader* loadPhase5check(const char* path, const char* orgPath, const LoadContext& context);
 
 
+// loadPhase0 puts DYLD_ROOT_PATH in front of a path (Darling's prefix) before it reaches loadPhase5load, but a cache
+// indexes the path without it. Returns path as the cache knows it.
+static const char* pathWithoutRoot(const char* path)
+{
+#if SUPPORT_ROOT_PATH
+	if ( gLinkContext.rootPaths != NULL ) {
+		for (const char* const* rootPath = gLinkContext.rootPaths; *rootPath != NULL; ++rootPath) {
+			const size_t rootLen = strlen(*rootPath);
+			if ( (strncmp(path, *rootPath, rootLen) == 0) && (path[rootLen] == '/') )
+				return &path[rootLen];
+		}
+	}
+#endif
+	return path;
+}
+
+// The cache's own name for the image path asked for, with the same DYLD_ROOT_PATH in front. False when path is that
+// spelling already. An alias of a split cache is often no file at all, so a decision about the file has to use this name.
+static bool rootedCanonicalPath(const char* path, const dyld3::SharedCacheFindDylibResults& found, char (&canonical)[PATH_MAX])
+{
+	if ( (found.pathInCache == nullptr) || (strcmp(pathWithoutRoot(path), found.pathInCache) == 0) )
+		return false;
+	const size_t rootLength = (size_t)(pathWithoutRoot(path) - path);
+	if ( rootLength + strlen(found.pathInCache) >= sizeof(canonical) )
+		halt(mkstringf("the path of cache image '%s' is too long\n", found.pathInCache));
+	memcpy(canonical, path, rootLength);
+	strlcpy(&canonical[rootLength], found.pathInCache, sizeof(canonical) - rootLength);
+	return true;
+}
+
 // A split cache image has no closure Image, so the cache cannot say whether a file on disk may override it
 // (see dyld3::chooseSharedCacheLoadSource). Sets existsOnDisk and statErrNo from the stat of path.
 static bool useCacheImageWithoutClosure(const char* path, const dyld3::SharedCacheFindDylibResults& found,
@@ -3703,14 +3762,33 @@ static bool useCacheImageWithoutClosure(const char* path, const dyld3::SharedCac
 	existsOnDisk = ( dyld3::stat(path, &statBuf) == 0 );
 	statErrNo = errno;
 	const bool splitCache = sSharedCacheLoadInfo.loadAddress->isSplitCache();
-	const dyld3::SharedCacheLoadSource source = dyld3::chooseSharedCacheLoadSource(splitCache, true, existsOnDisk,
-																				  found.pathInCache, dyld3::sharedCacheAllowList());
-	if ( gLogCachePolicy ) {
-		const bool allowListed = dyld3::sharedCachePathIsAllowListed(found.pathInCache, dyld3::sharedCacheAllowList());
-		dyld::log("cache load source %s: policy=%s allow_list=%s\n", found.pathInCache ? found.pathInCache : path,
-				  source == dyld3::kSharedCacheLoadFromCache ? "cache" : "disk", allowListed ? "hit" : "miss");
+	const dyld3::SharedCacheLoadSource policySource = dyld3::chooseSharedCacheLoadSource(splitCache, true, existsOnDisk,
+																					   found.pathInCache, dyld3::sharedCacheAllowList());
+	// DARLING_DYLD_FROM_DARLING and DARLING_DYLD_FROM_CACHE decide before the policy does (dyld3/DarlingCacheControl.h)
+	dyld3::darling::ImageOverride overrideKind = dyld3::darling::ImageOverride::None;
+	const char* overrideEntry = nullptr;
+	// FROM_DARLING asks whether the prefix has the cache's name for the image, not the spelling the caller used
+	bool darlingFileExists = existsOnDisk;
+	char canonical[PATH_MAX];
+	if ( rootedCanonicalPath(path, found, canonical) ) {
+		struct stat canonicalStat;
+		darlingFileExists = ( dyld3::stat(canonical, &canonicalStat) == 0 );
 	}
-	if ( source == dyld3::kSharedCacheLoadFromDisk )
+	// only a split cache has a policy to override, and only Darling maps one
+	const dyld3::darling::CacheControl noOverrides;
+	const dyld3::darling::ImageSource source = dyld3::darling::decideImageSource(splitCache ? dyld3::darling::cacheControl() : noOverrides, found.pathInCache,
+			policySource == dyld3::kSharedCacheLoadFromCache, darlingFileExists, &overrideKind, &overrideEntry);
+	if ( gLogCachePolicy || (gLinkContext.verboseLoading && (overrideKind != dyld3::darling::ImageOverride::None)) ) {
+		const bool allowListed = dyld3::sharedCachePathIsAllowListed(found.pathInCache, dyld3::sharedCacheAllowList());
+		dyld::log("cache load source %s: policy=%s allow_list=%s override=%s%s%s%s -> %s\n", found.pathInCache ? found.pathInCache : path,
+				  policySource == dyld3::kSharedCacheLoadFromCache ? "cache" : "disk", allowListed ? "hit" : "miss",
+				  dyld3::darling::imageOverrideName(overrideKind), overrideEntry ? " entry '" : "", overrideEntry ? overrideEntry : "", overrideEntry ? "'" : "",
+				  source == dyld3::darling::ImageSource::Cache ? "cache" : "disk");
+	}
+	if ( source == dyld3::darling::ImageSource::DarlingFileMissing )
+		halt(mkstringf("DARLING_DYLD_FROM_DARLING: '%s' (entry '%s') is not in the Darling prefix, so it cannot be loaded from there\n",
+					   found.pathInCache ? found.pathInCache : path, overrideEntry));
+	if ( source == dyld3::darling::ImageSource::Disk )
 		return false;
 	// the stat was of a disk file that the cache now shadows: its inode and mtime must not end up on the cache image
 	if ( splitCache )
@@ -3734,21 +3812,6 @@ static void recordDiskOverrideOfCacheImage(const ImageLoader* image, const dyld3
 }
 
 
-// loadPhase0 puts DYLD_ROOT_PATH in front of a path (Darling's prefix) before it reaches loadPhase5load, but a cache
-// indexes the path without it. Returns path as the cache knows it.
-static const char* pathWithoutRoot(const char* path)
-{
-#if SUPPORT_ROOT_PATH
-	if ( gLinkContext.rootPaths != NULL ) {
-		for (const char* const* rootPath = gLinkContext.rootPaths; *rootPath != NULL; ++rootPath) {
-			const size_t rootLen = strlen(*rootPath);
-			if ( (strncmp(path, *rootPath, rootLen) == 0) && (path[rootLen] == '/') )
-				return &path[rootLen];
-		}
-	}
-#endif
-	return path;
-}
 
 
 // The split cache's path table lists the canonical install name and the aliases its builder recorded; a path that reaches
@@ -3835,6 +3898,11 @@ static ImageLoader* loadPhase5load(const char* path, const char* orgPath, const 
 		if ( shareCacheResults.image == nullptr ) {
 			useCache = useCacheImageWithoutClosure(path, shareCacheResults, statBuf, existsOnDisk, statErrNo);
 			didStat = true;
+			// not from the cache and no file at this spelling: only DARLING_DYLD_FROM_DARLING gets here (the policy sends a
+			// missing file to the cache), through an alias; its canonical file is the one to load
+			char canonicalSpelling[PATH_MAX];
+			if ( !useCache && !existsOnDisk && rootedCanonicalPath(path, shareCacheResults, canonicalSpelling) )
+				return loadPhase5load(canonicalSpelling, orgPath, context, cacheIndex, exceptions);
 		}
 		else {
 			// <rdar://problem/7014995> zero out stat buffer so mtime, etc are zero for items from the shared cache
@@ -4239,6 +4307,16 @@ static ImageLoader* loadPhase2(const char* path, const char* orgPath, const Load
 	return NULL;
 }
 
+// The policy's answer (an allow-listed image of a split cache cannot be replaced by a search path), then the per-launch
+// overrides of dyld3/DarlingCacheControl.h on top of it.
+static bool cacheImageIsPinned(const dyld3::SharedCacheFindDylibResults& found)
+{
+	const bool policyPins = dyld3::pathIsPinnedToSharedCache(sSharedCacheLoadInfo, found);
+	if ( (sSharedCacheLoadInfo.loadAddress == nullptr) || !sSharedCacheLoadInfo.loadAddress->isSplitCache() || (found.cacheImageIndex == dyld3::kNoCacheImageIndex) )
+		return policyPins;
+	return dyld3::darling::imageIsPinnedToCache(dyld3::darling::cacheControl(), found.pathInCache, policyPins);
+}
+
 // try search overrides and fallbacks
 static ImageLoader* loadPhase1(const char* path, const char* orgPath, const LoadContext& context, unsigned& cacheIndex, std::vector<const char*>* exceptions)
 {
@@ -4251,7 +4329,7 @@ static ImageLoader* loadPhase1(const char* path, const char* orgPath, const Load
 		dyld3::SharedCacheFindDylibResults found;
 		pathIsInDyldCacheWhichCannotBeOverridden = sSharedCacheLoadInfo.loadAddress->hasNonOverridablePath(path)
 												|| ( findInSharedCacheImageBySpelling(path, resolved, found)
-													&& dyld3::pathIsPinnedToSharedCache(sSharedCacheLoadInfo, found) );
+													&& cacheImageIsPinned(found) );
 	}
 
 	// <rdar://problem/48490116> dyld customer cache cannot be overridden
@@ -4554,6 +4632,82 @@ static bool mapSplitSharedCache(const macho_header* mainExecutableMH)
 
 
 
+#ifdef DARLING
+// DYLD_PRINT_LIBRARIES or DYLD_PRINT_CACHE_POLICY
+static bool cacheControlLogging()
+{
+	return gLinkContext.verboseLoading || gLogCachePolicy;
+}
+
+// DARLING_DYLD_SHARED_CACHE=off: the split cache variables are ignored whole, so the cache block never maps, probes or reads
+// a policy. Runs before that block.
+static void applyCacheModeOff()
+{
+	if ( dyld3::darling::cacheControl().mode != dyld3::darling::CacheMode::Off )
+		return;
+	sSharedCacheSplitDir = nullptr;
+	sSharedCacheSplitPolicy = nullptr;
+}
+
+// Runs once after the cache block. =on needs a mapped cache, and the lists must be satisfiable, so that a typo in a launcher
+// fails at start up naming the entry, not as a different image later.
+static void checkCacheControlAgainstCache()
+{
+	const dyld3::darling::CacheControl& control = dyld3::darling::cacheControl();
+	const DyldSharedCache* cache = sSharedCacheLoadInfo.loadAddress;
+	if ( cacheControlLogging() ) {
+		dyld::log("dyld: DARLING_DYLD_SHARED_CACHE=%s: %s; %lu FROM_DARLING and %lu FROM_CACHE entries\n", dyld3::darling::cacheModeName(control.mode),
+				  (cache != nullptr) ? "a shared cache is mapped" : ((control.mode == dyld3::darling::CacheMode::Off) ? "no shared cache is mapped or probed" : "no shared cache is mapped"),
+				  (unsigned long)control.fromDarling.count, (unsigned long)control.fromCache.count);
+	}
+	if ( (cache == nullptr) && (control.mode == dyld3::darling::CacheMode::On) ) {
+		halt(mkstringf("DARLING_DYLD_SHARED_CACHE=on: no shared cache was mapped (%s)\n", (sSharedCacheSplitDir == nullptr)
+					   ? "DYLD_SHARED_CACHE_SPLIT_DIR is not set"
+					   : "this process's architecture has no split cache or the directory has no cache file for it"));
+	}
+	if ( cache == nullptr ) {
+		if ( control.fromCache.count != 0 ) {
+			halt(mkstringf("DARLING_DYLD_FROM_CACHE (first entry '%s') needs a shared cache, but %s\n", control.fromCache.entries[0],
+						   (control.mode == dyld3::darling::CacheMode::Off) ? "DARLING_DYLD_SHARED_CACHE=off" : "none is mapped for this process"));
+		}
+		return;
+	}
+	for (size_t i = 0; i != control.fromCache.count; ++i) {
+		const char* entry = control.fromCache.entries[i];
+		dyld3::darling::ImageSelectors single;
+		single.entries = &control.fromCache.entries[i];
+		single.count = 1;
+		if ( strchr(entry, '*') != nullptr || entry[strlen(entry) - 1] == '/' ) {
+			uint32_t imagesCount;
+			(void)cache->imageTable(imagesCount);
+			bool any = false;
+			for (uint32_t index = 0; !any && (index < imagesCount); ++index)
+				any = dyld3::darling::imageSelectorsMatch(single, cache->getIndexedImagePath(index), nullptr);
+			if ( !any )
+				halt(mkstringf("DARLING_DYLD_FROM_CACHE: '%s' matches no image of the shared cache\n", entry));
+		}
+		else {
+			dyld3::SharedCacheFindDylibResults found;
+			if ( !dyld3::findInSharedCacheImage(sSharedCacheLoadInfo, entry, &found) )
+				halt(mkstringf("DARLING_DYLD_FROM_CACHE: '%s' is not an image of the shared cache\n", entry));
+			if ( strcmp(found.pathInCache, entry) != 0 )
+				halt(mkstringf("DARLING_DYLD_FROM_CACHE: '%s' is an alias, the cache's install name is '%s'\n", entry, found.pathInCache));
+		}
+	}
+	for (size_t i = 0; i != control.fromDarling.count; ++i) {
+		const char* entry = control.fromDarling.entries[i];
+		if ( (strchr(entry, '*') != nullptr) || (entry[strlen(entry) - 1] == '/') )
+			continue;
+		// the load looks at <root><name> first (loadPhase0), so this does too
+		char rooted[PATH_MAX];
+		const char* root = ( gLinkContext.rootPaths != NULL ) ? gLinkContext.rootPaths[0] : "";
+		struct stat statBuf;
+		if ( (strlcpy(rooted, root, sizeof(rooted)) >= sizeof(rooted)) || (strlcat(rooted, entry, sizeof(rooted)) >= sizeof(rooted)) || (dyld3::stat(rooted, &statBuf) != 0) )
+			halt(mkstringf("DARLING_DYLD_FROM_DARLING: '%s' is not in the Darling prefix\n", entry));
+	}
+}
+#endif
+
 // create when NSLinkModule is called for a second time on a bundle
 ImageLoader* cloneImage(ImageLoader* image)
 {
@@ -4736,7 +4890,11 @@ void halt(const char* message)
 		// If a dylib is missing, but we have the cache, print the cache UUID to make it easier
 		// to see what might have gone wrong
 		if ( sSharedCacheLoadInfo.loadAddress == nullptr ) {
-			strlcpy(error_string, "dyld: No shared cache present\n", sizeof(error_string));
+			// DARLING_DYLD_SHARED_CACHE=off asked for no cache, so naming its absence only misleads
+			if ( dyld3::darling::cacheControl().mode == dyld3::darling::CacheMode::Off )
+				error_string[0] = '\0';
+			else
+				strlcpy(error_string, "dyld: No shared cache present\n", sizeof(error_string));
 		} else {
 			uuid_t cacheUUID;
 			sSharedCacheLoadInfo.loadAddress->getUUID(cacheUUID);
@@ -7134,6 +7292,9 @@ _main(const macho_header* mainExecutableMH, uintptr_t mainExecutableSlide,
 	if ( sJustBuildClosure )
 		sClosureMode = ClosureMode::On;
 
+#ifdef DARLING
+	applyCacheModeOff();
+#endif
 #ifndef DARLING
 	// While the shared cache code doesn't prevent Darling's libraries
 	// from being loaded, we don't plan on building our libraries 
@@ -7162,6 +7323,9 @@ _main(const macho_header* mainExecutableMH, uintptr_t mainExecutableSlide,
 		}
 	}
 #endif // !DARLING
+#ifdef DARLING
+	checkCacheControlAgainstCache();
+#endif
 
 #if !TARGET_OS_SIMULATOR && !defined(DARLING)
 	if ( getpid() == 1 ) {

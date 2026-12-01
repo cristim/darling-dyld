@@ -52,6 +52,7 @@ Dir.mktmpdir('patch-info-v4-wiring-') do |dir|
     static int failures = 0;
     #define CHECK(cond) do { if (!(cond)) { printf("FAIL line %d: %s\\n", __LINE__, #cond); ++failures; } } while (0)
     struct DyldSharedCache;
+    #include "#{root}/dyld3/DarlingCacheControl.cpp"
     namespace dyld3 {
       #{allow_decl}
       #{allow_list}
@@ -167,6 +168,22 @@ Dir.mktmpdir('patch-info-v4-wiring-') do |dir|
       logged.clear();
       overrideSplitCacheGotSlots();
       CHECK(logged.empty());                                              // nothing new, nothing to say
+
+      // --- DARLING_DYLD_FROM_DARLING lifts the skip of an allow-listed cache path, DARLING_DYLD_FROM_CACHE adds one ---
+      reset(cache); sAllImages.push_back(image("/usr/lib/libz.1.dylib", true)); shadow("/usr/lib/libz.1.dylib", 3);
+      dyld3::darling::cacheControl() = dyld3::darling::CacheControl();
+      CHECK(dyld3::darling::parseImageSelectors("/usr/lib/libz.1.dylib", &dyld3::darling::cacheControl().fromDarling) == nullptr);
+      overrideSplitCacheGotSlots();
+      CHECK(cache.calls == std::vector<uint32_t>{3});
+      reset(cache); sAllImages.push_back(image("/usr/lib/libz.1.dylib", true)); shadow("/usr/lib/system/libsystem_kernel.dylib", 1);
+      dyld3::darling::cacheControl() = dyld3::darling::CacheControl();
+      CHECK(dyld3::darling::parseImageSelectors("/usr/lib/system/*", &dyld3::darling::cacheControl().fromCache) == nullptr);
+      overrideSplitCacheGotSlots();
+      CHECK(cache.calls.empty());
+      dyld3::darling::cacheControl() = dyld3::darling::CacheControl();
+      reset(cache); sAllImages.push_back(image("/usr/lib/libz.1.dylib", true)); shadow("/usr/lib/libz.1.dylib", 3);
+      overrideSplitCacheGotSlots();
+      CHECK(cache.calls.empty());                                         // the lists are empty again: the policy skips it
 
       // --- the verbose mapping option: one line per patched symbol and the summary; none without it ---
       reset(cache);
