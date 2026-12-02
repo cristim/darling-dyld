@@ -394,6 +394,7 @@ struct EnvironmentVariables {
 	bool						hasOverride;
                             //  DYLD_SHARED_CACHE_DIR           ==> sSharedCacheOverrideDir
                             //  DYLD_SHARED_CACHE_SPLIT_DIR     ==> sSharedCacheSplitDir (Darling only)
+                            //  DYLD_SHARED_CACHE_SPLIT_POLICY  ==> sSharedCacheSplitPolicy (Darling only)
 							//	DYLD_ROOT_PATH					==> gLinkContext.rootPaths
 							//	DYLD_IMAGE_SUFFIX				==> gLinkContext.imageSuffix
 							//	DYLD_PRINT_OPTS					==> gLinkContext.verboseOpts
@@ -465,6 +466,7 @@ static dyld3::SharedCacheLoadInfo	sSharedCacheLoadInfo;
 static const char*					sSharedCacheOverrideDir;
 #ifdef DARLING
 static const char*					sSharedCacheSplitDir;	// DYLD_SHARED_CACHE_SPLIT_DIR, null when not set
+static const char*					sSharedCacheSplitPolicy;	// DYLD_SHARED_CACHE_SPLIT_POLICY, null when not set
 #endif
        bool							gSharedCacheOverridden = false;
 ImageLoader::LinkContext			gLinkContext;
@@ -2461,6 +2463,10 @@ void processDyldEnvironmentVariable(const char* key, const char* value, const ch
 	else if ( (strcmp(key, "DYLD_SHARED_CACHE_SPLIT_DIR") == 0) && gLinkContext.allowEnvVarsSharedCache && gLinkContext.allowEnvVarsPath && !issetugid() ) {
 		if ( value[0] != '\0' )
 			sSharedCacheSplitDir = value;
+	}
+	// The policy replaces the list of libraries the cache serves, so it is as restricted as the directory.
+	else if ( (strcmp(key, "DYLD_SHARED_CACHE_SPLIT_POLICY") == 0) && gLinkContext.allowEnvVarsSharedCache && gLinkContext.allowEnvVarsPath ) {
+		sSharedCacheSplitPolicy = value;
 	}
 #endif
 	else if ( strcmp(key, "DYLD_USE_CLOSURES") == 0 ) {
@@ -5339,6 +5345,14 @@ static bool mapSplitSharedCache(const macho_header* mainExecutableMH)
 		dyld::log("dyld: DYLD_SHARED_CACHE_SPLIT_DIR has no split dyld cache file for this architecture, running without one\n");
 		return false;
 	}
+	if ( sSharedCacheSplitPolicy != nullptr ) {
+		size_t errorLine;
+		if ( const char* error = dyld3::loadSplitCachePolicy(sSharedCacheSplitPolicy, &errorLine) ) {
+			if ( errorLine == 0 )
+				halt(mkstringf("DYLD_SHARED_CACHE_SPLIT_POLICY '%s': %s\n", basename(sSharedCacheSplitPolicy), error));
+			halt(mkstringf("DYLD_SHARED_CACHE_SPLIT_POLICY '%s': %s (line %lu)\n", basename(sSharedCacheSplitPolicy), error, (unsigned long)errorLine));
+		}
+	}
 	// mapSplitCachePrivate maps __DATA_CONST read-only, and nothing patches a split cache yet
 	if ( !gEnableSharedCacheDataConst )
 		halt("the split dyld cache needs __DATA_CONST read-only, but this process has it read-write (DYLD_SHARED_REGION_DATA_CONST or the boot-args)\n");
@@ -5347,6 +5361,14 @@ static bool mapSplitSharedCache(const macho_header* mainExecutableMH)
 	if ( !dyld3::mapSplitCachePrivate(path, gLinkContext.verboseMapping, &sSharedCacheLoadInfo, &stats) )
 		halt(mkstringf("could not map the split dyld cache file '%s'\n", basename(path)));
 	installSharedCacheGlobalState(true);
+	if ( gLinkContext.verboseMapping ) {
+		const dyld3::SharedCacheAllowList& allowList = dyld3::sharedCacheAllowList();
+		for (size_t i = 0; i != allowList.count; ++i) {
+			dyld3::SharedCacheFindDylibResults found;
+			if ( !dyld3::findInSharedCacheImage(sSharedCacheLoadInfo, allowList.paths[i], &found) || (strcmp(found.pathInCache, allowList.paths[i]) != 0) )
+				dyld::log("dyld: '%s' is not the install name of an image in the split dyld cache, ignored\n", allowList.paths[i]);
+		}
+	}
 	return true;
 }
 #endif
