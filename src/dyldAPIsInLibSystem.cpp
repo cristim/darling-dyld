@@ -2196,6 +2196,29 @@ void dyld_shared_cache_copy_uuid(dyld_shared_cache_t cache, uuid_t* uuid)
     (void)cache;
     memset(*uuid, 0, sizeof(uuid_t));
 }
+
+// from <mach-o/utils.h> of the macOS SDK
+extern "C" bool macho_cpu_type_for_arch_name(const char* archName, cpu_type_t* type, cpu_subtype_t* subtype);
+
+bool macho_cpu_type_for_arch_name(const char* archName, cpu_type_t* type, cpu_subtype_t* subtype)
+{
+    static const struct { const char* name; cpu_type_t type; cpu_subtype_t subtype; } kArchs[] = {
+        { "arm64",    CPU_TYPE_ARM64,    CPU_SUBTYPE_ARM64_ALL },
+        { "arm64e",   CPU_TYPE_ARM64,    CPU_SUBTYPE_ARM64E },
+        { "arm64_32", CPU_TYPE_ARM64_32, CPU_SUBTYPE_ARM64_32_V8 },
+        { "x86_64",   CPU_TYPE_X86_64,   CPU_SUBTYPE_X86_64_ALL },
+        { "x86_64h",  CPU_TYPE_X86_64,   CPU_SUBTYPE_X86_64_H },
+        { "i386",     CPU_TYPE_X86,      CPU_SUBTYPE_I386_ALL },
+    };
+    for (const auto& arch : kArchs) {
+        if ( strcmp(archName, arch.name) == 0 ) {
+            *type    = arch.type;
+            *subtype = arch.subtype;
+            return true;
+        }
+    }
+    return false;
+}
 // ---- dyld introspection, end ----
 
 bool _dyld_is_preoptimized_objc_image_loaded(uint16_t imageID)
