@@ -3289,6 +3289,8 @@ static const cpu_subtype_t kARM[kARM_RowCount][9] = {
 	#if defined(DARLING)
 		// DARLING arm64e compat: arm64e main binary, prefer arm64e slices but accept arm64 ones (Darling's own libraries)
 		static const cpu_subtype_t kARM64eDarling[] = { CPU_SUBTYPE_ARM64E, CPU_SUBTYPE_ARM64_V8, CPU_SUBTYPE_ARM64_ALL, CPU_SUBTYPE_END_OF_LIST };
+		// DARLING: arm64 main binary with pointer authentication off: arm64 slices first, an arm64e slice only when there is none
+		static const cpu_subtype_t kARM64ThenARM64eDarling[] = { CPU_SUBTYPE_ARM64_V8, CPU_SUBTYPE_ARM64_ALL, CPU_SUBTYPE_ARM64E, CPU_SUBTYPE_END_OF_LIST };
 	#endif
 	#endif // __arm64e__
 #endif
@@ -3334,6 +3336,10 @@ static const cpu_subtype_t* findCPUSubtypeList(cpu_type_t cpu, cpu_subtype_t sub
 			// need the arm64e slice of universal libraries (e.g. the Swift runtime) to authenticate their pointers.
 			if ( (sMainExecutableMachHeader != NULL) && ((sMainExecutableMachHeader->cpusubtype & ~CPU_SUBTYPE_MASK) == CPU_SUBTYPE_ARM64E) )
 				return kARM64eDarling;
+			// With DARLING_DISABLE_PTRAUTH=1 every PAC instruction is a no-op, so an arm64e slice runs in an arm64 process. Xcode's
+			// DVTSystemPrerequisites ships only as arm64e + x86_64 and is loaded by Xcode's plain arm64 main binary.
+			if ( gObjCPtrauthDisabled )
+				return kARM64ThenARM64eDarling;
 		#endif
 			return kARM64;
 		#endif
