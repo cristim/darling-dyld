@@ -284,8 +284,16 @@ static bool splitCacheTables(const DyldSharedCache* cache, const dyld_cache_mapp
 static const dyld_cache_image_info* cacheImageTable(const dyld_cache_header& header, const void* cacheBase, uint32_t& count)
 {
     if ( dyld_cache_header_is_split(header) ) {
+        if ( header.imagesOffsetSplit == 0 ) {
+            count = 0;
+            return nullptr;
+        }
         count = header.imagesCountSplit;
         return (const dyld_cache_image_info*)((const char*)cacheBase + header.imagesOffsetSplit);
+    }
+    if ( (header.imagesCount == 0) || (header.imagesOffset == 0) ) {
+        count = 0;
+        return nullptr;
     }
     count = header.imagesCount;
     return (const dyld_cache_image_info*)((const char*)cacheBase + header.imagesOffset);
@@ -477,12 +485,19 @@ const uint32_t DyldSharedCache::getLocalStringsSize() const
 
 const mach_header* DyldSharedCache::getIndexedImageEntry(uint32_t index, uint64_t& mTime, uint64_t& inode) const
 {
+    mTime = 0;
+    inode = 0;
     uint32_t imagesCount;
     const dyld_cache_image_info*   dylibs   = cacheImageTable(header, this, imagesCount);
+    if ( (dylibs == nullptr) || (index >= imagesCount) || (header.mappingCount == 0)
+      || (header.mappingOffset < 0x20) || (header.mappingOffset > 1024) )
+        return nullptr;
     const dyld_cache_mapping_info* mappings = (dyld_cache_mapping_info*)((char*)this + header.mappingOffset);
+    if ( dylibs[index].address < mappings[0].address )
+        return nullptr;
     mTime = dylibs[index].modTime;
     inode = dylibs[index].inode;
-    return (mach_header*)((uint8_t*)this + dylibs[index].address - mappings[0].address);
+    return (mach_header*)((uint8_t*)this + (dylibs[index].address - mappings[0].address));
 }
 
 
@@ -490,6 +505,8 @@ const mach_header* DyldSharedCache::getIndexedImageEntry(uint32_t index, uint64_
 {
     uint32_t imagesCount;
     auto dylibs = cacheImageTable(header, this, imagesCount);
+    if ( (dylibs == nullptr) || (index >= imagesCount) || (dylibs[index].pathFileOffset == 0) )
+        return nullptr;
     return (char*)this + dylibs[index].pathFileOffset;
 }
 

@@ -1382,6 +1382,9 @@ static void notifyBatchPartial(dyld_image_states state, bool orLater, dyld_image
 #ifdef DARLING
 static void overrideSplitCacheGotSlots();
 #endif
+#if defined(DARLING) && defined(__arm64__)
+static void translateSplitCacheTSDReads();
+#endif
 
 static void notifyBatch(dyld_image_states state, bool preflightOnly)
 {
@@ -1392,6 +1395,12 @@ static void notifyBatch(dyld_image_states state, bool preflightOnly)
 	// linking) and _main does it after the binds, before any callback is registered.
 	if ( (state == dyld_image_state_bound) && !preflightOnly )
 		overrideSplitCacheGotSlots();
+#endif
+#if defined(DARLING) && defined(__arm64__)
+	// Translate split-cache TSD reads once images are mapped and rebased, before binds, symbol resolvers,
+	// overrideSplitCacheGotSlots(), or callbacks can execute any cache code.
+	if ( (state == dyld_image_state_rebased) && !preflightOnly )
+		translateSplitCacheTSDReads();
 #endif
 	notifyBatchPartial(state, false, NULL, preflightOnly, false);
 }
@@ -2025,22 +2034,46 @@ static void overrideSplitCacheGotSlots()
 
 #if defined(DARLING) && defined(__arm64__)
 // Cache code reads its thread pointer with `mrs Xt, TPIDRRO_EL0`, which Linux leaves at zero. Rewrite those reads for
-// every cache image before any of them runs, from the sidecar table next to the cache (see DarlingTSDIslands.h). Runs at
-// the end of link(), under the same lock and for the same reason as overrideSplitCacheGotSlots(): no cache image has run
-// yet. Cheap once an image is done, and a no-op without a split cache or a cache image in the process.
+// every cache image before any of them runs, from the sidecar table next to the cache (see DarlingTSDIslands.h). Runs in
+// notifyBatch(dyld_image_state_rebased), under dyld's lock, before binds, symbol resolvers, overrideSplitCacheGotSlots(),
+// or callbacks can run cache code. Cheap once an image is done, and a no-op without a split cache or a cache image in
+// the process.
+static void translateSplitCacheTSDImage(const mach_header* mh, const char* path)
+{
+	dyld3::darling_tsd::PatchStats stats;
+	if ( const char* error = dyld3::translateSplitCacheTSD(sSharedCacheLoadInfo, mh, &stats) )
+		halt(mkstringf("TSD translation of '%s': %s\n", path, error));
+	if ( gLinkContext.verboseMapping && (stats.sites != 0) )
+		dyld::log("dyld: TSD reads of %s: %u sites, %u veneers, %u cpu-index, %u nops, %u left to the trap\n", path,
+				  stats.sites, stats.veneers, stats.cpuZeroed, stats.nops, stats.trapped);
+}
+
 static void translateSplitCacheTSDReads()
 {
-	if ( (sSharedCacheLoadInfo.loadAddress == nullptr) || !sSharedCacheLoadInfo.loadAddress->isSplitCache() )
+	const DyldSharedCache* cache = sSharedCacheLoadInfo.loadAddress;
+	if ( (cache == nullptr) || !cache->isSplitCache() )
 		return;
+	bool cacheImageLoaded = false;
 	for (const ImageLoader* image : sAllImages) {
-		if ( !image->inSharedCache() )
-			continue;
-		dyld3::darling_tsd::PatchStats stats;
-		if ( const char* error = dyld3::translateSplitCacheTSD(sSharedCacheLoadInfo, image->machHeader(), &stats) )
-			halt(mkstringf("TSD translation of '%s': %s\n", image->getPath(), error));
-		if ( gLinkContext.verboseMapping && (stats.sites != 0) )
-			dyld::log("dyld: TSD reads of %s: %u sites, %u veneers, %u cpu-index, %u nops, %u left to the trap\n", image->getPath(),
-					  stats.sites, stats.veneers, stats.cpuZeroed, stats.nops, stats.trapped);
+		if ( image->inSharedCache() ) {
+			cacheImageLoaded = true;
+			translateSplitCacheTSDImage(image->machHeader(), image->getPath());
+		}
+	}
+	if ( !cacheImageLoaded )
+		return;
+	// Disk-overridden cache images (e.g. /usr/lib/system/*) keep missing exports pointing at the cache's own copy,
+	// so translate TSD reads in the cache-resident image too.
+	for (const DiskOverrideOfCacheImage& record : sDiskOverridesOfCacheImages) {
+		const char* path = cache->getIndexedImagePath(record.cacheImageIndex);
+		if ( path == nullptr )
+			path = ((record.image != nullptr) && (record.image->getPath() != nullptr)) ? record.image->getPath() : "<unknown>";
+		uint64_t mTime = 0, inode = 0;
+		const mach_header* mhInCache = cache->getIndexedImageEntry(record.cacheImageIndex, mTime, inode);
+		if ( mhInCache == nullptr )
+			halt(mkstringf("TSD translation of '%s': missing cache image entry for index %u\n",
+						   path, record.cacheImageIndex));
+		translateSplitCacheTSDImage(mhInCache, path);
 	}
 }
 #endif
@@ -5768,9 +5801,6 @@ void link(ImageLoader* image, bool forceLazysBound, bool neverUnload, const Imag
 		forceLazysBound = forceLazysBound || dyld3::darling::collectMissingEnabled();
 #endif
 		image->link(gLinkContext, forceLazysBound, false, neverUnload, loaderRPaths, path);
-#if defined(DARLING) && defined(__arm64__)
-		translateSplitCacheTSDReads();
-#endif
 	}
 	catch (const char* msg) {
 		garbageCollectImages();
