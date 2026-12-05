@@ -335,6 +335,9 @@ bool								gLogAPIs = false;
 bool								gLogObjCNotifications = false;
 bool								gObjCPtrauthDisabled = false;
 bool								gLogCachePolicy = false;
+// DARLING_DYLD_TRAP_KEPT (diagnostic, needs DARLING_DYLD_COLLECT_MISSING): an export of a disk CoreFoundation or Foundation
+// stand-in that it does not define binds the cache clients to the collector's trap instead of the cache's own definition
+static bool							sTrapKeptCFExports = false;
 bool								gObjCRuntimeIsSharedCache = false;
 #if SUPPORT_ACCELERATE_TABLES
 bool								gLogAppAPIs = false;
@@ -1972,6 +1975,13 @@ static void overrideSplitCacheGotSlots()
 					dyld::log("dyld: patched %s %s -> %s\n", installPath, symbol, foundIn->getPath());
 				return true;
 			}
+			if ( sTrapKeptCFExports && !classExport && dyld3::darling::collectMissingEnabled()
+			  && ((strcmp(installPath, "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation") == 0)
+			   || (strcmp(installPath, "/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation") == 0)) ) {
+				dyld3::darling::MissingImport import = { "(split cache clients)", symbol, installPath, 0, false, dyld3::darling::BindKind::NonLazy };
+				*address = dyld3::darling::collectMissingBind(import);
+				return true;
+			}
 			if ( undefined.count < 3 )
 				undefined.first[undefined.count] = symbol;
 			++undefined.count;
@@ -2854,6 +2864,8 @@ static void processDarlingLogVariable(const char* keyEqualsValue)
 	const size_t keyLen = equals - keyEqualsValue;
 	if ( (keyLen == strlen("DARLING_DYLD_POLICY_LOG")) && (strncmp(keyEqualsValue, "DARLING_DYLD_POLICY_LOG", keyLen) == 0) )
 		gLogCachePolicy = true;
+	else if ( (keyLen == strlen("DARLING_DYLD_TRAP_KEPT")) && (strncmp(keyEqualsValue, "DARLING_DYLD_TRAP_KEPT", keyLen) == 0) )
+		sTrapKeptCFExports = true;
 	else if ( (keyLen == strlen("DARLING_DYLD_OBJC_LOG")) && (strncmp(keyEqualsValue, "DARLING_DYLD_OBJC_LOG", keyLen) == 0) )
 		gLogObjCNotifications = true;
 }
