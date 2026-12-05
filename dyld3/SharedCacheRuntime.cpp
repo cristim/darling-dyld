@@ -35,6 +35,9 @@
 #include <sys/syslog.h>
 #include <sys/sysctl.h>
 #include <sys/mman.h>
+#include <sys/mount.h>
+#include <sys/file.h>
+#include <dirent.h>
 #include <libkern/OSCacheControl.h>
 #include <mach/mach.h>
 #include <mach-o/fat.h>
@@ -1472,6 +1475,432 @@ static const char* loadSplitFileMappings(int fd, uint64_t fileLength, const dyld
 //   disables a key, it only executes the PAC instructions.
 // - authMode defaults to signing, the production behaviour; kSplitCacheAuthLeaveAlone (and authLeftAlone) exist for
 //   host tests on machines without PAC and for no other caller.
+
+// ---------------------------------------------------------------------------------------------------------------------------------
+// Pre-rebased split cache (design: ~/.claude/projects/-home-cristi-tmp-opencode/plans/dyld-prerebased-cache.md). Rebasing the chained
+// pointers of the data mappings costs every process about 0.36 s and 380 MB of copy-on-write memory, and the result is the same for
+// every process when signing is a no-op (the cache is mapped at its preferred address). The first process that rebases writes the
+// rebased mappings into files and publishes them by renaming a directory; later processes map those files and skip the rebase.
+// Any failure falls back to the rebase in this process.
+// ---------------------------------------------------------------------------------------------------------------------------------
+bool gSplitSlidEnabled = false;     // DYLD_SHARED_CACHE_SPLIT_SLID=1
+
+static const uint32_t kSplitSlidFormat = 2;     // bump with any change of rebaseSlideInfoV5, splitTarget, signPointer or of the manifest layout
+static const char     kSplitSlidMagic[8] = { 'D', 'S', 'L', 'I', 'D', '0', '0', '2' };
+static const char     kSplitSlidRoot[]   = "/private/var/db/dyld/darling-slid";
+static const uint64_t kSplitSlidReserve  = 2ULL * 1024 * 1024 * 1024;   // free space that must stay after a build
+static const uint32_t kSplitSlidMaxGenerations = 4;                     // published directories before a new one is refused
+
+struct SplitSlidManifest {
+    char        magic[8];
+    uint32_t    format;
+    uint32_t    signingNoop;
+    uint64_t    key;
+    uint32_t    mapCount;
+    uint32_t    reserved;
+    uint64_t    pagesWithChains;
+    uint64_t    plainRebased;
+    uint64_t    authSigned;
+    struct {
+        uint32_t    mappingIndex;
+        uint32_t    pad;
+        uint64_t    address;
+        uint64_t    size;
+    } maps[kSplitMaxMappings];
+};
+
+// true when signing a pointer returns it unchanged for both keys the cache uses (IA, DA): PAC keys are off, so the rebased content does
+// not depend on the process. Only call it on a host with pointer authentication (splitCachePointerAuthError() == nullptr).
+static bool splitSlidSigningIsNoop()
+{
+    const uint64_t probe = 0x100001000ULL;
+    return MachOLoaded::ChainedFixupPointerOnDisk::Arm64e::signPointer(probe, (void*)0x7ffff0001230ULL, true, 0x1234, 0) == probe
+        && MachOLoaded::ChainedFixupPointerOnDisk::Arm64e::signPointer(probe, (void*)0x7ffff0001230ULL, true, 0x4321, 2) == probe;
+}
+
+static void splitSlidHash(uint64_t* h, const void* data, size_t length)
+{
+    const uint8_t* p = (const uint8_t*)data;
+    for (size_t i = 0; i != length; ++i)
+        *h = (*h ^ p[i]) * 1099511628211ULL;
+}
+
+// The identity of the rebased content: the format version, the main file's header identity, every file's inode, size and
+// modification time, the mapping table, and the bytes of every slide info (they say which pointers are rewritten and how).
+// Returns false when a file or slide info cannot be read: no key, no feature.
+static bool splitSlidKey(const dyld_cache_header& mainHeader, const uint8_t (*subUuids)[16], uint32_t subCount, const SplitMapping* mappings,
+                         uint32_t mappingCount, const SplitCacheFiles& files, uint64_t* keyOut)
+{
+    uint64_t h = 14695981039346656037ULL;
+    const uint32_t format = kSplitSlidFormat;
+    splitSlidHash(&h, &format, sizeof(format));
+    splitSlidHash(&h, mainHeader.magic, sizeof(mainHeader.magic));
+    splitSlidHash(&h, mainHeader.uuid, sizeof(mainHeader.uuid));
+    splitSlidHash(&h, &mainHeader.platform, sizeof(mainHeader.platform));
+    splitSlidHash(&h, &mainHeader.sharedRegionStart, sizeof(mainHeader.sharedRegionStart));
+    splitSlidHash(&h, &mainHeader.sharedRegionSize, sizeof(mainHeader.sharedRegionSize));
+    for (uint32_t i = 0; i != subCount; ++i)
+        splitSlidHash(&h, subUuids[i], 16);
+    for (uint32_t i = 0; i != files.count; ++i) {
+        struct stat st;
+        if ( ::fstat(files.fds[i], &st) != 0 )
+            return false;
+        const uint64_t ino = (uint64_t)st.st_ino, size = (uint64_t)st.st_size;
+        const int64_t sec = (int64_t)st.st_mtimespec.tv_sec, nsec = (int64_t)st.st_mtimespec.tv_nsec;
+        splitSlidHash(&h, &ino, sizeof(ino));
+        splitSlidHash(&h, &size, sizeof(size));
+        splitSlidHash(&h, &sec, sizeof(sec));
+        splitSlidHash(&h, &nsec, sizeof(nsec));
+    }
+    for (uint32_t i = 0; i != mappingCount; ++i) {
+        const dyld_cache_mapping_and_slide_info& info = mappings[i].info;
+        splitSlidHash(&h, &info.address, sizeof(uint64_t));
+        splitSlidHash(&h, &info.size, sizeof(uint64_t));
+        splitSlidHash(&h, &info.fileOffset, sizeof(uint64_t));
+        splitSlidHash(&h, &info.slideInfoFileOffset, sizeof(uint64_t));
+        splitSlidHash(&h, &info.slideInfoFileSize, sizeof(uint64_t));
+        splitSlidHash(&h, &mappings[i].file, sizeof(uint32_t));
+        if ( info.slideInfoFileSize != 0 ) {
+            if ( info.slideInfoFileSize > kSplitMaxSlideInfo )
+                return false;
+            uint8_t* bytes = (uint8_t*)::malloc((size_t)info.slideInfoFileSize);
+            const bool ok = (bytes != nullptr) && preadAll(files.fds[mappings[i].file], info.slideInfoFileOffset, bytes, (size_t)info.slideInfoFileSize);
+            if ( ok )
+                splitSlidHash(&h, bytes, (size_t)info.slideInfoFileSize);
+            ::free(bytes);
+            if ( !ok )
+                return false;
+        }
+    }
+    *keyOut = h;
+    return true;
+}
+
+static void splitSlidName(uint64_t key, char* out)
+{
+    static const char hex[] = "0123456789abcdef";
+    for (int i = 0; i != 16; ++i)
+        out[i] = hex[(key >> (60 - 4 * i)) & 0xF];
+    out[16] = '\0';
+}
+
+// A file of a published directory, opened through the directory descriptor: a regular file of this user that nobody else can write.
+static bool splitSlidCheckedOpenAt(int dirFd, const char* name, uint64_t expectedSize, int* fdOut)
+{
+    const int fd = ::openat(dirFd, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if ( fd == -1 )
+        return false;
+    struct stat st;
+    if ( (::fstat(fd, &st) != 0) || !S_ISREG(st.st_mode) || (st.st_uid != ::geteuid()) || ((st.st_mode & (S_IWGRP | S_IWOTH | S_ISUID | S_ISGID)) != 0)
+      || ((uint64_t)st.st_size != expectedSize) ) {
+        ::close(fd);
+        return false;
+    }
+    *fdOut = fd;
+    return true;
+}
+
+static bool splitSlidCheckedDir(int parentFd, const char* name, int* fdOut)
+{
+    const int fd = ::openat(parentFd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if ( fd == -1 )
+        return false;
+    struct stat st;
+    if ( (::fstat(fd, &st) != 0) || !S_ISDIR(st.st_mode) || (st.st_uid != ::geteuid()) || ((st.st_mode & (S_IWGRP | S_IWOTH)) != 0) ) {
+        ::close(fd);
+        return false;
+    }
+    *fdOut = fd;
+    return true;
+}
+
+struct SplitSlidUse {
+    int         fds[kSplitMaxMappings];
+    bool        have = false;
+    SplitSlidManifest manifest;
+    SplitSlidUse() { for (uint32_t i = 0; i != kSplitMaxMappings; ++i) fds[i] = -1; }
+    ~SplitSlidUse() { for (uint32_t i = 0; i != kSplitMaxMappings; ++i) if ( fds[i] != -1 ) ::close(fds[i]); }
+};
+
+// Opens and validates the published files for key, all through one descriptor of the generation's directory (so a symlink or a
+// re-publish cannot mix generations). On success every mapping with slide info has a descriptor in use->fds.
+static bool splitSlidOpen(uint64_t key, const SplitMapping* mappings, uint32_t mappingCount, SplitSlidUse* use, const char** why, bool* fileLevelFailure = nullptr)
+{
+    if ( fileLevelFailure != nullptr )
+        *fileLevelFailure = false;
+    char name[17];
+    char file[32];
+    int rootFd = -1, dirFd = -1, fd = -1;
+    bool ok = false;
+    splitSlidName(key, name);
+    rootFd = dyld3::open(kSplitSlidRoot, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, 0);
+    if ( rootFd == -1 ) {
+        *why = "no cache directory";
+        return false;
+    }
+    struct stat rootStat;
+    if ( (::fstat(rootFd, &rootStat) != 0) || (rootStat.st_uid != ::geteuid()) || ((rootStat.st_mode & (S_IWGRP | S_IWOTH)) != 0) ) {
+        ::close(rootFd);
+        *why = "cache directory not trusted";
+        return false;
+    }
+    if ( !splitSlidCheckedDir(rootFd, name, &dirFd) ) {
+        ::close(rootFd);
+        *why = "no generation for this cache";
+        return false;
+    }
+    ::close(rootFd);
+    // from here a failure is about the files of the generation: only then may the builder replace it
+    if ( fileLevelFailure != nullptr )
+        *fileLevelFailure = true;
+    do {
+        if ( !splitSlidCheckedOpenAt(dirFd, "manifest", sizeof(SplitSlidManifest), &fd) ) {
+            *why = "no usable manifest";
+            break;
+        }
+        const bool read = preadAll(fd, 0, &use->manifest, sizeof(use->manifest));
+        ::close(fd);
+        const SplitSlidManifest& m = use->manifest;
+        if ( !read || (memcmp(m.magic, kSplitSlidMagic, sizeof(m.magic)) != 0) || (m.format != kSplitSlidFormat) || (m.key != key) || (m.signingNoop != 1) ) {
+            *why = "manifest does not match";
+            break;
+        }
+        uint32_t expected = 0;
+        bool good = true;
+        for (uint32_t i = 0; good && (i != mappingCount); ++i) {
+            if ( mappings[i].info.slideInfoFileSize == 0 )
+                continue;
+            if ( (expected >= m.mapCount) || (expected >= kSplitMaxMappings) || (m.maps[expected].mappingIndex != i) || (m.maps[expected].address != mappings[i].info.address)
+              || (m.maps[expected].size != mappings[i].info.size) ) {
+                *why = "manifest mapping table differs";
+                good = false;
+                break;
+            }
+            ::snprintf(file, sizeof(file), "map-%u.bin", i);
+            if ( !splitSlidCheckedOpenAt(dirFd, file, mappings[i].info.size, &fd) ) {
+                *why = "map file missing or not trusted";
+                good = false;
+                break;
+            }
+            use->fds[i] = fd;
+            ++expected;
+        }
+        if ( !good )
+            break;
+        if ( expected != m.mapCount ) {
+            *why = "manifest has more mappings";
+            break;
+        }
+        use->have = true;
+        ok = true;
+    } while ( false );
+    if ( ok && (fileLevelFailure != nullptr) )
+        *fileLevelFailure = false;
+    ::close(dirFd);
+    return ok;
+}
+
+static bool splitSlidMakeDirs()
+{
+    // mkdir -p of the root: the parents are the prefix's own directories
+    char path[sizeof(kSplitSlidRoot)];
+    memcpy(path, kSplitSlidRoot, sizeof(kSplitSlidRoot));
+    for (char* p = path + 1; *p != '\0'; ++p) {
+        if ( *p != '/' )
+            continue;
+        *p = '\0';
+        if ( (::mkdir(path, 0755) != 0) && (errno != EEXIST) )
+            return false;
+        *p = '/';
+    }
+    return (::mkdir(path, 0700) == 0) || (errno == EEXIST);
+}
+
+static bool splitSlidWriteAll(int fd, const void* data, uint64_t length)
+{
+    const uint8_t* p = (const uint8_t*)data;
+    uint64_t offset = 0;
+    while ( offset != length ) {
+        const uint64_t chunk = ((length - offset) > (64ULL << 20)) ? (64ULL << 20) : (length - offset);
+        const ssize_t n = ::pwrite(fd, p + offset, (size_t)chunk, (off_t)offset);
+        if ( n <= 0 )
+            return false;
+        offset += (uint64_t)n;
+    }
+    return true;
+}
+
+static void splitSlidRemoveGeneration(const char* dir)
+{
+    // only the files this scheme creates; anything else keeps the directory (and rmdir fails)
+    char path[PATH_MAX];
+    for (uint32_t i = 0; i != kSplitMaxMappings; ++i) {
+        ::snprintf(path, sizeof(path), "%s/map-%u.bin", dir, i);
+        ::unlink(path);
+    }
+    ::snprintf(path, sizeof(path), "%s/manifest", dir);
+    ::unlink(path);
+    ::rmdir(dir);
+}
+
+static bool splitSlidFreeSpaceFor(uint64_t bytes)
+{
+    struct statfs fs;
+    return (::statfs(kSplitSlidRoot, &fs) == 0) && ((uint64_t)fs.f_bavail * (uint64_t)fs.f_bsize >= bytes + kSplitSlidReserve);
+}
+
+// Writes the rebased content of the mappings with slide info and publishes it. Never fails the map: any problem leaves nothing behind.
+// Called with the mappings holding the rebased content and nothing else written to them.
+static void splitSlidPublish(uint64_t key, const SplitMapping* mappings, uint32_t mappingCount, const SplitCacheMapStats& stats, bool verbose)
+{
+    uint64_t total = 0;
+    for (uint32_t i = 0; i != mappingCount; ++i)
+        if ( mappings[i].info.slideInfoFileSize != 0 )
+            total += mappings[i].info.size;
+    if ( total == 0 )
+        return;
+    if ( !splitSlidMakeDirs() )
+        return;
+    {
+        // never build in a root that readers would not trust, or they would never use what is built
+        struct stat rootStat;
+        if ( (::stat(kSplitSlidRoot, &rootStat) != 0) || !S_ISDIR(rootStat.st_mode) || (rootStat.st_uid != ::geteuid()) || ((rootStat.st_mode & (S_IWGRP | S_IWOTH)) != 0) )
+            return;
+    }
+    if ( !splitSlidFreeSpaceFor(total) ) {
+        if ( verbose )
+            dyld::log("dyld: pre-rebased cache not built: less than %llu MiB free\n", (unsigned long long)((total + kSplitSlidReserve) >> 20));
+        return;
+    }
+    char lockPath[PATH_MAX];
+    ::snprintf(lockPath, sizeof(lockPath), "%s/.lock", kSplitSlidRoot);
+    const int lockFd = dyld3::open(lockPath, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if ( lockFd == -1 )
+        return;
+    if ( ::flock(lockFd, LOCK_EX | LOCK_NB) != 0 ) {
+        ::close(lockFd);
+        return;
+    }
+    // Under the lock every temporary directory is dead (a live builder holds the lock; the kernel drops it when a builder dies), and
+    // the published ones are counted: the number of generations is bounded because nothing here removes a good one.
+    char name[17];
+    char finalDir[PATH_MAX];
+    char tmpDir[PATH_MAX];
+    char path[PATH_MAX];
+    uint32_t generations = 0;
+    if ( DIR* dirp = ::opendir(kSplitSlidRoot) ) {
+        while ( const struct dirent* ent = ::readdir(dirp) ) {
+            if ( ent->d_name[0] == '.' )
+                continue;
+            ::snprintf(path, sizeof(path), "%s/%s", kSplitSlidRoot, ent->d_name);
+            if ( strstr(ent->d_name, ".tmp-") != nullptr ) {
+                splitSlidRemoveGeneration(path);
+            }
+            else {
+                // a generation is a directory named by 16 hex digits
+                bool isGeneration = (strlen(ent->d_name) == 16);
+                for (const char* c = ent->d_name; isGeneration && (*c != '\0'); ++c)
+                    isGeneration = ((*c >= '0') && (*c <= '9')) || ((*c >= 'a') && (*c <= 'f'));
+                if ( isGeneration )
+                    ++generations;
+            }
+        }
+        ::closedir(dirp);
+    }
+    splitSlidName(key, name);
+    ::snprintf(finalDir, sizeof(finalDir), "%s/%s", kSplitSlidRoot, name);
+    struct stat st;
+    // A published directory that this process could not use is damaged (a truncated file, a changed mode, a manifest of another
+    // build): remove the files this scheme created in it and publish a new one. Readers that have a file open keep their inode.
+    // Another process may have published while this one rebased: look again under the lock and build nothing when the files are good.
+    // Only a failure about the files of the generation lets the builder replace it (not an untrusted root, not a missing descriptor).
+    {
+        SplitSlidUse again;
+        const char* againWhy = nullptr;
+        bool fileLevel = false;
+        if ( splitSlidOpen(key, mappings, mappingCount, &again, &againWhy, &fileLevel) || (!fileLevel && (::lstat(finalDir, &st) == 0)) ) {
+            ::flock(lockFd, LOCK_UN);
+            ::close(lockFd);
+            return;
+        }
+    }
+    // (a symlink or anything that is not a directory of this user at that name is not ours to touch: no build then)
+    if ( ::lstat(finalDir, &st) == 0 ) {
+        if ( S_ISDIR(st.st_mode) && (st.st_uid == ::geteuid()) ) {
+            splitSlidRemoveGeneration(finalDir);
+            if ( generations != 0 )
+                --generations;
+        }
+    }
+    bool ok = (::lstat(finalDir, &st) != 0) && (generations < kSplitSlidMaxGenerations);
+    if ( !ok && verbose )
+        dyld::log("dyld: pre-rebased cache not built: %u generations already published\n", generations);
+    ::snprintf(tmpDir, sizeof(tmpDir), "%s/%s.tmp-%d-%llx", kSplitSlidRoot, name, (int)::getpid(), (unsigned long long)mach_absolute_time());
+    SplitSlidManifest* manifest = ok ? (SplitSlidManifest*)::calloc(1, sizeof(SplitSlidManifest)) : nullptr;
+    ok = ok && (manifest != nullptr) && (::mkdir(tmpDir, 0700) == 0);
+    uint32_t mapCount = 0;
+    for (uint32_t i = 0; ok && (i != mappingCount); ++i) {
+        if ( mappings[i].info.slideInfoFileSize == 0 )
+            continue;
+        // free space is checked before each file again: other prefixes build too, and their locks are not ours
+        ok = splitSlidFreeSpaceFor(mappings[i].info.size);
+        if ( !ok )
+            break;
+        ::snprintf(path, sizeof(path), "%s/map-%u.bin", tmpDir, i);
+        const int fd = dyld3::open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+        ok = (fd != -1);
+        if ( ok ) {
+            // every error aborts the build: ENOSPC and EIO often show only at fsync
+            ok = splitSlidWriteAll(fd, (const void*)(uintptr_t)mappings[i].info.address, mappings[i].info.size) && (::fsync(fd) == 0) && (::fchmod(fd, 0444) == 0);
+            ok = (::close(fd) == 0) && ok;
+        }
+        manifest->maps[mapCount].mappingIndex = i;
+        manifest->maps[mapCount].address = mappings[i].info.address;
+        manifest->maps[mapCount].size = mappings[i].info.size;
+        ++mapCount;
+    }
+    if ( ok ) {
+        memcpy(manifest->magic, kSplitSlidMagic, sizeof(manifest->magic));
+        manifest->format = kSplitSlidFormat;
+        manifest->signingNoop = 1;
+        manifest->key = key;
+        manifest->mapCount = mapCount;
+        manifest->pagesWithChains = stats.pagesWithChains;
+        manifest->plainRebased = stats.plainRebased;
+        manifest->authSigned = stats.authSigned;
+        ::snprintf(path, sizeof(path), "%s/manifest", tmpDir);
+        const int fd = dyld3::open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+        ok = (fd != -1);
+        if ( ok ) {
+            ok = splitSlidWriteAll(fd, manifest, sizeof(*manifest)) && (::fsync(fd) == 0) && (::fchmod(fd, 0444) == 0);
+            ok = (::close(fd) == 0) && ok;
+        }
+    }
+    if ( ok ) {
+        const int tmpFd = dyld3::open(tmpDir, O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
+        if ( tmpFd != -1 ) {
+            ok = (::fsync(tmpFd) == 0);
+            ::close(tmpFd);
+        }
+    }
+    if ( ok )
+        ok = (::rename(tmpDir, finalDir) == 0);
+    if ( !ok )
+        splitSlidRemoveGeneration(tmpDir);
+    else {
+        const int rootFd = dyld3::open(kSplitSlidRoot, O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
+        if ( rootFd != -1 ) {
+            ::fsync(rootFd);
+            ::close(rootFd);
+        }
+        if ( verbose )
+            dyld::log("dyld: pre-rebased cache published (%llu MiB)\n", (unsigned long long)(total >> 20));
+    }
+    ::free(manifest);
+    ::flock(lockFd, LOCK_UN);
+    ::close(lockFd);
+}
+
 bool mapSplitCachePrivate(const char* mainCachePath, bool verbose, SharedCacheLoadInfo* results, SplitCacheMapStats* stats,
                           SplitCacheAuthMode authMode)
 {
@@ -1488,6 +1917,7 @@ bool mapSplitCachePrivate(const char* mainCachePath, bool verbose, SharedCacheLo
     const char* error = nullptr;
     int mainFd;
     uint64_t mainLength;
+    uint8_t slidSubUuids[kSplitMaxSubCaches][16];
     dyld_cache_header mainHeader;
     const size_t mainPathLength = strlen(mainCachePath);
 
@@ -1557,6 +1987,7 @@ bool mapSplitCachePrivate(const char* mainCachePath, bool verbose, SharedCacheLo
             results->errorMessage = "split cache sub-cache does not match the main file";
             return false;
         }
+        memcpy(slidSubUuids[i], entry.uuid, 16);
         const uint32_t firstMapping = mappingCount;
         if ( (error = loadSplitFileMappings(fd, length, header, i + 1, regionStart, regionSize, mappings, &mappingCount)) != nullptr ) {
             results->errorMessage = error;
@@ -1568,6 +1999,19 @@ bool mapSplitCachePrivate(const char* mainCachePath, bool verbose, SharedCacheLo
         }
     }
 
+    // Pre-rebased files of this cache, when the feature is on and signing is a no-op in this process
+    // the probe uses the PAC instructions, which only a host with pointer authentication can execute
+    const bool slidWanted = gSplitSlidEnabled && (authMode == kSplitCacheAuthSign) && (splitCachePointerAuthError() == nullptr) && splitSlidSigningIsNoop();
+    uint64_t slidKey = 0;
+    SplitSlidUse slidUse;
+    const char* slidWhy = nullptr;
+    bool slidUsed = false;
+    if ( slidWanted ) {
+        if ( splitSlidKey(mainHeader, slidSubUuids, subCacheCount, mappings, mappingCount, files, &slidKey) )
+            slidUsed = splitSlidOpen(slidKey, mappings, mappingCount, &slidUse, &slidWhy);
+        else
+            slidWhy = "no key (a file or a slide info is unreadable)";
+    }
     gDarlingPhase[8] += mach_absolute_time() - dtM0;
     dtM0 = mach_absolute_time();
     // Reserve the whole region first so that a collision fails before any live mapping is replaced.
@@ -1576,8 +2020,16 @@ bool mapSplitCachePrivate(const char* mainCachePath, bool verbose, SharedCacheLo
         results->errorMessage = "could not reserve unoccupied private shared cache region";
         return false;
     }
+    bool slidMapped[kSplitMaxMappings] = { false };
     for (uint32_t i = 0; i != mappingCount; ++i) {
         void* address = (void*)(uintptr_t)mappings[i].info.address;
+        if ( slidUsed && (slidUse.fds[i] != -1) ) {
+            // the rebased content of this mapping; a failure here maps the original and rebases it as before
+            if ( ::mmap(address, (size_t)mappings[i].info.size, PROT_READ | PROT_WRITE, MAP_FIXED | MAP_PRIVATE, slidUse.fds[i], 0) == address ) {
+                slidMapped[i] = true;
+                continue;
+            }
+        }
         if ( ::mmap(address, (size_t)mappings[i].info.size, PROT_READ, MAP_FIXED | MAP_PRIVATE,
                     files.fds[mappings[i].file], (off_t)mappings[i].info.fileOffset) != address ) {
             results->errorMessage = "could not mmap() part of split dyld cache";
@@ -1589,7 +2041,7 @@ bool mapSplitCachePrivate(const char* mainCachePath, bool verbose, SharedCacheLo
     dtM0 = mach_absolute_time();
     for (uint32_t i = 0; i != mappingCount; ++i) {
         const dyld_cache_mapping_and_slide_info& info = mappings[i].info;
-        if ( info.slideInfoFileSize == 0 )
+        if ( (info.slideInfoFileSize == 0) || slidMapped[i] )
             continue;
         uint8_t* slideInfo = (uint8_t*)::malloc((size_t)info.slideInfoFileSize);
         bool ok = (slideInfo != nullptr) && preadAll(files.fds[mappings[i].file], info.slideInfoFileOffset, slideInfo, (size_t)info.slideInfoFileSize);
@@ -1612,6 +2064,19 @@ bool mapSplitCachePrivate(const char* mainCachePath, bool verbose, SharedCacheLo
         }
     }
 
+    bool allSlid = slidUsed;
+    for (uint32_t i = 0; i != mappingCount; ++i)
+        if ( (mappings[i].info.slideInfoFileSize != 0) && !slidMapped[i] )
+            allSlid = false;
+    if ( allSlid ) {
+        stats->pagesWithChains = slidUse.manifest.pagesWithChains;
+        stats->plainRebased = slidUse.manifest.plainRebased;
+        stats->authSigned = slidUse.manifest.authSigned;
+    }
+    else if ( slidWanted && !slidUsed && (slidKey != 0) && (stats->authChanged == 0) && (stats->authLeftAlone == 0) )
+        splitSlidPublish(slidKey, mappings, mappingCount, *stats, verbose);
+    if ( verbose && slidWanted )
+        dyld::log("dyld: pre-rebased cache %s%s\n", allSlid ? "used" : "not used: ", allSlid ? "" : (slidWhy != nullptr ? slidWhy : "partly mapped"));
     gDarlingPhase[10] += mach_absolute_time() - dtM0;
     dtM0 = mach_absolute_time();
     for (uint32_t i = 0; i != mappingCount; ++i) {

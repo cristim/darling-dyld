@@ -2594,6 +2594,9 @@ void processDyldEnvironmentVariable(const char* key, const char* value, const ch
 	else if ( (strcmp(key, "DYLD_SHARED_CACHE_SPLIT_POLICY") == 0) && gLinkContext.allowEnvVarsSharedCache && gLinkContext.allowEnvVarsPath ) {
 		sSharedCacheSplitPolicy = value;
 	}
+	else if ( (strcmp(key, "DYLD_SHARED_CACHE_SPLIT_SLID") == 0) && gLinkContext.allowEnvVarsSharedCache && gLinkContext.allowEnvVarsPath && !issetugid() ) {
+		dyld3::gSplitSlidEnabled = (strcmp(value, "1") == 0);
+	}
 #endif
 	else if ( strcmp(key, "DYLD_USE_CLOSURES") == 0 ) {
 		// Handled elsewhere
