@@ -1,4 +1,6 @@
 #include "DarlingCollectMissing.h"
+#include "dyld2.h"
+#include "ImageLoader.h"
 
 #include <fcntl.h>
 #include <stdlib.h>
@@ -173,11 +175,22 @@ static void writeRegionHeader()
 static void collectedMissingTrap(uint64_t slot) __attribute__((noreturn));
 static void collectedMissingTrap(uint64_t slot)
 {
+	// the thunk branched here without a link, so x30 still holds the caller's return address
+	uint64_t returnAddress;
+	__asm__ volatile("mov %0, x30" : "=r"(returnAddress));
 	const SymbolInfo* info = (slot < sThunkCount) ? &sThunkSlots[slot] : nullptr;
 	const char* symbol = info ? info->symbol : "?";
 	const char* referrer = info ? info->referrer : "?";
 	const char* expectedIn = info ? info->expectedIn : "?";
-	const size_t need = strlen(symbol) + strlen(referrer) + strlen(expectedIn) + 128;
+	const char* callerImage = "?";
+	const char* callerSymbol = "?";
+	if ( const ImageLoader* image = dyld::findImageContainingAddress((const void*)returnAddress) ) {
+		callerImage = image->getPath();
+		const void* closest = nullptr;
+		if ( const char* name = image->findClosestSymbol((const void*)returnAddress, &closest) )
+			callerSymbol = name;
+	}
+	const size_t need = strlen(symbol) + strlen(referrer) + strlen(expectedIn) + strlen(callerImage) + strlen(callerSymbol) + 192;
 	char* msg = (char*)malloc(need);
 	if ( msg == nullptr )
 		dyld::halt("a collected missing symbol was called");
@@ -187,6 +200,12 @@ static void collectedMissingTrap(uint64_t slot)
 	n = appendStr(msg, n, referrer);
 	n = appendStr(msg, n, ", expected in ");
 	n = appendStr(msg, n, expectedIn);
+	n = appendStr(msg, n, ", called from ");
+	n = appendHex(msg, n, returnAddress);
+	n = appendStr(msg, n, " ");
+	n = appendStr(msg, n, callerSymbol);
+	n = appendStr(msg, n, " in ");
+	n = appendStr(msg, n, callerImage);
 	n = appendStr(msg, n, ")");
 	msg[n] = '\0';
 	dyld::halt(msg);
