@@ -1389,7 +1389,9 @@ struct ExportMemo {
 }
 
 // kind 8 is inferred from observed exports (objc classes, Swift class metadata, concrete block classes, xpc type objects; not
-// defined in the open-source headers), other kinds are left alone. The resolver decides whether a kind 8 export may be
+// defined in the open-source headers); kind 1 likewise, from the exports observed with it (CoreFoundation's constant objects:
+// ___kCFBooleanTrue/False, ___NSArray0__struct, ___NSDictionary0__struct), which are overridden like kind 0 so that cache code
+// uses the loaded CoreFoundation's objects. Other kinds are left alone. The resolver decides whether a kind 8 export may be
 // overridden: a plain libsystem_blocks or libxpc substitute leaves the __NSConcrete*Block and __xpc_type_* slots on the cache copy
 static ExportResolution& resolveExportOnce(const PatchTablesV4& t, ExportResolution* entries, const dyld_cache_image_patches_v4& p, uint32_t exportIndex,
                                            bool (^resolve)(const char* symbol, bool classExport, uint64_t* address), DyldSharedCache::DataConstLogFunc logFunc)
@@ -1399,10 +1401,10 @@ static ExportResolution& resolveExportOnce(const PatchTablesV4& t, ExportResolut
         return r;
     const char* symbol = t.names + (t.exports[exportIndex].nameKind & 0x0fffffffu);
     const uint32_t kind = t.exports[exportIndex].nameKind >> 28;
-    if ( (kind != 0) && (kind != 8) ) {
+    if ( (kind != 0) && (kind != 1) && (kind != 8) ) {
         r.state = kExportKindNotUnderstood;
         if ( logFunc != nullptr )
-            logFunc("dyld: locations of '%s' have an export kind that is not understood, left as the cache's pointers\n", symbol);
+            logFunc("dyld: locations of '%s' have an export kind (%u) that is not understood, left as the cache's pointers\n", symbol, kind);
     }
     else if ( resolve(symbol, kind == 8, &r.address) )
         r.state = kExportResolved;
