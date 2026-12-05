@@ -1485,6 +1485,48 @@ static const char* loadSplitFileMappings(int fd, uint64_t fileLength, const dyld
 // ---------------------------------------------------------------------------------------------------------------------------------
 bool gSplitSlidEnabled = false;     // DYLD_SHARED_CACHE_SPLIT_SLID=1
 
+// dyld runs before libSystem exists: its libc has no usable wrappers for these calls (a call through one crashed), so they go through
+// syscall() with the BSD numbers, as the code that maps the cache already does (syscall(294) above).
+static inline int slidMkdir(const char* path, mode_t mode)        { return (int)::syscall(SYS_mkdir, path, mode); }
+static inline int slidRmdir(const char* path)                    { return (int)::syscall(SYS_rmdir, path); }
+static inline int slidUnlink(const char* path)                   { return (int)::syscall(SYS_unlink, path); }
+static inline int slidRename(const char* from, const char* to)   { return (int)::syscall(SYS_rename, from, to); }
+static inline int slidFlock(int fd, int op)                      { return (int)::syscall(SYS_flock, fd, op); }
+static inline int slidFsync(int fd)                              { return (int)::syscall(SYS_fsync, fd); }
+static inline int slidFchmod(int fd, mode_t mode)                { return (int)::syscall(SYS_fchmod, fd, mode); }
+static inline ssize_t slidPwrite(int fd, const void* b, size_t n, off_t off) { return (ssize_t)::syscall(SYS_pwrite, fd, b, n, off); }
+static inline uid_t slidGeteuid()                                { return (uid_t)::syscall(SYS_geteuid); }
+static inline int slidGetpid()                                   { return (int)::syscall(SYS_getpid); }
+static inline int slidLstat(const char* path, struct stat* st)   { return (int)::syscall(SYS_lstat64, path, st); }
+static inline int slidStatfs(const char* path, struct statfs* fs){ return (int)::syscall(SYS_statfs64, path, fs); }
+static inline int slidOpenAt(int dirFd, const char* name, int flags) { return (int)::syscall(SYS_openat, dirFd, name, flags, 0); }
+
+// string building without snprintf (dyld's libc has no working one at this point): strlcpy/strlcat and a decimal/hex appender
+static void slidCat(char* out, size_t cap, const char* a, const char* b = nullptr, const char* c = nullptr)
+{
+    out[0] = '\0';
+    ::strlcat(out, a, cap);
+    if ( b != nullptr ) ::strlcat(out, b, cap);
+    if ( c != nullptr ) ::strlcat(out, c, cap);
+}
+static void slidUtoa(char* out, size_t cap, uint64_t v, unsigned base)
+{
+    char tmp[24];
+    int n = 0;
+    do { tmp[n++] = "0123456789abcdef"[v % base]; v /= base; } while ( v != 0 );
+    char rev[24];
+    for (int i = 0; i != n; ++i) rev[i] = tmp[n - 1 - i];
+    rev[n] = '\0';
+    ::strlcat(out, rev, cap);
+}
+// "<dir>/map-<index>.bin"
+static void slidMapPath(char* out, size_t cap, const char* dir, uint32_t index)
+{
+    slidCat(out, cap, dir, "/map-");
+    slidUtoa(out, cap, index, 10);
+    ::strlcat(out, ".bin", cap);
+}
+
 static const uint32_t kSplitSlidFormat = 2;     // bump with any change of rebaseSlideInfoV5, splitTarget, signPointer or of the manifest layout
 static const char     kSplitSlidMagic[8] = { 'D', 'S', 'L', 'I', 'D', '0', '0', '2' };
 static const char     kSplitSlidRoot[]   = "/private/var/db/dyld/darling-slid";
@@ -1587,11 +1629,11 @@ static void splitSlidName(uint64_t key, char* out)
 // A file of a published directory, opened through the directory descriptor: a regular file of this user that nobody else can write.
 static bool splitSlidCheckedOpenAt(int dirFd, const char* name, uint64_t expectedSize, int* fdOut)
 {
-    const int fd = ::openat(dirFd, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    const int fd = slidOpenAt(dirFd, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
     if ( fd == -1 )
         return false;
     struct stat st;
-    if ( (::fstat(fd, &st) != 0) || !S_ISREG(st.st_mode) || (st.st_uid != ::geteuid()) || ((st.st_mode & (S_IWGRP | S_IWOTH | S_ISUID | S_ISGID)) != 0)
+    if ( (::fstat(fd, &st) != 0) || !S_ISREG(st.st_mode) || (st.st_uid != slidGeteuid()) || ((st.st_mode & (S_IWGRP | S_IWOTH | S_ISUID | S_ISGID)) != 0)
       || ((uint64_t)st.st_size != expectedSize) ) {
         ::close(fd);
         return false;
@@ -1602,11 +1644,11 @@ static bool splitSlidCheckedOpenAt(int dirFd, const char* name, uint64_t expecte
 
 static bool splitSlidCheckedDir(int parentFd, const char* name, int* fdOut)
 {
-    const int fd = ::openat(parentFd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    const int fd = slidOpenAt(parentFd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if ( fd == -1 )
         return false;
     struct stat st;
-    if ( (::fstat(fd, &st) != 0) || !S_ISDIR(st.st_mode) || (st.st_uid != ::geteuid()) || ((st.st_mode & (S_IWGRP | S_IWOTH)) != 0) ) {
+    if ( (::fstat(fd, &st) != 0) || !S_ISDIR(st.st_mode) || (st.st_uid != slidGeteuid()) || ((st.st_mode & (S_IWGRP | S_IWOTH)) != 0) ) {
         ::close(fd);
         return false;
     }
@@ -1639,7 +1681,7 @@ static bool splitSlidOpen(uint64_t key, const SplitMapping* mappings, uint32_t m
         return false;
     }
     struct stat rootStat;
-    if ( (::fstat(rootFd, &rootStat) != 0) || (rootStat.st_uid != ::geteuid()) || ((rootStat.st_mode & (S_IWGRP | S_IWOTH)) != 0) ) {
+    if ( (::fstat(rootFd, &rootStat) != 0) || (rootStat.st_uid != slidGeteuid()) || ((rootStat.st_mode & (S_IWGRP | S_IWOTH)) != 0) ) {
         ::close(rootFd);
         *why = "cache directory not trusted";
         return false;
@@ -1676,7 +1718,7 @@ static bool splitSlidOpen(uint64_t key, const SplitMapping* mappings, uint32_t m
                 good = false;
                 break;
             }
-            ::snprintf(file, sizeof(file), "map-%u.bin", i);
+            slidCat(file, sizeof(file), "map-"); slidUtoa(file, sizeof(file), i, 10); ::strlcat(file, ".bin", sizeof(file));
             if ( !splitSlidCheckedOpenAt(dirFd, file, mappings[i].info.size, &fd) ) {
                 *why = "map file missing or not trusted";
                 good = false;
@@ -1709,11 +1751,11 @@ static bool splitSlidMakeDirs()
         if ( *p != '/' )
             continue;
         *p = '\0';
-        if ( (::mkdir(path, 0755) != 0) && (errno != EEXIST) )
+        if ( (slidMkdir(path, 0755) != 0) && (errno != EEXIST) )
             return false;
         *p = '/';
     }
-    return (::mkdir(path, 0700) == 0) || (errno == EEXIST);
+    return (slidMkdir(path, 0700) == 0) || (errno == EEXIST);
 }
 
 static bool splitSlidWriteAll(int fd, const void* data, uint64_t length)
@@ -1722,7 +1764,7 @@ static bool splitSlidWriteAll(int fd, const void* data, uint64_t length)
     uint64_t offset = 0;
     while ( offset != length ) {
         const uint64_t chunk = ((length - offset) > (64ULL << 20)) ? (64ULL << 20) : (length - offset);
-        const ssize_t n = ::pwrite(fd, p + offset, (size_t)chunk, (off_t)offset);
+        const ssize_t n = slidPwrite(fd, p + offset, (size_t)chunk, (off_t)offset);
         if ( n <= 0 )
             return false;
         offset += (uint64_t)n;
@@ -1735,18 +1777,24 @@ static void splitSlidRemoveGeneration(const char* dir)
     // only the files this scheme creates; anything else keeps the directory (and rmdir fails)
     char path[PATH_MAX];
     for (uint32_t i = 0; i != kSplitMaxMappings; ++i) {
-        ::snprintf(path, sizeof(path), "%s/map-%u.bin", dir, i);
-        ::unlink(path);
+        slidMapPath(path, sizeof(path), dir, i);
+        slidUnlink(path);
     }
-    ::snprintf(path, sizeof(path), "%s/manifest", dir);
-    ::unlink(path);
-    ::rmdir(dir);
+    slidCat(path, sizeof(path), dir, "/manifest");
+    slidUnlink(path);
+    slidRmdir(dir);
 }
 
+static bool gSlidVerbose = false;
 static bool splitSlidFreeSpaceFor(uint64_t bytes)
 {
     struct statfs fs;
-    return (::statfs(kSplitSlidRoot, &fs) == 0) && ((uint64_t)fs.f_bavail * (uint64_t)fs.f_bsize >= bytes + kSplitSlidReserve);
+    if ( gSlidVerbose )
+        dyld::log("dyld: slid: statfs, struct size %lu\n", (unsigned long)sizeof(fs));
+    const int rc = slidStatfs(kSplitSlidRoot, &fs);
+    if ( gSlidVerbose )
+        dyld::log("dyld: slid: statfs rc=%d bavail=%llu bsize=%u\n", rc, rc == 0 ? (unsigned long long)fs.f_bavail : 0ULL, rc == 0 ? (unsigned)fs.f_bsize : 0u);
+    return (rc == 0) && ((uint64_t)fs.f_bavail * (uint64_t)fs.f_bsize >= bytes + kSplitSlidReserve);
 }
 
 // Writes the rebased content of the mappings with slide info and publishes it. Never fails the map: any problem leaves nothing behind.
@@ -1759,12 +1807,19 @@ static void splitSlidPublish(uint64_t key, const SplitMapping* mappings, uint32_
             total += mappings[i].info.size;
     if ( total == 0 )
         return;
+    if ( verbose )
+        dyld::log("dyld: slid: publish start\n");
     if ( !splitSlidMakeDirs() )
         return;
+    if ( verbose )
+        dyld::log("dyld: slid: dirs made\n");
+    gSlidVerbose = verbose;
     {
         // never build in a root that readers would not trust, or they would never use what is built
+        if ( verbose )
+            dyld::log("dyld: slid: checking the root\n");
         struct stat rootStat;
-        if ( (::stat(kSplitSlidRoot, &rootStat) != 0) || !S_ISDIR(rootStat.st_mode) || (rootStat.st_uid != ::geteuid()) || ((rootStat.st_mode & (S_IWGRP | S_IWOTH)) != 0) )
+        if ( (dyld3::stat(kSplitSlidRoot, &rootStat) != 0) || !S_ISDIR(rootStat.st_mode) || (rootStat.st_uid != slidGeteuid()) || ((rootStat.st_mode & (S_IWGRP | S_IWOTH)) != 0) )
             return;
     }
     if ( !splitSlidFreeSpaceFor(total) ) {
@@ -1773,11 +1828,15 @@ static void splitSlidPublish(uint64_t key, const SplitMapping* mappings, uint32_
         return;
     }
     char lockPath[PATH_MAX];
-    ::snprintf(lockPath, sizeof(lockPath), "%s/.lock", kSplitSlidRoot);
+    slidCat(lockPath, sizeof(lockPath), kSplitSlidRoot, "/.lock");
+    if ( verbose )
+        dyld::log("dyld: slid: free space ok, taking the lock\n");
     const int lockFd = dyld3::open(lockPath, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
     if ( lockFd == -1 )
         return;
-    if ( ::flock(lockFd, LOCK_EX | LOCK_NB) != 0 ) {
+    if ( verbose )
+        dyld::log("dyld: slid: lock file open\n");
+    if ( slidFlock(lockFd, LOCK_EX | LOCK_NB) != 0 ) {
         ::close(lockFd);
         return;
     }
@@ -1788,27 +1847,49 @@ static void splitSlidPublish(uint64_t key, const SplitMapping* mappings, uint32_
     char tmpDir[PATH_MAX];
     char path[PATH_MAX];
     uint32_t generations = 0;
-    if ( DIR* dirp = ::opendir(kSplitSlidRoot) ) {
-        while ( const struct dirent* ent = ::readdir(dirp) ) {
-            if ( ent->d_name[0] == '.' )
-                continue;
-            ::snprintf(path, sizeof(path), "%s/%s", kSplitSlidRoot, ent->d_name);
-            if ( strstr(ent->d_name, ".tmp-") != nullptr ) {
-                splitSlidRemoveGeneration(path);
+    if ( verbose )
+        dyld::log("dyld: slid: lock held, scanning\n");
+    {
+        const int scanFd = dyld3::open(kSplitSlidRoot, O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
+        if ( scanFd != -1 ) {
+            // dirent entries of getdirentries64: d_ino(8) d_seekoff(8) d_reclen(2) d_namlen(2) d_type(1) d_name
+            alignas(8) char buffer[4096];
+            long base = 0;
+            for (;;) {
+                const long n = (long)::syscall(SYS_getdirentries64, scanFd, buffer, sizeof(buffer), &base);
+                if ( n <= 0 )
+                    break;
+                for (long off = 0; off < n; ) {
+                    const uint16_t reclen = *(const uint16_t*)(buffer + off + 16);
+                    const char* entName = buffer + off + 21;
+                    if ( (reclen == 0) || (entName[0] == '.') ) {
+                        if ( reclen == 0 )
+                            break;
+                        off += reclen;
+                        continue;
+                    }
+                    slidCat(path, sizeof(path), kSplitSlidRoot, "/", entName);
+                    if ( strstr(entName, ".tmp-") != nullptr ) {
+                        splitSlidRemoveGeneration(path);
+                    }
+                    else {
+                        // a generation is a directory named by 16 hex digits
+                        bool isGeneration = (strlen(entName) == 16);
+                        for (const char* c = entName; isGeneration && (*c != '\0'); ++c)
+                            isGeneration = ((*c >= '0') && (*c <= '9')) || ((*c >= 'a') && (*c <= 'f'));
+                        if ( isGeneration )
+                            ++generations;
+                    }
+                    off += reclen;
+                }
             }
-            else {
-                // a generation is a directory named by 16 hex digits
-                bool isGeneration = (strlen(ent->d_name) == 16);
-                for (const char* c = ent->d_name; isGeneration && (*c != '\0'); ++c)
-                    isGeneration = ((*c >= '0') && (*c <= '9')) || ((*c >= 'a') && (*c <= 'f'));
-                if ( isGeneration )
-                    ++generations;
-            }
+            ::close(scanFd);
         }
-        ::closedir(dirp);
     }
     splitSlidName(key, name);
-    ::snprintf(finalDir, sizeof(finalDir), "%s/%s", kSplitSlidRoot, name);
+    slidCat(finalDir, sizeof(finalDir), kSplitSlidRoot, "/", name);
+    if ( verbose )
+        dyld::log("dyld: slid: scanned, %u generations\n", generations);
     struct stat st;
     // A published directory that this process could not use is damaged (a truncated file, a changed mode, a manifest of another
     // build): remove the files this scheme created in it and publish a new one. Readers that have a file open keep their inode.
@@ -1818,26 +1899,28 @@ static void splitSlidPublish(uint64_t key, const SplitMapping* mappings, uint32_
         SplitSlidUse again;
         const char* againWhy = nullptr;
         bool fileLevel = false;
-        if ( splitSlidOpen(key, mappings, mappingCount, &again, &againWhy, &fileLevel) || (!fileLevel && (::lstat(finalDir, &st) == 0)) ) {
-            ::flock(lockFd, LOCK_UN);
+        if ( splitSlidOpen(key, mappings, mappingCount, &again, &againWhy, &fileLevel) || (!fileLevel && (slidLstat(finalDir, &st) == 0)) ) {
+            slidFlock(lockFd, LOCK_UN);
             ::close(lockFd);
             return;
         }
     }
     // (a symlink or anything that is not a directory of this user at that name is not ours to touch: no build then)
-    if ( ::lstat(finalDir, &st) == 0 ) {
-        if ( S_ISDIR(st.st_mode) && (st.st_uid == ::geteuid()) ) {
+    if ( slidLstat(finalDir, &st) == 0 ) {
+        if ( S_ISDIR(st.st_mode) && (st.st_uid == slidGeteuid()) ) {
             splitSlidRemoveGeneration(finalDir);
             if ( generations != 0 )
                 --generations;
         }
     }
-    bool ok = (::lstat(finalDir, &st) != 0) && (generations < kSplitSlidMaxGenerations);
+    bool ok = (slidLstat(finalDir, &st) != 0) && (generations < kSplitSlidMaxGenerations);
     if ( !ok && verbose )
         dyld::log("dyld: pre-rebased cache not built: %u generations already published\n", generations);
-    ::snprintf(tmpDir, sizeof(tmpDir), "%s/%s.tmp-%d-%llx", kSplitSlidRoot, name, (int)::getpid(), (unsigned long long)mach_absolute_time());
+    slidCat(tmpDir, sizeof(tmpDir), kSplitSlidRoot, "/", name); ::strlcat(tmpDir, ".tmp-", sizeof(tmpDir)); slidUtoa(tmpDir, sizeof(tmpDir), (uint64_t)slidGetpid(), 10); ::strlcat(tmpDir, "-", sizeof(tmpDir)); slidUtoa(tmpDir, sizeof(tmpDir), mach_absolute_time(), 16);
     SplitSlidManifest* manifest = ok ? (SplitSlidManifest*)::calloc(1, sizeof(SplitSlidManifest)) : nullptr;
-    ok = ok && (manifest != nullptr) && (::mkdir(tmpDir, 0700) == 0);
+    ok = ok && (manifest != nullptr) && (slidMkdir(tmpDir, 0700) == 0);
+    if ( verbose )
+        dyld::log("dyld: slid: tmp dir %s ok=%d\n", tmpDir, (int)ok);
     uint32_t mapCount = 0;
     for (uint32_t i = 0; ok && (i != mappingCount); ++i) {
         if ( mappings[i].info.slideInfoFileSize == 0 )
@@ -1846,14 +1929,16 @@ static void splitSlidPublish(uint64_t key, const SplitMapping* mappings, uint32_
         ok = splitSlidFreeSpaceFor(mappings[i].info.size);
         if ( !ok )
             break;
-        ::snprintf(path, sizeof(path), "%s/map-%u.bin", tmpDir, i);
+        slidMapPath(path, sizeof(path), tmpDir, i);
         const int fd = dyld3::open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
         ok = (fd != -1);
         if ( ok ) {
             // every error aborts the build: ENOSPC and EIO often show only at fsync
-            ok = splitSlidWriteAll(fd, (const void*)(uintptr_t)mappings[i].info.address, mappings[i].info.size) && (::fsync(fd) == 0) && (::fchmod(fd, 0444) == 0);
+            ok = splitSlidWriteAll(fd, (const void*)(uintptr_t)mappings[i].info.address, mappings[i].info.size) && (slidFsync(fd) == 0) && (slidFchmod(fd, 0444) == 0);
             ok = (::close(fd) == 0) && ok;
         }
+        if ( verbose )
+            dyld::log("dyld: slid: wrote map %u ok=%d\n", i, (int)ok);
         manifest->maps[mapCount].mappingIndex = i;
         manifest->maps[mapCount].address = mappings[i].info.address;
         manifest->maps[mapCount].size = mappings[i].info.size;
@@ -1868,36 +1953,36 @@ static void splitSlidPublish(uint64_t key, const SplitMapping* mappings, uint32_
         manifest->pagesWithChains = stats.pagesWithChains;
         manifest->plainRebased = stats.plainRebased;
         manifest->authSigned = stats.authSigned;
-        ::snprintf(path, sizeof(path), "%s/manifest", tmpDir);
+        slidCat(path, sizeof(path), tmpDir, "/manifest");
         const int fd = dyld3::open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
         ok = (fd != -1);
         if ( ok ) {
-            ok = splitSlidWriteAll(fd, manifest, sizeof(*manifest)) && (::fsync(fd) == 0) && (::fchmod(fd, 0444) == 0);
+            ok = splitSlidWriteAll(fd, manifest, sizeof(*manifest)) && (slidFsync(fd) == 0) && (slidFchmod(fd, 0444) == 0);
             ok = (::close(fd) == 0) && ok;
         }
     }
     if ( ok ) {
         const int tmpFd = dyld3::open(tmpDir, O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
         if ( tmpFd != -1 ) {
-            ok = (::fsync(tmpFd) == 0);
+            ok = (slidFsync(tmpFd) == 0);
             ::close(tmpFd);
         }
     }
     if ( ok )
-        ok = (::rename(tmpDir, finalDir) == 0);
+        ok = (slidRename(tmpDir, finalDir) == 0);
     if ( !ok )
         splitSlidRemoveGeneration(tmpDir);
     else {
         const int rootFd = dyld3::open(kSplitSlidRoot, O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
         if ( rootFd != -1 ) {
-            ::fsync(rootFd);
+            slidFsync(rootFd);
             ::close(rootFd);
         }
         if ( verbose )
             dyld::log("dyld: pre-rebased cache published (%llu MiB)\n", (unsigned long long)(total >> 20));
     }
     ::free(manifest);
-    ::flock(lockFd, LOCK_UN);
+    slidFlock(lockFd, LOCK_UN);
     ::close(lockFd);
 }
 
@@ -2007,6 +2092,8 @@ bool mapSplitCachePrivate(const char* mainCachePath, bool verbose, SharedCacheLo
     const char* slidWhy = nullptr;
     bool slidUsed = false;
     if ( slidWanted ) {
+        if ( verbose )
+            dyld::log("dyld: slid: wanted, computing the key\n");
         if ( splitSlidKey(mainHeader, slidSubUuids, subCacheCount, mappings, mappingCount, files, &slidKey) )
             slidUsed = splitSlidOpen(slidKey, mappings, mappingCount, &slidUse, &slidWhy);
         else
