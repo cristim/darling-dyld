@@ -189,6 +189,14 @@ typedef const char* (*dyld_image_state_change_handler)(enum dyld_image_states st
 // about any particular file format.
 //
 //
+// Darling timing instrumentation (DYLD_PRINT_STATISTICS_DETAILS): 0 mapSplitCachePrivate, 1 cache path lookup, 2 loaded-image scan,
+// 3 policy and stat, 4 instantiateFromCache, 5 checkandAddImage, 6 policy file load
+extern uint64_t gDarlingPhase[16];
+extern uint32_t gDarlingCount[4];
+extern uint32_t gDarlingCacheImages;
+struct DarlingScopeTimer { uint64_t t0; int idx; DarlingScopeTimer(int i); ~DarlingScopeTimer(); };
+extern uint64_t gDarlingMapPages, gDarlingMapMappings, gDarlingMapRebased;
+
 class ImageLoader {
 public:
 
@@ -841,6 +849,7 @@ protected:
 	static uint32_t				fgSymbolTrieSearchs;
 	static uint64_t				fgTotalBytesMapped;
 	static uint64_t				fgTotalLoadLibrariesTime;
+
 public:
 	static uint64_t				fgTotalObjCSetupTime;
 	static uint64_t				fgTotalDebuggerPausedTime;

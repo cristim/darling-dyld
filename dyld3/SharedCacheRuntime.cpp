@@ -72,6 +72,8 @@ namespace dyld {
 #endif
 }
 
+#include <mach/mach_time.h>
+extern uint64_t gDarlingPhase[16];
 
 namespace dyld3 {
 
@@ -1471,6 +1473,7 @@ static const char* loadSplitFileMappings(int fd, uint64_t fileLength, const dyld
 bool mapSplitCachePrivate(const char* mainCachePath, bool verbose, SharedCacheLoadInfo* results, SplitCacheMapStats* stats,
                           SplitCacheAuthMode authMode)
 {
+    uint64_t dtM0 = mach_absolute_time();
     memset(stats, 0, sizeof(*stats));
     results->loadAddress = nullptr;
     results->slide = 0;
@@ -1563,6 +1566,8 @@ bool mapSplitCachePrivate(const char* mainCachePath, bool verbose, SharedCacheLo
         }
     }
 
+    gDarlingPhase[8] += mach_absolute_time() - dtM0;
+    dtM0 = mach_absolute_time();
     // Reserve the whole region first so that a collision fails before any live mapping is replaced.
     DarlingCacheReservation reservation;
     if ( !reservation.acquire(regionStart, regionSize) ) {
@@ -1578,6 +1583,8 @@ bool mapSplitCachePrivate(const char* mainCachePath, bool verbose, SharedCacheLo
         }
     }
 
+    gDarlingPhase[9] += mach_absolute_time() - dtM0;
+    dtM0 = mach_absolute_time();
     for (uint32_t i = 0; i != mappingCount; ++i) {
         const dyld_cache_mapping_and_slide_info& info = mappings[i].info;
         if ( info.slideInfoFileSize == 0 )
@@ -1603,6 +1610,8 @@ bool mapSplitCachePrivate(const char* mainCachePath, bool verbose, SharedCacheLo
         }
     }
 
+    gDarlingPhase[10] += mach_absolute_time() - dtM0;
+    dtM0 = mach_absolute_time();
     for (uint32_t i = 0; i != mappingCount; ++i) {
         if ( ::mprotect((void*)(uintptr_t)mappings[i].info.address, (size_t)mappings[i].info.size,
                         mmapProtection(mappings[i].info.initProt)) != 0 ) {
@@ -1611,6 +1620,7 @@ bool mapSplitCachePrivate(const char* mainCachePath, bool verbose, SharedCacheLo
         }
     }
 
+    gDarlingPhase[11] += mach_absolute_time() - dtM0;
     stats->files = files.count;
     stats->mappings = mappingCount;
     results->loadAddress = (const DyldSharedCache*)(uintptr_t)regionStart;

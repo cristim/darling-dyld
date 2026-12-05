@@ -65,6 +65,12 @@ uint32_t								ImageLoader::fgTotalPossibleLazyBindFixups = 0;
 uint32_t								ImageLoader::fgTotalSegmentsMapped = 0;
 uint64_t								ImageLoader::fgTotalBytesMapped = 0;
 uint64_t								ImageLoader::fgTotalLoadLibrariesTime;
+uint64_t gDarlingPhase[16];
+uint32_t gDarlingCount[4];
+DarlingScopeTimer::DarlingScopeTimer(int i) : t0(mach_absolute_time()), idx(i) {}
+DarlingScopeTimer::~DarlingScopeTimer() { gDarlingPhase[idx] += mach_absolute_time() - t0; }
+uint32_t								gDarlingCacheImages;
+uint64_t								gDarlingMapPages, gDarlingMapMappings, gDarlingMapRebased;
 uint64_t								ImageLoader::fgTotalObjCSetupTime = 0;
 uint64_t								ImageLoader::fgTotalDebuggerPausedTime = 0;
 uint64_t								ImageLoader::fgTotalRebindCacheTime = 0;
@@ -1777,6 +1783,24 @@ void ImageLoader::printStatisticsDetails(unsigned int imageCount, const Initiali
 	char commaNum2[40];
 
 	printTime("  total time", totalTime, totalTime);
+	printTime("  darling: split cache map (before images)", gDarlingPhase[0], totalTime);
+	printTime("  darling:   policy file load", gDarlingPhase[6], totalTime);
+	dyld::log("  darling:   cache map: %llu chain pages, %llu plain rebased, %llu mappings\n", gDarlingMapPages, gDarlingMapRebased, gDarlingMapMappings);
+	dyld::log("  darling: cache images instantiated: %u\n", gDarlingCacheImages);
+	printTime("  darling:   cache path lookup (all)", gDarlingPhase[1], totalTime);
+	dyld::log("  darling:     lookups %u, first-lookup misses %u, realpath calls %u\n", gDarlingCount[0], gDarlingCount[1], gDarlingCount[2]);
+	printTime("  darling:     first trie lookup", gDarlingPhase[12], totalTime);
+	printTime("  darling:     realpath", gDarlingPhase[13], totalTime);
+	printTime("  darling:     second lookup", gDarlingPhase[14], totalTime);
+	printTime("  darling:   dyld::load() total per image", gDarlingPhase[7], totalTime);
+	printTime("  darling:   map: open+headers", gDarlingPhase[8], totalTime);
+	printTime("  darling:   map: mmap", gDarlingPhase[9], totalTime);
+	printTime("  darling:   map: rebase (slide info)", gDarlingPhase[10], totalTime);
+	printTime("  darling:   map: mprotect", gDarlingPhase[11], totalTime);
+	printTime("  darling:   loaded-image scan", gDarlingPhase[2], totalTime);
+	printTime("  darling:   policy + stat", gDarlingPhase[3], totalTime);
+	printTime("  darling:   instantiateFromCache", gDarlingPhase[4], totalTime);
+	printTime("  darling:   checkandAddImage", gDarlingPhase[5], totalTime);
 	dyld::log("  total images loaded:  %d (%u from dyld shared cache)\n", imageCount, fgImagesUsedFromSharedCache);
 	dyld::log("  total segments mapped: %u, into %llu pages\n", fgTotalSegmentsMapped, fgTotalBytesMapped/4096);
 	printTime("  total images loading time", fgTotalLoadLibrariesTime, totalTime);

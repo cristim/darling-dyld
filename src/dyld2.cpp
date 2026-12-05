@@ -4057,16 +4057,28 @@ static const char* pathWithoutIOSMacRoot(const char* path)
 static bool findInSharedCacheImageBySpelling(const char* path, char (&resolved)[PATH_MAX], dyld3::SharedCacheFindDylibResults& found)
 {
 	const char* const asCacheKnowsIt = pathWithoutRoot(path);
-	if ( dyld3::findInSharedCacheImage(sSharedCacheLoadInfo, asCacheKnowsIt, &found) )
+	++gDarlingCount[0];
+	uint64_t dtS = mach_absolute_time();
+	const bool dtFirst = dyld3::findInSharedCacheImage(sSharedCacheLoadInfo, asCacheKnowsIt, &found);
+	gDarlingPhase[12] += mach_absolute_time() - dtS;
+	if ( dtFirst )
 		return true;
+	++gDarlingCount[1];
 	if ( (sSharedCacheLoadInfo.loadAddress == nullptr) || !sSharedCacheLoadInfo.loadAddress->isSplitCache() || (path[0] != '/') )
 		return false;
-	if ( realpath(path, resolved) == NULL )
+	++gDarlingCount[2];
+	dtS = mach_absolute_time();
+	char* const dtReal = realpath(path, resolved);
+	gDarlingPhase[13] += mach_absolute_time() - dtS;
+	if ( dtReal == NULL )
 		return false;
 	const char* const resolvedAsCacheKnowsIt = pathWithoutRoot(resolved);
 	if ( strcmp(resolvedAsCacheKnowsIt, asCacheKnowsIt) == 0 )
 		return false;
-	return dyld3::findInSharedCacheImage(sSharedCacheLoadInfo, resolvedAsCacheKnowsIt, &found);
+	dtS = mach_absolute_time();
+	const bool dtSecond = dyld3::findInSharedCacheImage(sSharedCacheLoadInfo, resolvedAsCacheKnowsIt, &found);
+	gDarlingPhase[14] += mach_absolute_time() - dtS;
+	return dtSecond;
 }
 
 
@@ -4111,13 +4123,20 @@ static ImageLoader* loadPhase5load(const char* path, const char* orgPath, const 
 
 #endif
 
-	if ( findSharedCacheImage() ) {
+	uint64_t dt0 = mach_absolute_time();
+	const bool dtInCache = findSharedCacheImage();
+	gDarlingPhase[1] += mach_absolute_time() - dt0;
+	if ( dtInCache ) {
 		// see if this image in the cache was already loaded via a different path
+		dt0 = mach_absolute_time();
 		for (std::vector<ImageLoader*>::iterator it=sAllImages.begin(); it != sAllImages.end(); ++it) {
 			ImageLoader* anImage = *it;
-			if ( (const mach_header*)anImage->machHeader() == shareCacheResults.mhInCache )
+			if ( (const mach_header*)anImage->machHeader() == shareCacheResults.mhInCache ) {
+				gDarlingPhase[2] += mach_absolute_time() - dt0;
 				return anImage;
+			}
 		}
+		gDarlingPhase[2] += mach_absolute_time() - dt0;
 		// if RTLD_NOLOAD, do nothing if not already loaded
 		if ( context.dontLoad ) {
 			// <rdar://33412890> possible that there is an override of cache
@@ -4130,7 +4149,9 @@ static ImageLoader* loadPhase5load(const char* path, const char* orgPath, const 
 		}
 		bool useCache = false;
 		if ( shareCacheResults.image == nullptr ) {
+			dt0 = mach_absolute_time();
 			useCache = useCacheImageWithoutClosure(path, shareCacheResults, statBuf, existsOnDisk, statErrNo);
+			gDarlingPhase[3] += mach_absolute_time() - dt0;
 			didStat = true;
 		}
 		else {
@@ -4181,8 +4202,14 @@ static ImageLoader* loadPhase5load(const char* path, const char* orgPath, const 
 			if ( !cacheDylibMH->loadableIntoProcess((dyld3::Platform)gProcessInfo->platform, path) )
 				throwf("mach-o, but not built for platform %s", dyld3::MachOFile::platformName((dyld3::Platform)gProcessInfo->platform));
 
+			dt0 = mach_absolute_time();
 			ImageLoader* imageLoader = ImageLoaderMachO::instantiateFromCache((macho_header*)cacheDylibMH, shareCacheResults.pathInCache, shareCacheResults.slideInCache, statBuf, gLinkContext);
-			return checkandAddImage(imageLoader, context);
+			gDarlingPhase[4] += mach_absolute_time() - dt0;
+			dt0 = mach_absolute_time();
+			ImageLoader* dtAdded = checkandAddImage(imageLoader, context);
+			gDarlingPhase[5] += mach_absolute_time() - dt0;
+			++gDarlingCacheImages;
+			return dtAdded;
 		}
 	}
 
@@ -4677,6 +4704,7 @@ static ImageLoader* loadPhase0(const char* path, const char* orgPath, const Load
 //
 ImageLoader* load(const char* path, const LoadContext& context, unsigned& cacheIndex)
 {
+	DarlingScopeTimer dtLoadTimer(7);
 	CRSetCrashLogMessage2(path);
 	const char* orgPath = path;
 	cacheIndex = UINT32_MAX;
@@ -4834,6 +4862,7 @@ static bool mapSplitSharedCache(const macho_header* mainExecutableMH)
 			dyld::log("dyld: continuing without a shared cache: %s not found\n", basename(path));
 		return false;
 	}
+	uint64_t dtMap0 = mach_absolute_time();
 	if ( sSharedCacheSplitPolicy != nullptr ) {
 		size_t errorLine;
 		if ( const char* error = dyld3::loadSplitCachePolicy(sSharedCacheSplitPolicy, &errorLine) ) {
@@ -4842,9 +4871,13 @@ static bool mapSplitSharedCache(const macho_header* mainExecutableMH)
 			halt(mkstringf("DYLD_SHARED_CACHE_SPLIT_POLICY '%s': %s (line %lu)\n", basename(sSharedCacheSplitPolicy), error, (unsigned long)errorLine));
 		}
 	}
+	gDarlingPhase[6] += mach_absolute_time() - dtMap0;
+	dtMap0 = mach_absolute_time();
 	dyld3::SplitCacheMapStats stats;
 	if ( !dyld3::mapSplitCachePrivate(path, gLinkContext.verboseMapping, &sSharedCacheLoadInfo, &stats) )
 		halt(mkstringf("could not map the split dyld cache '%s': %s\n", basename(path), sSharedCacheLoadInfo.errorMessage ? sSharedCacheLoadInfo.errorMessage : "no reason given"));
+	gDarlingPhase[0] += mach_absolute_time() - dtMap0;
+	gDarlingMapPages = stats.pagesWithChains; gDarlingMapMappings = stats.mappings; gDarlingMapRebased = stats.plainRebased;
 	installSharedCacheGlobalState(true);
 	if ( gLinkContext.verboseMapping ) {
 		const dyld3::SharedCacheAllowList& allowList = dyld3::sharedCacheAllowList();
