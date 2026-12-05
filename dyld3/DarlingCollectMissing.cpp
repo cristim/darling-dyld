@@ -21,6 +21,7 @@ namespace dyld {
 //  - Functions bind to a 16-byte thunk of ours (movz x0,#slot; ldr x16,<trap>; br x16). The region is read-write while an entry
 //    is written and read-execute while it runs, never both. dyld signs the address like any resolved one, so an arm64e
 //    importer's authenticated call works and reaches the trap. The trap halts with the symbol's name.
+//  - An objc class (_OBJC_CLASS_$_, _OBJC_METACLASS_$_) binds 0, whether weak or strong: see collectMissingBind.
 //  - Data binds to a slot in a PROT_NONE region: a read faults at that slot. A bind records no type, so "data" is a name
 //    test (GUESS, see collectMissingNameLooksLikeData). A data symbol it misses gets a thunk: a read returns instruction
 //    bytes and the app fails soon after, not at the read.
@@ -263,6 +264,11 @@ static bool endsWith(const char* s, const char* suffix)
 // GUESS, no Apple fact behind it: Cocoa-style constants end in Key/Identifier/AttributeName/..., Objective-C class and
 // exception-type symbols are data by construction, and `k` constants are a naming convention. A function that happens to end
 // the same way (_NSAccessibilityPostNotification) is vetoed by a verb followed by a capital anywhere in the name.
+bool collectMissingNameIsObjCClass(const char* symbol)
+{
+	return startsWith(symbol, "_OBJC_CLASS_$_") || startsWith(symbol, "_OBJC_METACLASS_$_");
+}
+
 bool collectMissingNameLooksLikeData(const char* symbol)
 {
 	if ( startsWith(symbol, "_OBJC_CLASS_$_") || startsWith(symbol, "_OBJC_METACLASS_$_") || startsWith(symbol, "_OBJC_EHTYPE_$_") )
@@ -305,7 +311,12 @@ uintptr_t collectMissingBind(const MissingImport& import)
 	const char* binding = "zero";
 	uintptr_t address = 0;
 	size_t slot = 0;
-	if ( !import.weak ) {
+	// A missing objc class binds 0, as a weak import does. The class is the superclass of a class of the importing image as often
+	// as it is a message receiver, and libobjc reads a superclass while it registers the image (readClass), before any code of
+	// the image runs: a guard there faults inside libobjc and stops the launch at the first such class. With 0, libobjc drops
+	// the subclass, as it does for a missing weak-linked superclass, and the collection goes on.
+	const bool zeroBinding = import.weak || collectMissingNameIsObjCClass(import.symbol);
+	if ( !zeroBinding ) {
 		const bool data = (import.kind != BindKind::Lazy) && collectMissingNameLooksLikeData(import.symbol);
 		binding = data ? "guard" : "trap";
 		address = data ? newGuard(import) : newThunk(import);
@@ -349,7 +360,7 @@ uintptr_t collectMissingBind(const MissingImport& import)
 	line[n++] = '\t';
 	n = appendStr(line, n, binding);
 	line[n++] = '\t';
-	if ( import.weak ) {
+	if ( zeroBinding ) {
 		line[n++] = '-';
 	}
 	else {

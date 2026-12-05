@@ -2306,6 +2306,8 @@ void _dyld_objc_notify_register(_dyld_objc_notify_mapped    mapped,
 // before remapping a class or protocol reference. The cache runtime maps each mapping with the cache
 // header's protections, and the data mapping's include write (dyld3/SharedCacheRuntime.cpp:601, :634), so
 // there is nothing to change; the line, under DARLING_DYLD_OBJC_LOG, is the guest evidence that libobjc asked.
+// That holds for a split cache only because dyld2.cpp makes its __DATA_CONST writable after mapping it (read-only, as the
+// cache header says): without that, the first write to a cache image's refs faults.
 static void markImageMutableImpl(void*, uint32_t objcImageIndex)
 {
 	if ( dyld::gLogObjCNotifications )
