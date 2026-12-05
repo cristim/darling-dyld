@@ -1366,6 +1366,8 @@ static bool rebaseSlideInfoV5(uint8_t* mappingContent, uint64_t mappingSize,
                     // Slide info key bit: 0 = IA, 1 = DA; signPointer() numbers the keys IA, IB, DA, DB.
                     *location = MachOLoaded::ChainedFixupPointerOnDisk::Arm64e::signPointer(target, location, pointer.auth.addrDiv,
                                     (uint16_t)pointer.auth.diversity, pointer.auth.keyIsData ? 2 : 0);
+                    if ( *location != target )
+                        ++stats->authChanged;
                     ++stats->authSigned;
                 }
             }
@@ -1628,8 +1630,8 @@ bool mapSplitCachePrivate(const char* mainCachePath, bool verbose, SharedCacheLo
     if ( verbose ) {
         // The path names the host's store; the log carries the file name only.
         const char* fileName = strrchr(results->path, '/');
-        dyld::log("mapped split dyld cache private to process (%s): %u mappings in %u files, %llu plain pointers rebased, %llu authenticated pointers signed, %llu authenticated pointers left in on-disk form\n",
-                  (fileName != nullptr) ? fileName + 1 : results->path, mappingCount, files.count, (unsigned long long)stats->plainRebased,
+        dyld::log("mapped split dyld cache private to process (%s): %llu signed values differ from the plain target; %u mappings in %u files, %llu plain pointers rebased, %llu authenticated pointers signed, %llu authenticated pointers left in on-disk form\n",
+                  (fileName != nullptr) ? fileName + 1 : results->path, (unsigned long long)stats->authChanged, mappingCount, files.count, (unsigned long long)stats->plainRebased,
                   (unsigned long long)stats->authSigned, (unsigned long long)stats->authLeftAlone);
     }
     reservation.keep();

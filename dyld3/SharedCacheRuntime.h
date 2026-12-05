@@ -72,6 +72,7 @@ struct SplitCacheMapStats {
     uint64_t    plainRebased;
     uint64_t    authSigned;         // authenticated pointers, signed with this process's keys
     uint64_t    authLeftAlone;      // authenticated pointers, still in their on-disk form
+    uint64_t    authChanged;        // signed pointers whose value differs from the plain target (0: signing is a no-op in this process)
 };
 
 // Maps a split cache (the main file at mainCachePath plus the sub-cache files its header lists, found by
