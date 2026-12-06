@@ -28,6 +28,8 @@ struct MissingImport {
 // Turns the mode on; `outputPath` is the file the lines are appended to. Called once, while the environment is read.
 void collectMissingEnable(const char* outputPath);
 bool collectMissingEnabled();
+// DARLING_DYLD_TRAP_WEAK: weak function imports of images whose name contains the text bind a trap (diagnostic).
+void collectMissingTrapWeak(const char* referrerSubstring);
 
 // Records one unresolved import and returns the address to bind: 0 for a weak import or an objc class, else a thunk that halts
 // with "a collected missing symbol was called: <name> ...", or, for a name that looks like data, an address in a region with

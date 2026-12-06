@@ -2866,6 +2866,8 @@ static void processDarlingLogVariable(const char* keyEqualsValue)
 		gLogCachePolicy = true;
 	else if ( (keyLen == strlen("DARLING_DYLD_TRAP_KEPT")) && (strncmp(keyEqualsValue, "DARLING_DYLD_TRAP_KEPT", keyLen) == 0) )
 		sTrapKeptCFExports = true;
+	else if ( (keyLen == strlen("DARLING_DYLD_TRAP_WEAK")) && (strncmp(keyEqualsValue, "DARLING_DYLD_TRAP_WEAK", keyLen) == 0) )
+		dyld3::darling::collectMissingTrapWeak(equals + 1);
 	else if ( (keyLen == strlen("DARLING_DYLD_OBJC_LOG")) && (strncmp(keyEqualsValue, "DARLING_DYLD_OBJC_LOG", keyLen) == 0) )
 		gLogObjCNotifications = true;
 }

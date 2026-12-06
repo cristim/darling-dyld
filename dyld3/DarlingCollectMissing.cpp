@@ -310,6 +310,29 @@ bool collectMissingNameLooksLikeData(const char* symbol)
 	return false;
 }
 
+// DARLING_DYLD_TRAP_WEAK=<text> (diagnostic): a weak function import of an image whose name contains <text> binds a collector trap
+// instead of 0, so that a call through a missing weak import halts naming the symbol. Data-like Swift entities (nominal type and
+// conformance descriptors, value witness tables, ...) stay 0: they are read, not called.
+static const char* sTrapWeakReferrer = nullptr;
+
+void collectMissingTrapWeak(const char* referrerSubstring)
+{
+	if ( (referrerSubstring != nullptr) && (referrerSubstring[0] != '\0') )
+		sTrapWeakReferrer = strdup(referrerSubstring);
+}
+
+static bool trapWeakWanted(const MissingImport& import)
+{
+	if ( !import.weak || (sTrapWeakReferrer == nullptr) || (strstr(import.referrer, sTrapWeakReferrer) == nullptr) )
+		return false;
+	static const char* const swiftData[] = { "Mn", "Mc", "Mp", "MV", "Mb", "Wp", "WP", "Mf", "Mu", "N", "MF", "Ml" };
+	for (const char* suffix : swiftData) {
+		if ( endsWith(import.symbol, suffix) )
+			return false;
+	}
+	return !collectMissingNameIsObjCClass(import.symbol);
+}
+
 void collectMissingEnable(const char* outputPath)
 {
 	if ( (outputPath == nullptr) || (outputPath[0] == '\0') )
@@ -334,9 +357,9 @@ uintptr_t collectMissingBind(const MissingImport& import)
 	// as it is a message receiver, and libobjc reads a superclass while it registers the image (readClass), before any code of
 	// the image runs: a guard there faults inside libobjc and stops the launch at the first such class. With 0, libobjc drops
 	// the subclass, as it does for a missing weak-linked superclass, and the collection goes on.
-	const bool zeroBinding = import.weak || collectMissingNameIsObjCClass(import.symbol);
+	const bool zeroBinding = (import.weak && !trapWeakWanted(import)) || collectMissingNameIsObjCClass(import.symbol);
 	if ( !zeroBinding ) {
-		const bool data = (import.kind != BindKind::Lazy) && collectMissingNameLooksLikeData(import.symbol);
+		const bool data = !import.weak && (import.kind != BindKind::Lazy) && collectMissingNameLooksLikeData(import.symbol);
 		binding = data ? "guard" : "trap";
 		address = data ? newGuard(import) : newThunk(import);
 		slot = data ? (size_t)(address - (uintptr_t)sGuards) / kStride : (size_t)(address - (uintptr_t)sThunks) / kStride - 1;
