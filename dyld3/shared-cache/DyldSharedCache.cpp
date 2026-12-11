@@ -1427,14 +1427,17 @@ static const char* applyPatchLocation(const PatchMappings& maps, PatchWriter& wr
     // the signer only has the 48-bit pointer field of an authenticated pointer, and an unauthenticated one keeps its top byte for high7
     if ( (address >> (loc.encoding.authenticated ? 48 : 56)) != 0 )
         return kPatchErrSign;
-    const uint64_t target = address + loc.encoding.addend;
+    const uint64_t target = (address == 0) ? 0 : address + loc.encoding.addend;
     const PatchMapping* mapping = patchMappingContaining(maps, slotUnslid, sizeof(uint64_t), true);
     if ( (slotUnslid % sizeof(uint64_t) != 0) || (mapping == nullptr)
       || (((mapping->flags & DYLD_CACHE_MAPPING_CONST_DATA) == 0) && ((mapping->initProt & VM_PROT_WRITE) == 0)) )
         return kPatchErrSlot;
     if ( !writer.prepare(mapping) )
         return kPatchErrProtect;
-    if ( loc.encoding.authenticated ) {
+    if ( address == 0 ) {
+        *loc.slot = 0;      // an objc class the stand-in lacks: nil, written raw because the signer's result for 0 is not nil
+    }
+    else if ( loc.encoding.authenticated ) {
         // signPointer() numbers the keys IA, IB, DA, DB
         *loc.slot = dyld3::MachOLoaded::ChainedFixupPointerOnDisk::Arm64e::signPointer(target, loc.slot, loc.encoding.usesAddressDiversity,
                         loc.encoding.discriminator, loc.encoding.keyIsData ? 2 : 0);

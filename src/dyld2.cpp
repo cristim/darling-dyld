@@ -1972,6 +1972,12 @@ static void overrideSplitCacheGotSlots()
 					dyld::log("dyld: patched %s %s -> %s\n", installPath, symbol, foundIn->getPath());
 				return true;
 			}
+			if ( classExport && ((strncmp(symbol, "_OBJC_CLASS_$_", 14) == 0) || (strncmp(symbol, "_OBJC_METACLASS_$_", 18) == 0)) ) {
+				// the cache's class lives in an image that is never loaded, so objc never registers it: nil (address 0) instead
+				dyld::log("dyld: objc class %s of %s: not defined by its stand-in, the cache's code gets nil\n", symbol, installPath);
+				*address = 0;
+				return true;
+			}
 			if ( undefined.count < 3 )
 				undefined.first[undefined.count] = symbol;
 			++undefined.count;
