@@ -2528,7 +2528,7 @@ void processDyldEnvironmentVariable(const char* key, const char* value, const ch
 			sSharedCacheSplitDir = value;
 	}
 	// The policy replaces the list of libraries the cache serves, so it is as restricted as the directory.
-	else if ( (strcmp(key, "DYLD_SHARED_CACHE_SPLIT_POLICY") == 0) && gLinkContext.allowEnvVarsSharedCache && gLinkContext.allowEnvVarsPath ) {
+	else if ( (strcmp(key, "DYLD_SHARED_CACHE_SPLIT_POLICY") == 0) && gLinkContext.allowEnvVarsSharedCache && gLinkContext.allowEnvVarsPath && !issetugid() ) {
 		sSharedCacheSplitPolicy = value;
 	}
 #endif

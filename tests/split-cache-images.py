@@ -25,11 +25,10 @@ mapper = re.search(r"^static const uint32_t kDyldSplitMaxFileMappings.*?(?=^#end
 stats = re.search(r"^struct SplitCacheMapStats \{.*?^\};", runtime_h, re.S | re.M)
 auth_mode = re.search(r"^enum SplitCacheAuthMode \{.*?^\};", runtime_h, re.S | re.M)
 helpers = re.search(r"^static const uint32_t kMaxSplitSubCaches.*?^static bool splitCacheTables\(.*?^\}", cache_src, re.S | re.M)
-table_helper = re.search(r"^static const dyld_cache_image_info\* cacheImageTable\(.*?^\}", cache_src, re.S | re.M)
 functions = [re.search(rf"^[^\n]*\bDyldSharedCache::{name}\(.*?^\}}", cache_src, re.S | re.M)
              for name in ("imageTable", "isSplitCache", "forEachRegion", "forEachImage", "getIndexedImageEntry", "getIndexedImagePath",
                           "findMachHeaderImageIndex", "hasImagePath", "mappedSize")]
-if not (reservation and mapper and stats and auth_mode and helpers and table_helper and all(functions)):
+if not (reservation and mapper and stats and auth_mode and helpers and all(functions)):
     sys.exit("FAIL: the code to test was not found in dyld3/SharedCacheRuntime.cpp or dyld3/shared-cache/DyldSharedCache.cpp")
 
 prefix = r'''#include <sys/mman.h>
@@ -76,7 +75,7 @@ struct DyldSharedCache {
   bool hasImagePath(const char*, uint32_t&) const;
   uint64_t mappedSize() const;
 };
-''' + helpers.group(0) + "\n" + table_helper.group(0) + "\n" + "\n".join(f.group(0) for f in functions) + r'''
+''' + helpers.group(0) + "\n" + "\n".join(f.group(0) for f in functions) + r'''
 namespace dyld { static void log(const char* format, ...) { va_list a; va_start(a, format); vprintf(format, a); va_end(a); } }
 namespace dyld3 {
   struct SharedCacheLoadInfo { const DyldSharedCache* loadAddress; long slide; const char* errorMessage; char path[256]; };

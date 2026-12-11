@@ -282,19 +282,14 @@ static bool splitCacheTables(const DyldSharedCache* cache, const dyld_cache_mapp
 }
 
 // A split cache lists its images in the main file at imagesOffsetSplit; the legacy table is empty then.
-static const dyld_cache_image_info* cacheImageTable(const dyld_cache_header& header, const void* cacheBase, uint32_t& count)
+const dyld_cache_image_info* DyldSharedCache::imageTable(uint32_t& count) const
 {
     if ( dyld_cache_header_is_split(header) ) {
         count = header.imagesCountSplit;
-        return (const dyld_cache_image_info*)((const char*)cacheBase + header.imagesOffsetSplit);
+        return (const dyld_cache_image_info*)((const char*)this + header.imagesOffsetSplit);
     }
     count = header.imagesCount;
-    return (const dyld_cache_image_info*)((const char*)cacheBase + header.imagesOffset);
-}
-
-const dyld_cache_image_info* DyldSharedCache::imageTable(uint32_t& count) const
-{
-    return cacheImageTable(header, this, count);
+    return (const dyld_cache_image_info*)((const char*)this + header.imagesOffset);
 }
 
 bool DyldSharedCache::isSplitCache() const
@@ -380,7 +375,7 @@ bool DyldSharedCache::isAlias(const char* path) const {
 void DyldSharedCache::forEachImage(void (^handler)(const mach_header* mh, const char* installName)) const
 {
     uint32_t imagesCount;
-    const dyld_cache_image_info*   dylibs   = cacheImageTable(header, this, imagesCount);
+    const dyld_cache_image_info*   dylibs   = imageTable(imagesCount);
     const dyld_cache_mapping_info* mappings = (dyld_cache_mapping_info*)((char*)this + header.mappingOffset);
     if ( mappings[0].fileOffset != 0 )
         return;
@@ -402,7 +397,7 @@ void DyldSharedCache::forEachImage(void (^handler)(const mach_header* mh, const 
 void DyldSharedCache::forEachImageEntry(void (^handler)(const char* path, uint64_t mTime, uint64_t inode)) const
 {
     uint32_t imagesCount;
-    const dyld_cache_image_info*   dylibs   = cacheImageTable(header, this, imagesCount);
+    const dyld_cache_image_info*   dylibs   = imageTable(imagesCount);
     const dyld_cache_mapping_info* mappings = (dyld_cache_mapping_info*)((char*)this + header.mappingOffset);
     if ( mappings[0].fileOffset != 0 )
         return;
@@ -479,7 +474,7 @@ const uint32_t DyldSharedCache::getLocalStringsSize() const
 const mach_header* DyldSharedCache::getIndexedImageEntry(uint32_t index, uint64_t& mTime, uint64_t& inode) const
 {
     uint32_t imagesCount;
-    const dyld_cache_image_info*   dylibs   = cacheImageTable(header, this, imagesCount);
+    const dyld_cache_image_info*   dylibs   = imageTable(imagesCount);
     const dyld_cache_mapping_info* mappings = (dyld_cache_mapping_info*)((char*)this + header.mappingOffset);
     mTime = dylibs[index].modTime;
     inode = dylibs[index].inode;
@@ -490,7 +485,7 @@ const mach_header* DyldSharedCache::getIndexedImageEntry(uint32_t index, uint64_
  const char* DyldSharedCache::getIndexedImagePath(uint32_t index) const
 {
     uint32_t imagesCount;
-    auto dylibs = cacheImageTable(header, this, imagesCount);
+    auto dylibs = imageTable(imagesCount);
     return (char*)this + dylibs[index].pathFileOffset;
 }
 
@@ -622,7 +617,7 @@ bool DyldSharedCache::findMachHeaderImageIndex(const mach_header* mh, uint32_t& 
     uintptr_t slide = (uintptr_t)this - (uintptr_t)(mappings[0].address);
     uint64_t unslidMh = (uintptr_t)mh - slide;
     uint32_t imagesCount;
-    const dyld_cache_image_info* dylibs = cacheImageTable(header, this, imagesCount);
+    const dyld_cache_image_info* dylibs = imageTable(imagesCount);
     for (uint32_t i=0; i < imagesCount; ++i) {
         if ( dylibs[i].address == unslidMh ) {
             imageIndex = i;
@@ -651,7 +646,7 @@ bool DyldSharedCache::hasImagePath(const char* dylibPath, uint32_t& imageIndex) 
     }
     else {
         uint32_t imagesCount;
-        const dyld_cache_image_info* dylibs = cacheImageTable(header, this, imagesCount);
+        const dyld_cache_image_info* dylibs = imageTable(imagesCount);
         uint64_t firstImageOffset = 0;
         uint64_t firstRegionAddress = mappings[0].address;
         for (uint32_t i=0; i < imagesCount; ++i) {
