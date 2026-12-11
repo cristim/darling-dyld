@@ -46,6 +46,8 @@
 #include "Array.h"
 #ifdef DARLING
 #include "DarlingCollectMissing.h"
+#endif
+#ifdef DARLING
 #include "DarlingArm64eAdapters.h"
 #endif
 
@@ -991,10 +993,13 @@ uintptr_t ImageLoaderMachOCompressed::bindAt(const LinkContext& context, ImageLo
         symbolAddress = image->resolve(context, symbolName, symbolFlags, libraryOrdinal, &targetImage, patcher, last, runResolver);
 #ifdef DARLING
 		sBindKind = dyld3::darling::BindKind::Unknown;
-		// a plain image's dyld-info and lazy binds of an arm64e export (the cache's libc++abi): the opposite direction
-		symbolAddress = darlingPlainImportTarget(image, symbolName, symbolAddress, addend, targetImage);
 #endif
     }
+#ifdef DARLING
+	// a plain image's dyld-info and lazy binds of an arm64e export (the cache's libc++abi): the opposite direction
+	if ( type != BIND_TYPE_THREADED_REBASE )
+		symbolAddress = darlingPlainImportTarget(image, symbolName, symbolAddress, addend, targetImage);
+#endif
 
 	// do actual update
 	return image->bindLocation(context, image->imageBaseAddress(), addr, symbolAddress, type, symbolName, addend, image->getPath(), targetImage ? targetImage->getPath() : NULL, msg, extraBindData, image->fSlide);

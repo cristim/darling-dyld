@@ -152,6 +152,8 @@ extern "C" int __fork();
 #include "SharedCacheRuntime.h"
 #ifdef DARLING
 #include "DarlingCollectMissing.h"
+#endif
+#ifdef DARLING
 #include "DarlingArm64eAdapters.h"
 #endif
 #include "StringUtils.h"

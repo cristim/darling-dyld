@@ -62,6 +62,8 @@
 #endif
 #ifdef DARLING
 #include "DarlingArm64eAdapters.h"
+#endif
+#ifdef DARLING
 #include "DarlingObjCCallbacks.h"
 #endif
 
@@ -88,7 +90,7 @@
 		// is an authenticated branch to a plain pointer.
 		bool callerIsArm64e = false;
 		if ( callerImage != NULL ) {
-			callerIsArm64e = ((callerImage->machHeader()->cpusubtype & ~CPU_SUBTYPE_MASK) == CPU_SUBTYPE_ARM64E);
+			callerIsArm64e = dyld3::darling::cpusubtypeIsArm64e(callerImage->machHeader()->cpusubtype);
 		}
 		else {
 			const DyldSharedCache* cache = (const DyldSharedCache*)dyld::imMemorySharedCacheHeader();
