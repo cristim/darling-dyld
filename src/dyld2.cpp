@@ -1845,9 +1845,7 @@ static bool findClassInOtherStandIns(const ImageLoader* standIn, const char* sym
 	for (const ImageLoader* other : sAllImages) {
 		if ( other == standIn )
 			continue;
-		bool isStandIn = false;
-		for (const DiskOverrideOfCacheImage& record : sDiskOverridesOfCacheImages)
-			isStandIn |= (record.image == other);
+		const bool isStandIn = !other->inSharedCache() && (other != sMainExecutable);   // scratch port: any loaded disk image but the main program
 		const ImageLoader* definer;
 		uintptr_t definerAddress;
 		if ( !isStandIn || !other->findExportedSymbolAddress(gLinkContext, symbol, nullptr, -1, true, &definer, &definerAddress) )
@@ -1974,7 +1972,8 @@ static void overrideSplitCacheGotSlots()
 			}
 			if ( classExport && ((strncmp(symbol, "_OBJC_CLASS_$_", 14) == 0) || (strncmp(symbol, "_OBJC_METACLASS_$_", 18) == 0)) ) {
 				// the cache's class lives in an image that is never loaded, so objc never registers it: nil (address 0) instead
-				dyld::log("dyld: objc class %s of %s: not defined by its stand-in, the cache's code gets nil\n", symbol, installPath);
+				if ( verbose || gLogCachePolicy )
+					dyld::log("dyld: objc class %s of %s: not defined by its stand-in, the cache's code gets nil\n", symbol, installPath);
 				*address = 0;
 				return true;
 			}
