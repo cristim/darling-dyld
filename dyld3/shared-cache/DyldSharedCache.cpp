@@ -1551,7 +1551,7 @@ const char* DyldSharedCache::overridePatchGotSlots(uint32_t imageIndex, bool (^r
                 stats->plainUnexplained += e.locationsCount;
                 continue;
             }
-            if ( r.state == kExportMissing ) {
+            if ( (r.state == kExportMissing) || (r.address == 0) ) {   // address 0: a nil class, written to GOT slots only
                 stats->plainMissing += e.locationsCount;
                 continue;
             }
