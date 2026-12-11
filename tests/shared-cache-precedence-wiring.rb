@@ -22,7 +22,8 @@ forget = dyld2[/\t\/\/ a record of a cache image that this image stood in for.*?
 record_struct = dyld2_h[/^\tstruct DiskOverrideOfCacheImage \{.*?^\t\};/m] or abort 'override record struct missing'
 in_cache = dyld2[/^bool inSharedCache\(const char\* path\)\n\{.*?^\}/m] or abort 'inSharedCache missing'
 overridden = dyld2[/if \( !gSharedCacheOverridden && !image->inSharedCache\(\).*?^\t\t\}/m] or abort 'gSharedCacheOverridden test missing'
-pinned = dyld2[/bool pathIsInDyldCacheWhichCannotBeOverridden = false;\n\tif \( sSharedCacheLoadInfo.loadAddress != nullptr \) \{.*?^\t\}/m] or abort 'non-overridable test missing'
+pinned = dyld2[/bool pathIsInDyldCacheWhichCannotBeOverridden = false;\n(?:#if[^\n]*\n)?\tif \( sSharedCacheLoadInfo.loadAddress != nullptr \) \{.*?^\t\}/m] or abort 'non-overridable test missing'
+pinned = pinned.sub(/^#if[^\n]*\n/, '')   # master wraps the lookup in #if !__ppc__, whose #endif lies outside the match
 lookup = runtime[/bool findInSharedCacheImage\(.*?^\}/m] or abort 'lookup missing'
 in_cache_lookup = runtime[/^bool pathIsInSharedCacheImage\(.*?^\}/m] or abort 'pathIsInSharedCacheImage missing'
 policy = runtime[/^static const char\* const kSharedCacheServedOverDisk\[\].*?^bool pathIsPinnedToSharedCache\(.*?^\}/m] or abort 'policy missing'
