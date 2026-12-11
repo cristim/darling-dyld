@@ -1830,8 +1830,8 @@ static bool findInReExportSiblings(const ImageLoader* standIn, const char* symbo
 // Darling defines some classes in another framework than Apple does (UIFont is in the AppKit stand-in here, in UIFoundation there). The
 // cache's copy of such a class stays in its replaced, never loaded image, and objc aborts on the first message that reaches it ("no class
 // for metaclass"), so the cache's uses of a class that the stand-in of its image lacks go to the stand-in of another cache image that
-// defines it. This is a Darling rule with no Apple counterpart. Only images the loader itself records as stand-ins count, never the
-// main program, bundled frameworks, plugins or inserted libraries. The first definer in load order wins; a plain image is only the
+// defines it. This is a Darling rule with no Apple counterpart. Every loaded disk image counts but the main program (a class can also be defined by a
+// non-stand-in such as libdispatch, or by an inserted library or plugin). The first definer in load order wins; a plain image is only the
 // answer when no arm64e image defines the class (the caller refuses it), and a second arm64e definer is named once, loudly.
 static const char* sClassConflictsReported[16];
 static unsigned sClassConflictsCount;
@@ -1845,7 +1845,7 @@ static bool findClassInOtherStandIns(const ImageLoader* standIn, const char* sym
 	for (const ImageLoader* other : sAllImages) {
 		if ( other == standIn )
 			continue;
-		const bool isStandIn = !other->inSharedCache() && (other != sMainExecutable);   // scratch port: any loaded disk image but the main program
+		const bool isStandIn = !other->inSharedCache() && (other != sMainExecutable);
 		const ImageLoader* definer;
 		uintptr_t definerAddress;
 		if ( !isStandIn || !other->findExportedSymbolAddress(gLinkContext, symbol, nullptr, -1, true, &definer, &definerAddress) )
@@ -1968,13 +1968,6 @@ static void overrideSplitCacheGotSlots()
 				*address = dyld3::darling::adaptedTarget(symbol, found, foundInIsArm64e);
 				if ( verbose )
 					dyld::log("dyld: patched %s %s -> %s\n", installPath, symbol, foundIn->getPath());
-				return true;
-			}
-			if ( classExport && ((strncmp(symbol, "_OBJC_CLASS_$_", 14) == 0) || (strncmp(symbol, "_OBJC_METACLASS_$_", 18) == 0)) ) {
-				// the cache's class lives in an image that is never loaded, so objc never registers it: nil (address 0) instead
-				if ( verbose || gLogCachePolicy )
-					dyld::log("dyld: objc class %s of %s: not defined by its stand-in, the cache's code gets nil\n", symbol, installPath);
-				*address = 0;
 				return true;
 			}
 			if ( undefined.count < 3 )

@@ -157,6 +157,7 @@ Dir.mktmpdir('patch-info-v4-wiring-') do |dir|
       dyld3::SharedCacheLoadInfo sSharedCacheLoadInfo = {nullptr};
       void *sNotifyObjCMapped = nullptr;                     // objc's mapped notifier: null until the runtime registers
       std::vector<ImageLoader*> sAllImages;
+      ImageLoader* sMainExecutable = nullptr;
       std::vector<DiskOverrideOfCacheImage> sDiskOverridesOfCacheImages;
       std::vector<std::string> logged;
       void log(const char *format, ...) { char buffer[512]; va_list a; va_start(a, format); vsnprintf(buffer, sizeof buffer, format, a); va_end(a); logged.push_back(buffer); }
@@ -462,12 +463,12 @@ Dir.mktmpdir('patch-info-v4-wiring-') do |dir|
         const char *K = "_OBJC_CLASS_$_Kept";   // reassigned for the metaclass case
         // standIn (cache image 1, arm64e) lacks the class. Each owner is {install path, cpu subtype, recorded as a stand-in, in the cache}.
         struct Owner { const char *install; int subtype; bool standInRecord; bool inCache; uintptr_t address; };
-        auto run = [&](std::vector<Owner> owners, bool standInAlso = false, bool kind8 = true, bool registered = false) {
-          reset(cache); sNotifyObjCMapped = registered ? (void *)1 : nullptr;
+        auto run = [&](std::vector<Owner> owners, bool standInAlso = false, bool kind8 = true, bool registered = false, bool firstIsMain = false) {
+          reset(cache); sMainExecutable = nullptr; sNotifyObjCMapped = registered ? (void *)1 : nullptr;
           sAllImages.push_back(image("/usr/lib/libz.1.dylib", true));
           for (const Owner &o : owners) {
             ImageLoader *i = image(o.install); i->header.cpusubtype = o.subtype; i->inCache = o.inCache; i->exports = {{K, o.address}};
-            sAllImages.push_back(i); if (o.standInRecord) sDiskOverridesOfCacheImages.push_back({i, 3});
+            sAllImages.push_back(i); if (firstIsMain && &o == &owners[0]) sMainExecutable = i; if (o.standInRecord) sDiskOverridesOfCacheImages.push_back({i, 3});
           }
           ImageLoader *standIn = image("/usr/lib/system/libsystem_kernel.dylib"); standIn->header.cpusubtype = 2; if (standInAlso) standIn->exports[K] = (uintptr_t)&kept[7];
           cache.moreNames = {K}; if (kind8) cache.classNames = {K};
@@ -486,8 +487,10 @@ Dir.mktmpdir('patch-info-v4-wiring-') do |dir|
         K = "_OBJC_CLASS_$_Kept";
         run({{"/usr/lib/system/libsystem_c.dylib", 2, true, false, A}}, true);        // the stand-in's own definition wins, as for every other symbol
         CHECK(redirected() == (uintptr_t)&kept[7] && lines("not by its stand-in") == 0);
-        run({{"/usr/lib/system/libsystem_c.dylib", 2, false, false, A}});             // a loaded image that is no stand-in (the main program, a bundled framework, an inserted library) never counts
-        CHECK(redirected() == 0 && lines("objc class") == 0);
+        run({{"/usr/lib/system/libsystem_c.dylib", 2, false, false, A}});             // a loaded disk image that is no stand-in (a bundled framework, an inserted library, libdispatch) counts
+        CHECK(redirected() == A && lines("not by its stand-in") == 1);
+        run({{"/usr/lib/system/libsystem_c.dylib", 2, false, false, A}}, false, true, false, true);   // the main program never counts
+        CHECK(redirected() == 0 && lines("is defined by") == 0);
         run({{"/usr/lib/system/libsystem_c.dylib", 1, true, false, A}});              // a plain image's class is refused (the arm64e runtime cannot realize it): the cache keeps its own
         CHECK(redirected() == 0 && lines("class export of a non-arm64e image") == 1);
         gObjCPtrauthDisabled = true;

@@ -1367,7 +1367,7 @@ struct PatchWriter {
 // What the override has learned about one export of the exporter: its GOT and its plain locations share one lookup, one log line
 // and one verdict. Kept per export of the exporter's slice, in memory that vm_allocate zero-fills (libdyld has no C++ library).
 namespace {
-enum : uint8_t { kExportUnseen = 0, kExportResolved, kExportMissing, kExportKindNotUnderstood };
+enum : uint8_t { kExportUnseen = 0, kExportResolved, kExportMissing, kExportKindNotUnderstood, kExportNilClass };
 struct ExportResolution { uint64_t address; uint8_t state; };
 struct ExportMemo {
     ExportResolution*   entries = nullptr;
@@ -1408,6 +1408,14 @@ static ExportResolution& resolveExportOnce(const PatchTablesV4& t, ExportResolut
     }
     else if ( resolve(symbol, kind == 8, &r.address) )
         r.state = kExportResolved;
+    else if ( (kind == 8) && ((strncmp(symbol, "_OBJC_CLASS_$_", 14) == 0) || (strncmp(symbol, "_OBJC_METACLASS_$_", 18) == 0)) ) {
+        // an objc class that no image of the process defines: the cache's class lives in an image that is never loaded, so objc never
+        // registers it and the first message aborts ("no class for metaclass", darlinghq/darling#3437). Its GOT slots become nil;
+        // other kind 8 exports (Swift metadata, __NSConcrete*Block, __xpc_type_*) that the process lacks keep the cache's pointer
+        r.state = kExportNilClass;
+        if ( logFunc != nullptr )
+            logFunc("dyld: GOT slots of objc class '%s' are set to nil: the image that stands in for the cache's does not define it\n", symbol);
+    }
     else
         r.state = kExportMissing;
     return r;
@@ -1416,7 +1424,7 @@ static ExportResolution& resolveExportOnce(const PatchTablesV4& t, ExportResolut
 // One location of an exporter's symbol, GOT slot or plain client pointer alike: the symbol's address plus the location's own
 // addend, signed with the location's own key, discriminator and address diversity (an unauthenticated one with its own high7).
 static const char* applyPatchLocation(const PatchMappings& maps, PatchWriter& writer, DyldSharedCache::DataConstLogFunc logFunc, const char* what,
-                                      const DyldSharedCache::PatchLocationV4& loc, uint64_t slotUnslid, uint64_t address, uint64_t* patched, uint64_t* unexplained)
+                                      const DyldSharedCache::PatchLocationV4& loc, uint64_t slotUnslid, uint64_t address, bool nilClass, uint64_t* patched, uint64_t* unexplained)
 {
     if ( !loc.explained ) {
         ++*unexplained;
@@ -1427,15 +1435,15 @@ static const char* applyPatchLocation(const PatchMappings& maps, PatchWriter& wr
     // the signer only has the 48-bit pointer field of an authenticated pointer, and an unauthenticated one keeps its top byte for high7
     if ( (address >> (loc.encoding.authenticated ? 48 : 56)) != 0 )
         return kPatchErrSign;
-    const uint64_t target = (address == 0) ? 0 : address + loc.encoding.addend;
+    const uint64_t target = nilClass ? 0 : address + loc.encoding.addend;
     const PatchMapping* mapping = patchMappingContaining(maps, slotUnslid, sizeof(uint64_t), true);
     if ( (slotUnslid % sizeof(uint64_t) != 0) || (mapping == nullptr)
       || (((mapping->flags & DYLD_CACHE_MAPPING_CONST_DATA) == 0) && ((mapping->initProt & VM_PROT_WRITE) == 0)) )
         return kPatchErrSlot;
     if ( !writer.prepare(mapping) )
         return kPatchErrProtect;
-    if ( address == 0 ) {
-        *loc.slot = 0;      // an objc class the stand-in lacks: nil, written raw because the signer's result for 0 is not nil
+    if ( nilClass ) {
+        *loc.slot = 0;      // nil is a raw 0 whatever the encoding: there is no target to sign or add an addend to
     }
     else if ( loc.encoding.authenticated ) {
         // signPointer() numbers the keys IA, IB, DA, DB
@@ -1524,7 +1532,7 @@ const char* DyldSharedCache::overridePatchGotSlots(uint32_t imageIndex, bool (^r
             const dyld_cache_patchable_got_location_v4& l = t.gotLocations[k];
             const uint64_t slotUnslid = t.unslidBase + (((uint64_t)l.cacheOffsetHi << 32) | l.cacheOffsetLo);
             const PatchLocationV4 loc = patchLocation(t, e.imageExportIndex, slotUnslid, l.flags);
-            if ( const char* error = applyPatchLocation(maps, writer, logFunc, "GOT slot", loc, slotUnslid, r.address, &stats->patched, &stats->unexplained) )
+            if ( const char* error = applyPatchLocation(maps, writer, logFunc, "GOT slot", loc, slotUnslid, r.address, r.state == kExportNilClass, &stats->patched, &stats->unexplained) )
                 return error;
         }
     }
@@ -1551,14 +1559,14 @@ const char* DyldSharedCache::overridePatchGotSlots(uint32_t imageIndex, bool (^r
                 stats->plainUnexplained += e.locationsCount;
                 continue;
             }
-            if ( (r.state == kExportMissing) || (r.address == 0) ) {   // address 0: a nil class, written to GOT slots only
+            if ( (r.state == kExportMissing) || (r.state == kExportNilClass) ) {   // a nil class is written to GOT slots only
                 stats->plainMissing += e.locationsCount;
                 continue;
             }
             for (uint64_t k = e.locationsStartIndex; k != (uint64_t)e.locationsStartIndex + e.locationsCount; ++k) {
                 const uint64_t slotUnslid = clientAddress + t.locations[k].dylibOffsetOfUse;
                 const PatchLocationV4 loc = patchLocation(t, e.imageExportIndex, slotUnslid, t.locations[k].flags);
-                if ( const char* error = applyPatchLocation(maps, writer, logFunc, "plain location", loc, slotUnslid, r.address, &stats->plainPatched, &stats->plainUnexplained) )
+                if ( const char* error = applyPatchLocation(maps, writer, logFunc, "plain location", loc, slotUnslid, r.address, false, &stats->plainPatched, &stats->plainUnexplained) )
                     return error;
             }
         }

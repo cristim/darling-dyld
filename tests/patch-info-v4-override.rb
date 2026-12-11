@@ -45,7 +45,7 @@ OVERRIDE_MAIN = <<~CPP
   }
   static uint64_t stubAddress(const std::string &symbol) {
     static const std::map<std::string, uint64_t> stubs = {{"_alpha", 0x111100001000ull}, {"_gamma", 0x111100002000ull}, {"_delta_data", 0x111100003000ull},
-      {"_bravo", 0x111100004000ull}, {"_unexplained", 0x111100006000ull}, {"_beta", 0x111100005000ull}, {"_plain_only", 0x111100007000ull}};   // _charlie has none: missing; _beta is of an export kind that is not understood (7), or kind 8 in mainKind
+      {"_bravo", 0x111100004000ull}, {"_unexplained", 0x111100006000ull}, {"_OBJC_CLASS_$_beta", 0x111100005000ull}, {"_plain_only", 0x111100007000ull}};   // _charlie has none: missing; _beta is of an export kind that is not understood (7), or kind 8 in mainKind
     auto it = stubs.find(symbol); return it == stubs.end() ? 0 : it->second;
   }
   static int (^allClients)(uint32_t) = ^int(uint32_t) { return DyldSharedCache::kPlainClientPatch; };
@@ -135,7 +135,7 @@ OVERRIDE_MAIN = <<~CPP
       if (plainIt != plainListed.end()) {
         // a client's own pointer: its symbol's stub plus ITS OWN addend, signed with ITS OWN key, discriminator and address diversity
         const Plain &p = *plainIt->second; const Decoded d = decodeFlags(p.flags);
-        if (!d.explained || p.symbol == "_beta" || p.symbol == "_charlie") { CHECK(now == was); ++untouchedSeen; continue; }
+        if (!d.explained || p.symbol == "_OBJC_CLASS_$_beta" || p.symbol == "_charlie") { CHECK(now == was); ++untouchedSeen; continue; }
         const uint64_t target = stubAddress(p.symbol) + d.addend; ++plainPatchedSeen;
         if (d.auth) {
           const uint64_t modifier = d.addrDiv ? ((slot & 0x0000ffffffffffffull) | ((uint64_t)d.disc << 48)) : d.disc;
@@ -148,7 +148,7 @@ OVERRIDE_MAIN = <<~CPP
         continue;
       }
       auto it = listed.find(slot);
-      const bool shouldPatch = it != listed.end() && it->second->explained && it->second->symbol != "_beta" && it->second->symbol != "_charlie";
+      const bool shouldPatch = it != listed.end() && it->second->explained && it->second->symbol != "_OBJC_CLASS_$_beta" && it->second->symbol != "_charlie";
       if (!shouldPatch) { CHECK(now == was); ++untouchedSeen; continue; }
       const Got &g = *it->second; const uint64_t target = stubAddress(g.symbol) + g.addend; ++patchedSeen;
       if (g.auth) {
@@ -166,7 +166,7 @@ OVERRIDE_MAIN = <<~CPP
     printf("rejected with a wrong modifier: %u of %u\\n", wrongModifier.rejected, wrongModifier.trials);
     CHECK(wrongModifier.trials >= 4 && wrongModifier.rejected * 2 > wrongModifier.trials);
     // the missing and the unexplained slots (GOT and plain) keep the cache's own pointer, and so do the control slots
-    for (const Got &g : f.got) if (g.symbol == "_beta" || g.symbol == "_charlie" || !g.explained) CHECK(word(after, f, g.slot) == word(before, f, g.slot));
+    for (const Got &g : f.got) if (g.symbol == "_OBJC_CLASS_$_beta" || g.symbol == "_charlie" || !g.explained) CHECK(word(after, f, g.slot) == word(before, f, g.slot));
     for (uint64_t c : f.control) CHECK(word(after, f, c) == word(before, f, c));
 
     // --- idempotence: a second pass over a patched exporter does not even look the symbols up ---
@@ -197,7 +197,7 @@ OVERRIDE_MAIN = <<~CPP
   static int mainKind(const std::string &dir, unsigned kind, bool refuseClass) {
     const Fixture f = loadManifest(dir);
     const DyldSharedCache *cache = mapFixture(dir);
-    size_t beta = 0; while (f.exports[beta].name != "_beta") ++beta;
+    size_t beta = 0; while (f.exports[beta].name != "_OBJC_CLASS_$_beta") ++beta;
     const uint64_t nameWord = f.arrays.at("imageExports").first + 8 * beta + 4;
     uint32_t nameKind; memcpy(&nameKind, (void *)nameWord, 4);
     CHECK((nameKind >> 28) == 7);
@@ -211,29 +211,31 @@ OVERRIDE_MAIN = <<~CPP
     };
     DyldSharedCache::PatchOverrideStats stats;
     CHECK(cache->overridePatchGotSlots(1, resolver, allClients, captureLog, &stats) == nullptr);
-    const bool understood = kind == 0 || kind == 8;
-    const bool refused = kind == 8 && refuseClass;                // looked up, refused, counted as missing, the cache's own class stays
+    const bool understood = kind == 0 || kind == 1 || kind == 8;
+    const bool refused = kind == 8 && refuseClass;                // looked up, refused: an objc class the stand-in lacks, nil in its GOT slot
     const bool plainAddress = understood && !refused;
-    CHECK(stats.exports == 4 && stats.slots == 7 && stats.patched == (plainAddress ? 7u : 6u) && stats.unexplained == (understood ? 0u : 1u));
-    CHECK(stats.missingExports == (refused ? 1u : 0u) && stats.missingSlots == (refused ? 1u : 0u));
+    CHECK(stats.exports == 4 && stats.slots == 7 && stats.patched == (understood ? 7u : 6u) && stats.unexplained == (understood ? 0u : 1u));
+    CHECK(stats.missingExports == 0 && stats.missingSlots == 0);
     // _beta also has one plain location: it follows the GOT slot's fate (one lookup per export, one log line)
     CHECK(stats.plainSlots == 10 && stats.plainPatched == (plainAddress ? 10u : 9u) && stats.plainUnexplained == (understood ? 0u : 1u) && stats.plainMissing == (refused ? 1u : 0u));
-    CHECK(gLogged == (understood ? 0u : 1u));
-    if ( !understood ) CHECK(gLoggedLine.find("'_beta'") != std::string::npos && gLoggedLine.find("not understood") != std::string::npos);
-    CHECK(classSymbols == (kind == 8 ? std::vector<std::string>{"_beta"} : std::vector<std::string>{}));
-    CHECK(seenSymbols == (understood ? std::vector<std::string>{"_alpha", "_beta", "_gamma", "_delta_data", "_plain_only"} : std::vector<std::string>{"_alpha", "_gamma", "_delta_data", "_plain_only"}));
+    CHECK(gLogged == ((understood && !refused) ? 0u : 1u));     // one line each: the kind that is not understood, the class set to nil
+    if ( refused ) CHECK(gLoggedLine.find("'_OBJC_CLASS_$_beta'") != std::string::npos && gLoggedLine.find("nil") != std::string::npos);
+    if ( !understood ) CHECK(gLoggedLine.find("'_OBJC_CLASS_$_beta'") != std::string::npos && gLoggedLine.find("not understood") != std::string::npos);
+    CHECK(classSymbols == (kind == 8 ? std::vector<std::string>{"_OBJC_CLASS_$_beta"} : std::vector<std::string>{}));
+    CHECK(seenSymbols == (understood ? std::vector<std::string>{"_alpha", "_OBJC_CLASS_$_beta", "_gamma", "_delta_data", "_plain_only"} : std::vector<std::string>{"_alpha", "_gamma", "_delta_data", "_plain_only"}));
     const Snapshot after = snapshot(f);
     for (const Plain &p : f.plain) {
-      if ( p.symbol != "_beta" ) continue;
+      if ( p.symbol != "_OBJC_CLASS_$_beta" ) continue;
       const Decoded d = decodeFlags(p.flags);
       if ( !plainAddress ) { CHECK(word(after, f, p.slot) == word(before, f, p.slot)); continue; }
-      CHECK(d.auth && d.keyData && !d.addrDiv && authenticates(1, word(after, f, p.slot), d.disc, stubAddress("_beta") + d.addend));
+      CHECK(d.auth && d.keyData && !d.addrDiv && authenticates(1, word(after, f, p.slot), d.disc, stubAddress("_OBJC_CLASS_$_beta") + d.addend));
     }
     for (const Got &g : f.got) {
-      if ( g.symbol != "_beta" ) continue;
+      if ( g.symbol != "_OBJC_CLASS_$_beta" ) continue;
+      if ( refused ) { CHECK(word(after, f, g.slot) == 0); continue; }   // nil, unsigned, whatever the slot's flags say
       if ( !plainAddress ) { CHECK(word(after, f, g.slot) == word(before, f, g.slot)); continue; }
       // the slot is the stub's address signed as the slot's flags say (data key, no address diversity, discriminator 1)
-      CHECK(g.auth && g.keyData && !g.addrDiv && authenticates(1, word(after, f, g.slot), g.disc, stubAddress("_beta") + g.addend));
+      CHECK(g.auth && g.keyData && !g.addrDiv && authenticates(1, word(after, f, g.slot), g.disc, stubAddress("_OBJC_CLASS_$_beta") + g.addend));
     }
     printf(failures ? "RESULT failed (%d)\\n" : "RESULT ok\\n", failures);
     return failures != 0;
@@ -287,7 +289,7 @@ OVERRIDE_MAIN = <<~CPP
     auto patched = [&](const Snapshot &now, unsigned exporter, unsigned client, bool wantPatched, bool wantUnexplainedKept = true) {
       for (const Plain &p : f.plain) {
         if (p.exporter != exporter || p.client != client) continue;
-        const bool refused = !decodeFlags(p.flags).explained || p.symbol == "_beta" || p.symbol == "_charlie";
+        const bool refused = !decodeFlags(p.flags).explained || p.symbol == "_OBJC_CLASS_$_beta" || p.symbol == "_charlie";
         if (!wantPatched || refused) CHECK(word(now, f, p.slot) == word(before, f, p.slot));
         else CHECK(word(now, f, p.slot) != word(before, f, p.slot) && plainPatchedAs(p, word(now, f, p.slot)));
       }
