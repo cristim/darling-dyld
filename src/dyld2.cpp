@@ -5873,9 +5873,6 @@ void link(ImageLoader* image, bool forceLazysBound, bool neverUnload, const Imag
 		forceLazysBound = forceLazysBound || dyld3::darling::collectMissingEnabled();
 #endif
 		image->link(gLinkContext, forceLazysBound, false, neverUnload, loaderRPaths, path);
-#ifdef DARLING
-		overrideSplitCacheGotSlots();
-#endif
 	}
 	catch (const char* msg) {
 		garbageCollectImages();
