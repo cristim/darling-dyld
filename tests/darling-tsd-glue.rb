@@ -16,8 +16,8 @@ PROBES = [
 ].freeze
 
 def run_all(root, source)
-  pread = source[/^static bool preadAll\(.*?^\}/m] or abort 'preadAll missing'
-  glue = source[/^#if defined\(__arm64__\)\n\/\/ The sidecar table, its patcher.*?^\}\n(?=#endif)/m] or abort 'glue missing'
+  pread = source[/^static bool splitPreadAll\(.*?^\}/m] or abort 'splitPreadAll missing'
+  glue = source[/^#if defined\(DARLING\) && defined\(__arm64__\)\n\/\/ The sidecar table, its patcher.*?^\}\n(?=#endif)/m] or abort 'glue missing'
   failures = 0
   Dir.mktmpdir('darling-tsd-glue-') do |dir|
   File.write("#{dir}/test.cpp", <<~CPP)
@@ -32,6 +32,7 @@ def run_all(root, source)
     #include "test_support.h"
     #define VM_PROT_EXECUTE 4
     #define __arm64__ 1
+    #define DARLING 1
     #if !__GLIBC_PREREQ(2, 38)
     static size_t strlcpy(char *d, const char *s, size_t n) { size_t l=strlen(s); if (n) { size_t c=l<n-1?l:n-1; memcpy(d,s,c); d[c]=0; } return l; }
     static size_t strlcat(char *d, const char *s, size_t n) { size_t dl=strnlen(d,n); if (dl==n) return n+strlen(s); return dl+strlcpy(d+dl,s,n-dl); }
