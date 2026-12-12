@@ -3918,7 +3918,7 @@ static void recordDiskOverrideOfCacheImage(const ImageLoader* image, const dyld3
 			if ( existing.image == image )
 				return;
 		}
-		DiskOverrideOfCacheImage record = { image, found.cacheImageIndex };
+		DiskOverrideOfCacheImage record = { image, found.cacheImageIndex, false };
 		sDiskOverridesOfCacheImages.push_back(record);
 	}
 }
@@ -5574,6 +5574,73 @@ static void printAllImages()
 }
 #endif
 
+#ifdef DARLING
+// A disk image that stands in for a cache image does not load what the cache image needed and the stand-in does not
+// (the cache's CoreFoundation needs CoreServicesInternal, Darling's does not). A cache image that is in the process can
+// still run the cache's code of that image, which calls into those libraries: they must be images of the process, or
+// their constant objects keep the cache's classes and objc never registers their classes. So load, as the cache images
+// they are, the direct dependencies of each replaced cache image that are not loaded yet and link them as roots, like
+// inserted libraries (their own dependencies come with link). Direct only: a dependency of a dependency that nothing
+// else loaded comes in through the dependency's own link. Needs a cache image in the process, else nothing calls the cache's code.
+// Runs at the end of link(), under dyld's lock. Initializers run only at launch (initializeMainExecutable runs the roots':
+// a dlopen runs just its own image's, after it released the lock).
+static void loadReplacedCacheDependencies()
+{
+	const DyldSharedCache* cache = sSharedCacheLoadInfo.loadAddress;
+	if ( (cache == nullptr) || !cache->isSplitCache() )
+		return;
+	bool cacheImageLoaded = false;
+	for (const ImageLoader* image : sAllImages)
+		cacheImageLoaded |= image->inSharedCache();
+	if ( !cacheImageLoaded )
+		return;
+	// loading a dependency comes back here through link() and can add records
+	for (size_t i = 0; i < sDiskOverridesOfCacheImages.size(); ++i) {
+		if ( sDiskOverridesOfCacheImages[i].dependenciesLoaded )
+			continue;
+		sDiskOverridesOfCacheImages[i].dependenciesLoaded = true;
+		const DiskOverrideOfCacheImage record = sDiskOverridesOfCacheImages[i];
+		const char* replacedPath = cache->getIndexedImagePath(record.cacheImageIndex);
+		dyld3::SharedCacheFindDylibResults replaced;
+		if ( !dyld3::findInSharedCacheImage(sSharedCacheLoadInfo, replacedPath, &replaced) )
+			continue;
+		__block std::vector<const char*> dependencies;	// point into the cache's load commands
+		((const dyld3::MachOFile*)replaced.mhInCache)->forEachDependentDylib(^(const char* loadPath, bool isWeak, bool isReExport, bool isUpward, uint32_t compatVersion, uint32_t curVersion, bool& stop) {
+			if ( loadPath[0] == '/' )
+				dependencies.push_back(loadPath);
+		});
+		for (const char* dependency : dependencies) {
+			LoadContext context;
+			context.useSearchPaths		= false;
+			context.useFallbackPaths	= false;
+			context.useLdLibraryPath	= false;
+			context.implicitRPath		= false;
+			context.matchByInstallName	= true;
+			context.dontLoad			= false;
+			context.mustBeBundle		= false;
+			context.mustBeDylib			= true;
+			context.canBePIE			= false;
+			context.origin				= NULL;
+			context.rpath				= NULL;
+			try {
+				unsigned cacheIndex;
+				ImageLoader* loaded = load(dependency, context, cacheIndex);
+				if ( loaded->isLinked() )
+					continue;
+				if ( gLinkContext.verboseMapping )
+					dyld::log("dyld: loading %s, a dependency of %s that %s replaces\n", dependency, replacedPath, record.image->getPath());
+				loaded->setNeverUnload();
+				link(loaded, false, true, ImageLoader::RPathChain(NULL,NULL), cacheIndex);
+			}
+			catch (const char* msg) {
+				dyld::log("dyld: could not load %s, a dependency of %s that %s replaces: %s\n", dependency, replacedPath, record.image->getPath(), msg);
+				free((void*)msg);
+			}
+		}
+	}
+}
+#endif
+
 void link(ImageLoader* image, bool forceLazysBound, bool neverUnload, const ImageLoader::RPathChain& loaderRPaths, unsigned cacheIndex)
 {
 	// add to list of known images.  This did not happen at creation time for bundles
@@ -5596,6 +5663,7 @@ void link(ImageLoader* image, bool forceLazysBound, bool neverUnload, const Imag
 #endif
 		image->link(gLinkContext, forceLazysBound, false, neverUnload, loaderRPaths, path);
 #ifdef DARLING
+		loadReplacedCacheDependencies();
 		overrideSplitCacheGotSlots();
 #endif
 	}

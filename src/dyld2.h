@@ -123,6 +123,7 @@ namespace dyld {
 	struct DiskOverrideOfCacheImage {
 		const ImageLoader*	image;
 		uint32_t			cacheImageIndex;	// position in the cache's image table
+		bool				dependenciesLoaded;	// loadReplacedCacheDependencies() has looked at what the cache image needed
 	};
 	extern const std::vector<DiskOverrideOfCacheImage>&	diskOverridesOfCacheImages();
 #if LOG_BINDINGS
