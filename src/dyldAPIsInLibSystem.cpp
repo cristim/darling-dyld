@@ -1986,9 +1986,54 @@ const void* _dyld_find_pointer_hash_table_entry(const void* table, const void* k
     return NULL;
 }
 
+// libobjc asks this for every entry of a relative list of lists, and skips the entry unless the answer is true.
+// imageID indexes the cache's objc header table (objc_headeropt_ro_t; dyld-1285.19 DyldAPIs.cpp:2504 reads the
+// same index in headeropt_rw). Darling's libobjc keeps its own header_info and never sets the cache's loaded
+// bit, so the answer is whether the mach header that entry names is an image of the process now. A cache image
+// the policy serves from disk loads at another address, and one never loaded is not in the list: both are false.
+// The table is cache content: entries are entsize apart (24 in the real cache), each starting with an int64
+// offset from the entry to the mach header. objc-shared-cache.h only forward-declares the type because libobjc
+// defines its own, so this file reads it through a local layout.
+struct ObjCHeaderOptRO {
+    uint32_t count;
+    uint32_t entsize;
+    uint8_t  entries[];
+};
+
+// Cache images are never unloaded, so a true answer is kept. A false answer is kept for the value of
+// infoArrayChangeTimestamp it was computed at, which dyld sets on every add and every removal
+// (dlclose, failed-load cleanup), so an unchanged stamp means an unchanged image list. Relaxed atomics are
+// enough, a lost update only costs another walk.
+static uint8_t sObjCImageSeenLoaded[65536/8];
+static uint64_t sObjCImageFalseAtStamp[65536];
+
+// Known issue, predates this function: _dyld_get_image_header reads dyld's image array without its lock, so a
+// concurrent dlopen that grows the array can be observed mid-update.
 bool _dyld_is_preoptimized_objc_image_loaded(uint16_t imageID)
 {
-    (void)imageID;
+    if ( gObjCOpt == nullptr )
+        return false;
+    const ObjCHeaderOptRO* images = (const ObjCHeaderOptRO*)gObjCOpt->headeropt_ro();
+    if ( (images == nullptr) || (imageID >= images->count) || (images->entsize < 2 * sizeof(int64_t)) )
+        return false;
+    const uint8_t* entry = images->entries + (uint64_t)imageID * images->entsize;
+    const uint8_t bit = (uint8_t)(1u << (imageID & 7));
+    if ( __atomic_load_n(&sObjCImageSeenLoaded[imageID >> 3], __ATOMIC_RELAXED) & bit )
+        return true;
+    // read before the walk: a change during it makes the next call see a different stamp
+    const dyld_all_image_infos* allInfo = _dyld_get_all_image_infos();
+    const uint64_t stamp = (allInfo != nullptr) ? (uint64_t)allInfo->infoArrayChangeTimestamp : 0;
+    if ( (stamp != 0) && (__atomic_load_n(&sObjCImageFalseAtStamp[imageID], __ATOMIC_RELAXED) == stamp) )
+        return false;
+    const uint32_t count = _dyld_image_count();
+    const void* cacheHeader = entry + *(const int64_t*)entry;
+    for ( uint32_t i = 0; i < count; ++i ) {
+        if ( _dyld_get_image_header(i) == cacheHeader ) {
+            __atomic_fetch_or(&sObjCImageSeenLoaded[imageID >> 3], bit, __ATOMIC_RELAXED);
+            return true;
+        }
+    }
+    __atomic_store_n(&sObjCImageFalseAtStamp[imageID], stamp, __ATOMIC_RELAXED);
     return false;
 }
 
