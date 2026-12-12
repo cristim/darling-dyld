@@ -1,7 +1,7 @@
-# The eight dyld SPIs that the shared cache's libswiftCore imports from libdyld and that Darling did not export
+# The seven dyld SPIs that the shared cache's libswiftCore imports from libdyld and that Darling did not export
 # (__dyld_swift_optimizations_version, __dyld_has_preoptimized_swift_protocol_conformances, __dyld_find_protocol_conformance,
-# __dyld_find_foreign_type_protocol_conformance, the two _on_disk variants, __dyld_find_pointer_hash_table_entry and
-# __dyld_is_preoptimized_objc_image_loaded). A missing export leaves the cache's GOT slot on the cache's own libdyld code,
+# __dyld_find_foreign_type_protocol_conformance, the two _on_disk variants and __dyld_find_pointer_hash_table_entry;
+# __dyld_is_preoptimized_objc_image_loaded is answered from the cache and has its own guest test). A missing export leaves the cache's GOT slot on the cache's own libdyld code,
 # which crashed in a guest. This test cuts the declarations out of dyld_priv.h and the definitions out of
 # src/dyldAPIsInLibSystem.cpp, checks the dyld4 prototypes, builds them as an arm64 Mach-O object and checks every symbol is
 # exported (visible, C linkage), and runs them natively: version 0, {not_found, NULL} from every find_*, false and NULL otherwise.
@@ -33,7 +33,6 @@ SPIS = {
   '_dyld_find_protocol_conformance_on_disk' => "extern struct _dyld_protocol_conformance_result\n_dyld_find_protocol_conformance_on_disk(const void *protocolDescriptor,\n                                        const void *metadataType,\n                                        const void *typeDescriptor,\n                                        uint32_t flags);",
   '_dyld_find_foreign_type_protocol_conformance_on_disk' => "extern struct _dyld_protocol_conformance_result\n_dyld_find_foreign_type_protocol_conformance_on_disk(const void *protocol,\n                                                     const char *foreignTypeIdentityStart,\n                                                     size_t foreignTypeIdentityLength,\n                                                     uint32_t flags);",
   '_dyld_find_pointer_hash_table_entry' => "extern const void *_dyld_find_pointer_hash_table_entry(const void *table,\n                                                       const void *key1,\n                                                       size_t restKeysCount,\n                                                       const void **restKeys);",
-  '_dyld_is_preoptimized_objc_image_loaded' => 'extern bool _dyld_is_preoptimized_objc_image_loaded(uint16_t imageID);',
 }.freeze
 
 SPIS.each do |name, prototype|
@@ -95,9 +94,6 @@ DRIVER = <<~'CPP'
     EXPECT(notFound(_dyld_find_foreign_type_protocol_conformance_on_disk(NULL, NULL, 0, 0xffffffffu)));
     EXPECT(_dyld_find_pointer_hash_table_entry(&d, &d, 2, keys) == NULL);
     EXPECT(_dyld_find_pointer_hash_table_entry(NULL, NULL, 0, NULL) == NULL);
-    EXPECT(!_dyld_is_preoptimized_objc_image_loaded(0));
-    EXPECT(!_dyld_is_preoptimized_objc_image_loaded(1));
-    EXPECT(!_dyld_is_preoptimized_objc_image_loaded(0xffff));
     if ( failures == 0 )
       printf("ok\n");
     return failures != 0;
@@ -144,7 +140,6 @@ Dir.mktmpdir('dyld-swift-spis-') do |dir|
     'find_foreign_type_protocol_conformance_on_disk answers a value' => ['_dyld_find_foreign_type_protocol_conformance_on_disk', ', NULL }', ', protocol }'],
     'find_foreign_type_protocol_conformance_on_disk answers a definitive failure' => ['_dyld_find_foreign_type_protocol_conformance_on_disk', '_dyld_protocol_conformance_result_kind_not_found', '_dyld_protocol_conformance_result_kind_definitive_failure'],
     'the hash table lookup answers its table' => ['_dyld_find_pointer_hash_table_entry', 'return NULL;', 'return table;'],
-    'an objc image is reported loaded' => ['_dyld_is_preoptimized_objc_image_loaded', 'return false;', 'return true;'],
   }
   runtime.each do |name, (spi, from, to)|
     abort "probe text not found: #{name}" unless DEFINITIONS[spi].scan(from).size == 1
