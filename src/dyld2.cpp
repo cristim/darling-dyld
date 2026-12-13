@@ -7491,6 +7491,7 @@ _main(const macho_header* mainExecutableMH, uintptr_t mainExecutableSlide,
 		if ( mapSplitSharedCache(mainExecutableMH) ) {
 			sClosureMode = ClosureMode::Off;
 			// mapSplitCachePrivate maps __DATA_CONST read-only whatever this process wants, so that is the state to match
+			gEnableSharedCacheDataConst = false;
 			matchSharedCacheDataConstState(true);
 		}
 	}
