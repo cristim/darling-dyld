@@ -220,30 +220,29 @@ Hit lookupProtocol(const Tables& t, const void* protocol, const void* metadata, 
 	return hit;
 }
 
-// What dyld answers for _dyld_find_protocol_conformance. Only mode "on" answers. In "shadow" the would-hit goes to onShadow
-// (which validates and counts it) and nothing is answered; in "off" nothing happens.
-template<class InMapped, class IsLoaded, class OnShadowHit>
+// What dyld answers for _dyld_find_protocol_conformance. Only mode "on" answers, and only a hit that onHit accepts (onHit
+// validates and counts it, and returns true only for a Valid verdict; an unvalidated or failed hit is not_found, so Swift
+// scans). In "shadow" the would-hit goes to onHit and nothing is answered; in "off" nothing happens.
+template<class InMapped, class IsLoaded, class OnHit>
 const void* answerProtocol(SwiftTablesMode mode, const Tables& t, const void* protocol, const void* metadata, const void* typeDescriptor,
-						   InMapped inMapped, IsLoaded isLoaded, OnShadowHit onShadow)
+						   InMapped inMapped, IsLoaded isLoaded, OnHit onHit)
 {
 	if ( mode == kSwiftTablesOff )
 		return nullptr;
 	const Hit hit = lookupProtocol(t, protocol, metadata, typeDescriptor, inMapped, isLoaded);
-	if ( mode == kSwiftTablesShadow )
-		onShadow(hit);
-	return (mode == kSwiftTablesOn) ? hit.conformance : nullptr;
+	const bool accepted = onHit(hit);
+	return (mode == kSwiftTablesOn && accepted) ? hit.conformance : nullptr;
 }
 
-template<class InMapped, class IsLoaded, class OnShadowHit>
+template<class InMapped, class IsLoaded, class OnHit>
 const void* answerForeign(SwiftTablesMode mode, const Tables& t, const void* protocol, const char* name, size_t nameLength,
-						  InMapped inMapped, IsLoaded isLoaded, OnShadowHit onShadow)
+						  InMapped inMapped, IsLoaded isLoaded, OnHit onHit)
 {
 	if ( mode == kSwiftTablesOff )
 		return nullptr;
 	const Hit hit = { findForeign(t, protocol, name, nameLength, inMapped, isLoaded), Via::Foreign };
-	if ( mode == kSwiftTablesShadow )
-		onShadow(hit);
-	return (mode == kSwiftTablesOn) ? hit.conformance : nullptr;
+	const bool accepted = onHit(hit);
+	return (mode == kSwiftTablesOn && accepted) ? hit.conformance : nullptr;
 }
 
 // The head of a ProtocolConformanceDescriptor (swift-6.2-RELEASE include/swift/ABI/Metadata.h:2857, MetadataRef.h:330): the
