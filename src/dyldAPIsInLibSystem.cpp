@@ -1943,6 +1943,8 @@ uint32_t _dyld_swift_optimizations_version(void)
 
     if ( p == NULL )
         dyld_func_lookup_and_resign("__dyld_swift_optimizations_version", &p);
+    if ( p == NULL )
+        return 0;
     return p(__builtin_return_address(0));
 }
 

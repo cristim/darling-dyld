@@ -66,6 +66,9 @@ PRELUDE = <<~'CPP'
   typedef __UINT32_TYPE__ uint32_t;
   typedef __UINT16_TYPE__ uint16_t;
   #define NULL 0
+  #define __ptrauth_dyld_function_ptr
+  // the dyld function table of a dyld that lacks the entry: the lookup leaves a NULL pointer
+  template<typename T> static void dyld_func_lookup_and_resign(const char*, T* address) { *address = NULL; }
   struct mach_header;
 CPP
 
@@ -133,6 +136,7 @@ Dir.mktmpdir('dyld-swift-spis-') do |dir|
   # probes: each mutant must make a check fail
   runtime = {
     'the version is 1 (the mechanism would depend on dyld_shared_cache_some_image_overridden)' => ['_dyld_swift_optimizations_version', 'return 0;', 'return 1;'],
+    'the version forwarder calls the NULL pointer of a missing dyld entry' => ['_dyld_swift_optimizations_version', "    if ( p == NULL )\n        return 0;\n", ''],
     'preoptimized conformances are claimed' => ['_dyld_has_preoptimized_swift_protocol_conformances', 'return false;', 'return true;'],
     'find_protocol_conformance answers a definitive failure' => ['_dyld_find_protocol_conformance', '_dyld_protocol_conformance_result_kind_not_found', '_dyld_protocol_conformance_result_kind_definitive_failure'],
     'find_protocol_conformance answers a found descriptor' => ['_dyld_find_protocol_conformance', '_dyld_protocol_conformance_result_kind_not_found', '_dyld_protocol_conformance_result_kind_found_descriptor'],
