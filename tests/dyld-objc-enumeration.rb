@@ -66,6 +66,9 @@ REGISTRATION = APIS[reg_from...reg_to]
 # The walker's rw table comes from headeropt_rw(), whose null branch the optimizer folds away once the result
 # is dereferenced; taking the pointer through an opaque function keeps a dropped header check observable.
 RW_FROM = 'const objc_opt::objc_headeropt_rw_t* images = opt->headeropt_rw();'
+RANGE_HELPER = source_span(APIS, 'static bool rangeInRegion(', "\n}\n", 'src/dyldAPIs.cpp')
+HEADER_HELPER = source_span(APIS, "template <typename InRegion>\nstatic const objc_opt::objc_headeropt_rw_t* checkedHeaderoptRw(", "\n}\n",
+                            'src/dyldAPIs.cpp')
 WALKER = source_span(APIS, 'static void forEachObjCName(', "\n}\n", 'src/dyldAPIs.cpp')
 abort 'src/dyldAPIs.cpp: the walker no longer reads headeropt_rw()' unless WALKER.include?(RW_FROM)
 WALKER_OPAQUE = WALKER.sub(RW_FROM) { 'const objc_opt::objc_headeropt_rw_t* images = gRwTableOf(opt);' }
@@ -183,6 +186,8 @@ PRELUDE = [
   CPP
   REGISTRATION,
   '',
+  RANGE_HELPER,
+  HEADER_HELPER,
   WALKER_OPAQUE,
   WRAPPER_CLASS,
   WRAPPER_PROTOCOL,
@@ -759,18 +764,18 @@ Dir.mktmpdir('dyld-objc-enumeration-') do |dir|
      "if ( (index >= count) || (entsize < sizeof(header_info_rw)) )\n            return false;",
      "if ( index >= count )\n            return false;", false],
     ['the rw table is bounded by the span mappedSize() covers',
-     "\tif ( !inMappedRegion(tableOffset, headerSize) )\n\t\treturn;\n\tif ( !inMappedRegion(tableOffset, headerSize + (uint64_t)images->count * images->entsize) )\n\t\treturn;",
-     "\tconst uint64_t cacheEnd = (uint64_t)(uintptr_t)cacheBase + cache->mappedSize();\n\tconst uint64_t entries = (uint64_t)(uintptr_t)images + headerSize;\n\tif ( ((uint64_t)(uintptr_t)images < (uint64_t)(uintptr_t)cacheBase + (tableOffset & 0)) || (entries > cacheEnd)\n\t\t\t|| ((uint64_t)images->count * images->entsize > cacheEnd - entries) )\n\t\treturn;", false],
+     "\timages = checkedHeaderoptRw(images, cacheBase, inMappedRegion);\n\tif ( images == nullptr )\n\t\treturn;",
+     "\tconst uint64_t tableOffset = (uint64_t)(uintptr_t)images - (uint64_t)(uintptr_t)cacheBase;\n\tconst uint64_t headerSize = offsetof(objc_opt::objc_headeropt_rw_t, headers);\n\tconst uint64_t cacheEnd = (uint64_t)(uintptr_t)cacheBase + cache->mappedSize();\n\tconst uint64_t entries = (uint64_t)(uintptr_t)images + headerSize;\n\tif ( ((uint64_t)(uintptr_t)images < (uint64_t)(uintptr_t)cacheBase + (tableOffset & 0)) || (entries > cacheEnd)\n\t\t\t|| ((uint64_t)images->count * images->entsize > cacheEnd - entries) )\n\t\treturn;", false],
     ['the rw table header is not checked before count is read',
-     "\tif ( !inMappedRegion(tableOffset, headerSize) )\n\t\treturn;\n", "", false],
+     "\tif ( !inRegion(tableOffset, headerSize) )\n\t\treturn nullptr;\n", "", false],
     ['the rw table size is computed in 32 bits',
      "headerSize + (uint64_t)images->count * images->entsize)", "headerSize + (uint32_t)(images->count * images->entsize))", false],
     ['an offset is based on the slid content pointer',
      "p->firstAddress = vmAddr;", "p->firstAddress = (uintptr_t)content;", false],
     ['the rw table is checked for its header only',
-     "\tif ( !inMappedRegion(tableOffset, headerSize + (uint64_t)images->count * images->entsize) )\n\t\treturn;\n", "", false],
+     "\tif ( !inRegion(tableOffset, headerSize + (uint64_t)images->count * images->entsize) )\n\t\treturn nullptr;\n", "", false],
     ['the rw table length is not checked against its region',
-     "(p->length <= size - (address - vmAddr))", "true", false],
+     "(length <= regionSize - (start - regionStart))", "true", false],
     ['the rw table length is not counted from its entries',
      "headerSize + (uint64_t)images->count * images->entsize", "headerSize", false],
     ['the entry offset is added to the cache base',
@@ -782,8 +787,8 @@ Dir.mktmpdir('dyld-objc-enumeration-') do |dir|
      "if ( (first > total) || (count > total - first) )\n            return;",
      "if ( (first > total) || (count > total) )\n            return;", false],
     ['an object offset stays inside a mapped region',
-     "if ( (address >= vmAddr) && (address - vmAddr < size) && (p->length <= size - (address - vmAddr)) )",
-     "if ( address >= vmAddr )", false],
+     "return (start >= regionStart) && (start - regionStart < regionSize) && (length <= regionSize - (start - regionStart));",
+     "return start >= regionStart;", false],
     ['a duplicate stops when the block asks', "if ( stopObjects )\n                break;",
      "if ( false )\n                break;", false],
     ['a stop reaches the walk', 'stopObjects = stop;', 'stopObjects = false;', false],

@@ -55,6 +55,7 @@
 #include "dyldLibSystemInterface.h"
 #include "DyldSharedCache.h"
 #include "objc-shared-cache.h"
+#include "swift-conformance-tables.h"
 #include "ObjCSectionInfo.h"
 #include "MachOFile.h"
 #ifdef DARLING
@@ -214,6 +215,8 @@ static void unimplemented()
 }
 
 uint32_t dyld_swift_optimizations_version(const void* callerAddress);
+struct _dyld_protocol_conformance_result dyld_find_protocol_conformance(const void* protocolDescriptor, const void* metadataType, const void* typeDescriptor);
+struct _dyld_protocol_conformance_result dyld_find_foreign_type_protocol_conformance(const void* protocol, const char* foreignTypeIdentityStart, size_t foreignTypeIdentityLength);
 
 struct dyld_func {
     const char* name;
@@ -255,6 +258,8 @@ static const struct dyld_func dyld_funcs[] = {
 	{"__dyld_image_path_containing_address",			(void*)dyld_image_path_containing_address },
 	{"__dyld_shared_cache_some_image_overridden",		(void*)dyld_shared_cache_some_image_overridden },
 	{"__dyld_swift_optimizations_version",				(void*)dyld_swift_optimizations_version },
+	{"__dyld_find_protocol_conformance",				(void*)dyld_find_protocol_conformance },
+	{"__dyld_find_foreign_type_protocol_conformance",	(void*)dyld_find_foreign_type_protocol_conformance },
 	{"__dyld_process_is_restricted",					(void*)dyld::processIsRestricted },
 	{"__dyld_dynamic_interpose",						(void*)dyld_dynamic_interpose },
 	{"__dyld_shared_cache_file_path",					(void*)dyld::getStandardSharedCacheFilePath },
@@ -2441,6 +2446,28 @@ struct _dyld_section_info_result _dyld_lookup_section_info(const struct mach_hea
 	return lookupObjCSectionInfo(mh, kind);
 }
 
+// [start, start + length) lies inside the region [regionStart, regionStart + regionSize), without overflow
+static bool rangeInRegion(uint64_t start, uint64_t length, uint64_t regionStart, uint64_t regionSize)
+{
+	return (start >= regionStart) && (start - regionStart < regionSize) && (length <= regionSize - (start - regionStart));
+}
+
+// A null or absent table lies below the cache: its offset wraps to a value below the first mapping, which no region
+// holds. A count that would place entries past the end of its region is rejected the same way, which is what keeps
+// isLoaded() from reading unmapped memory. The header check comes first because it is what makes the read of count
+// safe. inRegion(offset from the cache base, length) says whether that range lies in one mapped region.
+template <typename InRegion>
+static const objc_opt::objc_headeropt_rw_t* checkedHeaderoptRw(const objc_opt::objc_headeropt_rw_t* images, const uint8_t* cacheBase, InRegion inRegion)
+{
+	const uint64_t tableOffset = (uint64_t)(uintptr_t)images - (uint64_t)(uintptr_t)cacheBase;
+	const uint64_t headerSize  = offsetof(objc_opt::objc_headeropt_rw_t, headers);
+	if ( !inRegion(tableOffset, headerSize) )
+		return nullptr;
+	if ( !inRegion(tableOffset, headerSize + (uint64_t)images->count * images->entsize) )
+		return nullptr;
+	return images;
+}
+
 // libobjc asks for every implementation of a class or protocol name. The cache's version-16 tables hold
 // each implementation's offset from the cache base and the index of the image that defines it; the
 // headeropt rw table holds whether libobjc has mapped that image yet.
@@ -2471,20 +2498,13 @@ static void forEachObjCName(const char* name,
 				p->sawFirst = true;
 			}
 			const uint64_t address = p->firstAddress + p->offset;
-			if ( (address >= vmAddr) && (address - vmAddr < size) && (p->length <= size - (address - vmAddr)) )
+			if ( rangeInRegion(address, p->length, vmAddr, size) )
 				p->inside = true;
 		});
 		return lookup.inside;
 	};
-	// A null or absent table lies below the cache: its offset wraps to a value below the first mapping, which
-	// no region holds. A count that would place entries past the end of its region is rejected the same way,
-	// which is what keeps isLoaded() from reading unmapped memory. The header check comes first because it is
-	// what makes the read of count safe.
-	const uint64_t tableOffset = (uint64_t)(uintptr_t)images - (uint64_t)(uintptr_t)cacheBase;
-	const uint64_t headerSize  = offsetof(objc_opt::objc_headeropt_rw_t, headers);
-	if ( !inMappedRegion(tableOffset, headerSize) )
-		return;
-	if ( !inMappedRegion(tableOffset, headerSize + (uint64_t)images->count * images->entsize) )
+	images = checkedHeaderoptRw(images, cacheBase, inMappedRegion);
+	if ( images == nullptr )
 		return;
 	auto visit = [callback, cacheBase, images, &inMappedRegion](uint64_t objectCacheOffset, uint16_t dylibObjCIndex, bool& stopObjects) {
 		// The offset is cache content as well; an entry outside the mapped regions names no object.
@@ -2505,6 +2525,114 @@ static void forEachObjCName(const char* name,
 		if ( table != nullptr )
 			table->forEachClass(name, visit);
 	}
+}
+
+// The Swift conformance tables of the cache libobjc runs from, decoded once. Swift's two lookups go here only when
+// DARLING_DYLD_SWIFT_TABLES is set (the version query is 0 otherwise). An image counts as in use when libobjc has set its
+// loaded bit, the same source as the class and protocol enumerations; a stale or missing bit answers not_found.
+namespace {
+struct SwiftTableState {
+	enum { kEmpty, kBuilding, kReady };
+	enum { kMaxRegions = 64 };
+	struct Region { uint64_t offset, size; };
+	int phase = kEmpty;
+	const uint8_t* base = nullptr;
+	Region regions[kMaxRegions];
+	unsigned regionCount = 0;
+	const objc_opt::objc_headeropt_rw_t* images = nullptr;
+	swift_conformance::Tables tables;
+
+	bool inMapped(const void* p, size_t n) const {
+		const uint64_t offset = (uint64_t)(uintptr_t)p - (uint64_t)(uintptr_t)base;
+		for ( unsigned i = 0; i < regionCount; ++i ) {
+			if ( rangeInRegion(offset, n, regions[i].offset, regions[i].size) )
+				return true;
+		}
+		return false;
+	}
+	bool isLoaded(uint32_t index) const { return (images != nullptr) && images->isLoaded(index); }
+};
+SwiftTableState sSwiftTables;
+}
+
+static void buildSwiftTableState(SwiftTableState& state, const DyldSharedCache* cache)
+{
+	state.base = (const uint8_t*)cache;
+	struct Collect { SwiftTableState* state; uint64_t first; bool sawFirst; bool overflow; };
+	Collect collect = { &state, 0, false, false };
+	Collect* c = &collect;
+	cache->forEachRegion(^(const void* content, uint64_t vmAddr, uint64_t size, uint32_t initProt, uint32_t maxProt, uint64_t flags) {
+		if ( !c->sawFirst ) {
+			c->first = vmAddr;
+			c->sawFirst = true;
+		}
+		if ( c->state->regionCount == SwiftTableState::kMaxRegions )
+			c->overflow = true;
+		else
+			c->state->regions[c->state->regionCount++] = { vmAddr - c->first, size };
+	});
+	if ( collect.overflow ) {
+		state.regionCount = 0;
+		dyld::log("swift tables: cache has more than %u regions: no lookups\n", (unsigned)SwiftTableState::kMaxRegions);
+		return;
+	}
+	if ( const objc_opt::objc_opt_t* opt = cache->objcOpt() ) {
+		auto inRegion = [&state](uint64_t offset, uint64_t length) { return state.inMapped(state.base + offset, length); };
+		state.images = checkedHeaderoptRw(opt->headeropt_rw(), state.base, inRegion);
+	}
+	// a header too old to have the Swift fields has no tables (dyld-1378 DyldSharedCache.cpp:540)
+	if ( cache->header.mappingOffset > offsetof(dyld_cache_header, swiftOptsSize) ) {
+		auto inMapped = [&state](const void* p, size_t n) { return state.inMapped(p, n); };
+		state.tables = swift_conformance::decode(state.base, cache->header.swiftOptsOffset, inMapped);
+		if ( dyld::gLogCachePolicy && state.tables.version != 0 && state.tables.version != swift_conformance::OptimizationHeader::supportedVersion )
+			dyld::log("swift tables: cache has table version %u, expected %u: no lookups\n", state.tables.version, swift_conformance::OptimizationHeader::supportedVersion);
+	}
+}
+
+// null when the tables are closed: the objc runtime is not the cache's own libobjc
+static const SwiftTableState* swiftTableState()
+{
+	const DyldSharedCache* cache = objcRuntimeCache();
+	if ( cache == nullptr || dyld::gSwiftTablesMode == kSwiftTablesOff )
+		return nullptr;
+	if ( __atomic_load_n(&sSwiftTables.phase, __ATOMIC_ACQUIRE) != SwiftTableState::kReady ) {
+		int expected = SwiftTableState::kEmpty;
+		if ( __atomic_compare_exchange_n(&sSwiftTables.phase, &expected, (int)SwiftTableState::kBuilding, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE) ) {
+			buildSwiftTableState(sSwiftTables, cache);
+			__atomic_store_n(&sSwiftTables.phase, (int)SwiftTableState::kReady, __ATOMIC_RELEASE);
+		}
+		else {
+			while ( __atomic_load_n(&sSwiftTables.phase, __ATOMIC_ACQUIRE) != SwiftTableState::kReady )
+				;
+		}
+	}
+	return &sSwiftTables;
+}
+
+struct _dyld_protocol_conformance_result dyld_find_protocol_conformance(const void* protocolDescriptor, const void* metadataType, const void* typeDescriptor)
+{
+	const void* found = nullptr;
+	if ( const SwiftTableState* state = swiftTableState() ) {
+		found = swift_conformance::answerProtocol(dyld::gSwiftTablesMode, state->tables, protocolDescriptor, metadataType, typeDescriptor,
+												  [state](const void* p, size_t n) { return state->inMapped(p, n); },
+												  [state](uint32_t i) { return state->isLoaded(i); });
+	}
+	if ( found != nullptr )
+		return { _dyld_protocol_conformance_result_kind_found_descriptor, found };
+	return { _dyld_protocol_conformance_result_kind_not_found, nullptr };
+}
+
+struct _dyld_protocol_conformance_result dyld_find_foreign_type_protocol_conformance(const void* protocol, const char* foreignTypeIdentityStart, size_t foreignTypeIdentityLength)
+{
+	const void* found = nullptr;
+	if ( const SwiftTableState* state = swiftTableState() ) {
+		found = swift_conformance::answerForeign(dyld::gSwiftTablesMode, state->tables, protocol, foreignTypeIdentityStart, foreignTypeIdentityLength,
+												 [state](const void* p, size_t n) { return state->inMapped(p, n); },
+												 [state](uint32_t i) { return state->isLoaded(i); });
+	}
+	if ( found != nullptr )
+		return { _dyld_protocol_conformance_result_kind_found_descriptor, found };
+	return { _dyld_protocol_conformance_result_kind_not_found, nullptr };
 }
 
 void _dyld_for_each_objc_class(const char* className,

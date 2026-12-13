@@ -137,6 +137,8 @@ Dir.mktmpdir('dyld-swift-spis-') do |dir|
   runtime = {
     'the version is 1 (the mechanism would depend on dyld_shared_cache_some_image_overridden)' => ['_dyld_swift_optimizations_version', 'return 0;', 'return 1;'],
     'the version forwarder calls the NULL pointer of a missing dyld entry' => ['_dyld_swift_optimizations_version', "    if ( p == NULL )\n        return 0;\n", ''],
+    'find_protocol_conformance calls a NULL pointer' => ['_dyld_find_protocol_conformance', "    if ( p == NULL )\n        return { _dyld_protocol_conformance_result_kind_not_found, NULL };\n", ''],
+    'find_foreign_type_protocol_conformance calls a NULL pointer' => ['_dyld_find_foreign_type_protocol_conformance', "    if ( p == NULL )\n        return { _dyld_protocol_conformance_result_kind_not_found, NULL };\n", ''],
     'preoptimized conformances are claimed' => ['_dyld_has_preoptimized_swift_protocol_conformances', 'return false;', 'return true;'],
     'find_protocol_conformance answers a definitive failure' => ['_dyld_find_protocol_conformance', '_dyld_protocol_conformance_result_kind_not_found', '_dyld_protocol_conformance_result_kind_definitive_failure'],
     'find_protocol_conformance answers a found descriptor' => ['_dyld_find_protocol_conformance', '_dyld_protocol_conformance_result_kind_not_found', '_dyld_protocol_conformance_result_kind_found_descriptor'],

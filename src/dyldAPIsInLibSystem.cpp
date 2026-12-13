@@ -1936,6 +1936,8 @@ const void* _dyld_get_swift_prespecialized_data(void)
 // exist: a missing one leaves the cache's GOT slot on the cache's own libdyld code, which runs against dyld state that does not exist here.
 // The rule and its log live in dyld (dyldAPIs.cpp): dyld has the overridden flag and the switch, and needs this caller's
 // return address to name the querying image. Switch unset: 0, as above.
+// The two cache lookups forward to dyld too, which answers them from the cache tables only with the switch on; a dyld without
+// the entry answers not_found. The on-disk variants stay not_found.
 uint32_t _dyld_swift_optimizations_version(void)
 {
     typedef uint32_t (*funcType)(const void*);
@@ -1958,16 +1960,28 @@ struct _dyld_protocol_conformance_result _dyld_find_protocol_conformance(const v
                                                                          const void* metadataType,
                                                                          const void* typeDescriptor)
 {
-    (void)protocolDescriptor; (void)metadataType; (void)typeDescriptor;
-    return { _dyld_protocol_conformance_result_kind_not_found, NULL };
+    typedef struct _dyld_protocol_conformance_result (*funcType)(const void*, const void*, const void*);
+    static funcType __ptrauth_dyld_function_ptr p = NULL;
+
+    if ( p == NULL )
+        dyld_func_lookup_and_resign("__dyld_find_protocol_conformance", &p);
+    if ( p == NULL )
+        return { _dyld_protocol_conformance_result_kind_not_found, NULL };
+    return p(protocolDescriptor, metadataType, typeDescriptor);
 }
 
 struct _dyld_protocol_conformance_result _dyld_find_foreign_type_protocol_conformance(const void* protocol,
                                                                                       const char* foreignTypeIdentityStart,
                                                                                       size_t foreignTypeIdentityLength)
 {
-    (void)protocol; (void)foreignTypeIdentityStart; (void)foreignTypeIdentityLength;
-    return { _dyld_protocol_conformance_result_kind_not_found, NULL };
+    typedef struct _dyld_protocol_conformance_result (*funcType)(const void*, const char*, size_t);
+    static funcType __ptrauth_dyld_function_ptr p = NULL;
+
+    if ( p == NULL )
+        dyld_func_lookup_and_resign("__dyld_find_foreign_type_protocol_conformance", &p);
+    if ( p == NULL )
+        return { _dyld_protocol_conformance_result_kind_not_found, NULL };
+    return p(protocol, foreignTypeIdentityStart, foreignTypeIdentityLength);
 }
 
 struct _dyld_protocol_conformance_result _dyld_find_protocol_conformance_on_disk(const void* protocolDescriptor,

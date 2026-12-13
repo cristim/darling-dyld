@@ -10,6 +10,7 @@
 #include <stdint.h>
 #include <string.h>
 #include "objc-shared-cache.h"
+#include "swift-optimizations-version.h"
 
 namespace swift_conformance {
 
@@ -199,6 +200,27 @@ const void* findForeign(const Tables& t, const void* protocol, const char* name,
 							 return e.key2 == proto && entryNameLength == nameLength && inMapped(entryName, nameLength)
 								 && memcmp(entryName, name, nameLength) == 0;
 						 }, inMapped, isLoaded);
+}
+
+// What dyld answers for _dyld_find_protocol_conformance: the type table first, then the metadata table when the type probe
+// found nothing loaded (dyld-1378 DyldAPIs.cpp:2736-2795). Only mode "on" answers; "shadow" probes and answers nothing.
+// A NULL descriptor needs no skip: its offset is one no entry holds.
+template<class InMapped, class IsLoaded>
+const void* answerProtocol(SwiftTablesMode mode, const Tables& t, const void* protocol, const void* metadata, const void* typeDescriptor,
+						   InMapped inMapped, IsLoaded isLoaded)
+{
+	const void* found = findType(t, protocol, typeDescriptor, inMapped, isLoaded);
+	if ( found == nullptr )
+		found = findMetadata(t, protocol, metadata, inMapped, isLoaded);
+	return (mode == kSwiftTablesOn) ? found : nullptr;
+}
+
+template<class InMapped, class IsLoaded>
+const void* answerForeign(SwiftTablesMode mode, const Tables& t, const void* protocol, const char* name, size_t nameLength,
+						  InMapped inMapped, IsLoaded isLoaded)
+{
+	const void* found = findForeign(t, protocol, name, nameLength, inMapped, isLoaded);
+	return (mode == kSwiftTablesOn) ? found : nullptr;
 }
 
 } // namespace swift_conformance
