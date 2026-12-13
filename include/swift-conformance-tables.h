@@ -202,25 +202,130 @@ const void* findForeign(const Tables& t, const void* protocol, const char* name,
 						 }, inMapped, isLoaded);
 }
 
-// What dyld answers for _dyld_find_protocol_conformance: the type table first, then the metadata table when the type probe
-// found nothing loaded (dyld-1378 DyldAPIs.cpp:2736-2795). Only mode "on" answers; "shadow" probes and answers nothing.
+// Which table a would-hit came from.
+enum class Via { Type, Metadata, Foreign };
+struct Hit {
+	const void* conformance = nullptr;
+	Via         via         = Via::Type;
+};
+
+// The type table first, then the metadata table when the type probe found nothing loaded (dyld-1378 DyldAPIs.cpp:2736-2795).
 // A NULL descriptor needs no skip: its offset is one no entry holds.
 template<class InMapped, class IsLoaded>
-const void* answerProtocol(SwiftTablesMode mode, const Tables& t, const void* protocol, const void* metadata, const void* typeDescriptor,
-						   InMapped inMapped, IsLoaded isLoaded)
+Hit lookupProtocol(const Tables& t, const void* protocol, const void* metadata, const void* typeDescriptor, InMapped inMapped, IsLoaded isLoaded)
 {
-	const void* found = findType(t, protocol, typeDescriptor, inMapped, isLoaded);
-	if ( found == nullptr )
-		found = findMetadata(t, protocol, metadata, inMapped, isLoaded);
-	return (mode == kSwiftTablesOn) ? found : nullptr;
+	Hit hit = { findType(t, protocol, typeDescriptor, inMapped, isLoaded), Via::Type };
+	if ( hit.conformance == nullptr )
+		hit = { findMetadata(t, protocol, metadata, inMapped, isLoaded), Via::Metadata };
+	return hit;
 }
 
-template<class InMapped, class IsLoaded>
-const void* answerForeign(SwiftTablesMode mode, const Tables& t, const void* protocol, const char* name, size_t nameLength,
-						  InMapped inMapped, IsLoaded isLoaded)
+// What dyld answers for _dyld_find_protocol_conformance. Only mode "on" answers. In "shadow" the would-hit goes to onShadow
+// (which validates and counts it) and nothing is answered; in "off" nothing happens.
+template<class InMapped, class IsLoaded, class OnShadowHit>
+const void* answerProtocol(SwiftTablesMode mode, const Tables& t, const void* protocol, const void* metadata, const void* typeDescriptor,
+						   InMapped inMapped, IsLoaded isLoaded, OnShadowHit onShadow)
 {
-	const void* found = findForeign(t, protocol, name, nameLength, inMapped, isLoaded);
-	return (mode == kSwiftTablesOn) ? found : nullptr;
+	if ( mode == kSwiftTablesOff )
+		return nullptr;
+	const Hit hit = lookupProtocol(t, protocol, metadata, typeDescriptor, inMapped, isLoaded);
+	if ( mode == kSwiftTablesShadow )
+		onShadow(hit);
+	return (mode == kSwiftTablesOn) ? hit.conformance : nullptr;
+}
+
+template<class InMapped, class IsLoaded, class OnShadowHit>
+const void* answerForeign(SwiftTablesMode mode, const Tables& t, const void* protocol, const char* name, size_t nameLength,
+						  InMapped inMapped, IsLoaded isLoaded, OnShadowHit onShadow)
+{
+	if ( mode == kSwiftTablesOff )
+		return nullptr;
+	const Hit hit = { findForeign(t, protocol, name, nameLength, inMapped, isLoaded), Via::Foreign };
+	if ( mode == kSwiftTablesShadow )
+		onShadow(hit);
+	return (mode == kSwiftTablesOn) ? hit.conformance : nullptr;
+}
+
+// The head of a ProtocolConformanceDescriptor (swift-6.2-RELEASE include/swift/ABI/Metadata.h:2857, MetadataRef.h:330): the
+// protocol is a relative pointer whose low bit means "through a cell"; the type reference is a relative pointer to a
+// descriptor, to a cell (indirect kinds) or to a class name; the flags carry the kind in bits 3-5.
+struct ConformanceHead {
+	int32_t  protocol;
+	int32_t  typeRef;
+	int32_t  witnessTablePattern;
+	uint32_t flags;
+};
+static_assert(sizeof(ConformanceHead) == 16, "ConformanceHead size");
+
+enum class Verdict { Valid, Unverified, Mismatch };
+
+// Shadow mode prints its running counters at every power of two of the lookup count, then every 4096 lookups.
+inline bool shadowReportDue(uint64_t lookups)
+{
+	return (lookups & (lookups - 1)) == 0 || (lookups % 4096) == 0;
+}
+
+namespace detail {
+	enum { kMaxClassName = 512 };
+	enum { kDirectTypeDescriptor = 0, kIndirectTypeDescriptor = 1, kDirectObjCClassName = 2, kIndirectObjCClass = 3 };
+
+	// The target of a relative pointer field; when it names a cell, the cell's content now (the GOT override pass may have
+	// rebound it since the cache was built), stripped of any signature. False when the cell is not readable.
+	template<class InMapped, class Strip>
+	bool resolve(const int32_t* field, bool lowBitMeansCell, bool isCell, InMapped inMapped, Strip strip, uint64_t& out)
+	{
+		const int32_t value = *field;
+		isCell = isCell || (lowBitMeansCell && (value & 1));
+		const uint8_t* target = (const uint8_t*)field + (int64_t)(lowBitMeansCell ? (value & ~1) : value);
+		if ( !isCell ) {
+			out = (uint64_t)(uintptr_t)target;
+			return true;
+		}
+		if ( !inMapped(target, sizeof(uint64_t)) )
+			return false;
+		out = (uint64_t)strip(*(const uint64_t*)target);
+		return true;
+	}
+}
+
+// Checks the conformance a table entry named against the key it was found under: its protocol is the queried protocol, its
+// type reference is the queried type descriptor (type table) or ObjC class (metadata table), and it lies in a loaded cache
+// image (inLoadedCacheImage, dyld's own list, independent of the objc bit). The kind must be one the table can hold (type
+// and foreign: descriptor, direct or through a cell; metadata: a class by name or through a cell). A class named by string
+// is valid when classMatches(name, queried class) says the name resolves to it. The foreign table's identity is not
+// compared (it carries import-info components): a foreign hit that passes the rest is Unverified.
+template<class InMapped, class Strip, class InLoadedCacheImage, class ClassMatches>
+Verdict validate(const Hit& hit, const void* protocol, const void* typeOrMetadata, InMapped inMapped, Strip strip,
+				 InLoadedCacheImage inLoadedCacheImage, ClassMatches classMatches)
+{
+	if ( !inMapped(hit.conformance, sizeof(ConformanceHead)) || !inLoadedCacheImage(hit.conformance) )
+		return Verdict::Mismatch;
+	const ConformanceHead* d = (const ConformanceHead*)hit.conformance;
+	uint64_t resolved;
+	if ( !detail::resolve(&d->protocol, true, false, inMapped, strip, resolved) || resolved != (uint64_t)(uintptr_t)protocol )
+		return Verdict::Mismatch;
+	const unsigned kind = (d->flags >> 3) & 7;
+	const bool descriptorKind = (kind == detail::kDirectTypeDescriptor) || (kind == detail::kIndirectTypeDescriptor);
+	if ( hit.via == Via::Foreign )
+		return descriptorKind ? Verdict::Unverified : Verdict::Mismatch;
+	if ( hit.via == Via::Metadata && kind == detail::kDirectObjCClassName ) {
+		if ( !detail::resolve(&d->typeRef, false, false, inMapped, strip, resolved) )
+			return Verdict::Mismatch;
+		const char* name = (const char*)(uintptr_t)resolved;
+		size_t length = 0;
+		while ( length < detail::kMaxClassName && inMapped(name + length, 1) && name[length] != '\0' )
+			++length;
+		if ( length == 0 || length == detail::kMaxClassName || !inMapped(name + length, 1) )
+			return Verdict::Mismatch;
+		return classMatches(name, typeOrMetadata) ? Verdict::Valid : Verdict::Mismatch;
+	}
+	const bool wantsKind = (hit.via == Via::Type) ? descriptorKind : (kind == detail::kIndirectObjCClass);
+	if ( !wantsKind )
+		return Verdict::Mismatch;
+	const bool isCell = (kind == detail::kIndirectTypeDescriptor) || (kind == detail::kIndirectObjCClass);
+	if ( !detail::resolve(&d->typeRef, false, isCell, inMapped, strip, resolved) || resolved != (uint64_t)(uintptr_t)typeOrMetadata )
+		return Verdict::Mismatch;
+	return Verdict::Valid;
 }
 
 } // namespace swift_conformance

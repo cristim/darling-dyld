@@ -46,26 +46,140 @@ int main()
 	const void* meta = c.mem + Cache::metaOff;
 	auto all = [](uint32_t) { return true; };
 	auto none = [](uint32_t) { return false; };
+	auto ignore = [](const Hit&) {};
 	auto only = [](uint32_t want) { return [want](uint32_t i) { return i == want; }; };
 	// mode on answers, shadow and off never do
-	EXPECT(answerProtocol(kSwiftTablesOn, t, proto, nullptr, type, inMapped, all) == c.mem + 0x3400);
-	EXPECT(answerProtocol(kSwiftTablesShadow, t, proto, nullptr, type, inMapped, all) == nullptr);
-	EXPECT(answerProtocol(kSwiftTablesOff, t, proto, nullptr, type, inMapped, all) == nullptr);
-	EXPECT(answerForeign(kSwiftTablesOn, t, proto, "xyz", 3, inMapped, all) == c.mem + 0x3600);
-	EXPECT(answerForeign(kSwiftTablesShadow, t, proto, "xyz", 3, inMapped, all) == nullptr);
-	EXPECT(answerForeign(kSwiftTablesOff, t, proto, "xyz", 3, inMapped, all) == nullptr);
+	EXPECT(answerProtocol(kSwiftTablesOn, t, proto, nullptr, type, inMapped, all, ignore) == c.mem + 0x3400);
+	EXPECT(answerProtocol(kSwiftTablesShadow, t, proto, nullptr, type, inMapped, all, ignore) == nullptr);
+	EXPECT(answerProtocol(kSwiftTablesOff, t, proto, nullptr, type, inMapped, all, ignore) == nullptr);
+	EXPECT(answerForeign(kSwiftTablesOn, t, proto, "xyz", 3, inMapped, all, ignore) == c.mem + 0x3600);
+	EXPECT(answerForeign(kSwiftTablesShadow, t, proto, "xyz", 3, inMapped, all, ignore) == nullptr);
+	EXPECT(answerForeign(kSwiftTablesOff, t, proto, "xyz", 3, inMapped, all, ignore) == nullptr);
 	// the metadata table answers when the type probe finds nothing, with or without a type descriptor
-	EXPECT(answerProtocol(kSwiftTablesOn, t, proto, meta, nullptr, inMapped, all) == c.mem + 0x3500);
-	EXPECT(answerProtocol(kSwiftTablesOn, t, proto, meta, type, inMapped, only(1)) == c.mem + 0x3500);
+	EXPECT(answerProtocol(kSwiftTablesOn, t, proto, meta, nullptr, inMapped, all, ignore) == c.mem + 0x3500);
+	EXPECT(answerProtocol(kSwiftTablesOn, t, proto, meta, type, inMapped, only(1), ignore) == c.mem + 0x3500);
 	// the type table wins when both are loaded
-	EXPECT(answerProtocol(kSwiftTablesOn, t, proto, meta, type, inMapped, all) == c.mem + 0x3400);
+	EXPECT(answerProtocol(kSwiftTablesOn, t, proto, meta, type, inMapped, all, ignore) == c.mem + 0x3400);
 	// an image libobjc has not mapped answers nothing, in every table
-	EXPECT(answerProtocol(kSwiftTablesOn, t, proto, meta, type, inMapped, none) == nullptr);
-	EXPECT(answerForeign(kSwiftTablesOn, t, proto, "xyz", 3, inMapped, none) == nullptr);
-	EXPECT(answerForeign(kSwiftTablesOn, t, proto, "xyz", 3, inMapped, only(2)) == c.mem + 0x3600);
+	EXPECT(answerProtocol(kSwiftTablesOn, t, proto, meta, type, inMapped, none, ignore) == nullptr);
+	EXPECT(answerForeign(kSwiftTablesOn, t, proto, "xyz", 3, inMapped, none, ignore) == nullptr);
+	EXPECT(answerForeign(kSwiftTablesOn, t, proto, "xyz", 3, inMapped, only(2), ignore) == c.mem + 0x3600);
 	// unknown keys answer nothing
-	EXPECT(answerProtocol(kSwiftTablesOn, t, proto, nullptr, nullptr, inMapped, all) == nullptr);
-	EXPECT(answerForeign(kSwiftTablesOn, t, proto, "xyw", 3, inMapped, all) == nullptr);
+	EXPECT(answerProtocol(kSwiftTablesOn, t, proto, nullptr, nullptr, inMapped, all, ignore) == nullptr);
+	EXPECT(answerForeign(kSwiftTablesOn, t, proto, "xyw", 3, inMapped, all, ignore) == nullptr);
+	// shadow validation of the descriptor a hit names (Metadata.h ProtocolConformanceDescriptor)
+	{
+		auto identity = [](uint64_t v) { return v; };
+		auto yes = [](const void*) { return true; };
+		auto anyClass = [](const char*, const void*) { return true; };
+		ConformanceHead* d = (ConformanceHead*)(c.mem + 0x3400);
+		uint64_t* protoCell = (uint64_t*)(c.mem + 0x3700);
+		uint64_t* typeCell = (uint64_t*)(c.mem + 0x3708);
+		auto relTo = [&](uint64_t from, uint64_t to) { return (int32_t)((int64_t)to - (int64_t)from); };
+		const Hit typeHit = { d, Via::Type };
+		const Hit metaHit = { d, Via::Metadata };
+		auto check = [&](const Hit& h, const void* p, const void* k) { return validate(h, p, k, inMapped, identity, yes, anyClass); };
+		d->protocol = relTo(0x3400, Cache::protoOff);
+		d->typeRef = relTo(0x3404, Cache::typeOff);
+		d->flags = 0;
+		EXPECT(check(typeHit, proto, type) == Verdict::Valid);
+		EXPECT(check(typeHit, type, type) == Verdict::Mismatch);               // the wrong protocol
+		EXPECT(check(typeHit, proto, proto) == Verdict::Mismatch);             // the wrong type
+		EXPECT(check(metaHit, proto, meta) == Verdict::Mismatch);              // a descriptor reference in the metadata table
+		EXPECT(validate(typeHit, proto, type, inMapped, identity, [](const void*) { return false; }, anyClass) == Verdict::Mismatch);
+		// an indirect protocol is read through its cell, as the cell is now
+		*protoCell = Cache::protoOff + (uint64_t)c.mem;
+		d->protocol = relTo(0x3400, 0x3700) | 1;
+		EXPECT(check(typeHit, proto, type) == Verdict::Valid);
+		*protoCell = (uint64_t)type;
+		EXPECT(check(typeHit, proto, type) == Verdict::Mismatch);
+		d->protocol = relTo(0x3400, Cache::protoOff);
+		// an indirect type descriptor likewise; a signature is stripped before the compare
+		d->flags = 1 << 3;
+		d->typeRef = relTo(0x3404, 0x3708);
+		*typeCell = (uint64_t)type | (0x1234ull << 48);
+		EXPECT(check(typeHit, proto, type) == Verdict::Mismatch);
+		EXPECT(validate(typeHit, proto, type, inMapped, [](uint64_t v) { return v & ((1ull << 48) - 1); }, yes, anyClass) == Verdict::Valid);
+		*typeCell = (uint64_t)meta;
+		EXPECT(validate(typeHit, proto, type, inMapped, identity, yes, anyClass) == Verdict::Mismatch);
+		// a cell outside the mapped memory is a mismatch, not a fault
+		d->typeRef = 0x40000000;
+		EXPECT(check(typeHit, proto, type) == Verdict::Mismatch);
+		// an indirect ObjC class, for the metadata table only
+		d->flags = 3 << 3;
+		d->typeRef = relTo(0x3404, 0x3708);
+		*typeCell = (uint64_t)meta;
+		EXPECT(check(metaHit, proto, meta) == Verdict::Valid);
+		EXPECT(check(typeHit, proto, meta) == Verdict::Mismatch);
+		// a class named by string is valid when the name resolves to the queried class, mismatch when it does not or is unreadable
+		memcpy(c.mem + 0x3720, "NSFoo", 6);
+		d->flags = 2 << 3;
+		d->typeRef = relTo(0x3404, 0x3720);
+		const char* seenName = nullptr;
+		const void* seenClass = nullptr;
+		auto recordClass = [&](const char* n, const void* k) { seenName = n; seenClass = k; return true; };
+		EXPECT(validate(metaHit, proto, meta, inMapped, identity, yes, recordClass) == Verdict::Valid);
+		EXPECT(seenName != nullptr && strcmp(seenName, "NSFoo") == 0 && seenClass == meta);
+		EXPECT(validate(metaHit, proto, meta, inMapped, identity, yes, [](const char*, const void*) { return false; }) == Verdict::Mismatch);
+		EXPECT(check(metaHit, type, meta) == Verdict::Mismatch);              // the protocol must still agree
+		EXPECT(check(typeHit, proto, type) == Verdict::Mismatch);             // a type-table entry never names its type by string
+		memset(c.mem + 0x3720, 'A', 0x600);                                  // no terminator within the bound
+		EXPECT(check(metaHit, proto, meta) == Verdict::Mismatch);
+		d->typeRef = 0x40000000;                                              // name outside the mapped memory
+		EXPECT(check(metaHit, proto, meta) == Verdict::Mismatch);
+		// the metadata table holds ObjC classes only: a descriptor kind there, with a cell holding the class, is a mismatch
+		d->flags = 1 << 3;
+		d->typeRef = relTo(0x3404, 0x3708);
+		*typeCell = (uint64_t)meta;
+		EXPECT(check(metaHit, proto, meta) == Verdict::Mismatch);
+		// kind 5 shares its low two bits with kind 1: a cell holding the queried type must not pass
+		d->flags = 5 << 3;
+		*typeCell = (uint64_t)type;
+		EXPECT(check(typeHit, proto, type) == Verdict::Mismatch);
+		d->flags = 7 << 3;
+		*typeCell = (uint64_t)meta;
+		EXPECT(check(metaHit, proto, meta) == Verdict::Mismatch);
+		// the foreign identity is not compared; its kind must be a descriptor kind
+		d->flags = 0;
+		d->typeRef = relTo(0x3404, Cache::typeOff);
+		EXPECT(check({ d, Via::Foreign }, proto, nullptr) == Verdict::Unverified);
+		EXPECT(check({ d, Via::Foreign }, type, nullptr) == Verdict::Mismatch);
+		d->flags = 2 << 3;
+		EXPECT(check({ d, Via::Foreign }, proto, nullptr) == Verdict::Mismatch);
+	}
+	// the shadow contract of the answer layer: the hit goes to the callback, nothing is answered, and off never calls it
+	{
+		unsigned calls = 0;
+		Via seen = Via::Foreign;
+		const void* seenConformance = nullptr;
+		auto onShadow = [&](const Hit& h) { ++calls; seen = h.via; seenConformance = h.conformance; };
+		EXPECT(answerProtocol(kSwiftTablesShadow, t, proto, meta, type, inMapped, all, onShadow) == nullptr);
+		EXPECT(calls == 1 && seen == Via::Type && seenConformance == c.mem + 0x3400);
+		EXPECT(answerProtocol(kSwiftTablesShadow, t, proto, meta, nullptr, inMapped, all, onShadow) == nullptr);
+		EXPECT(calls == 2 && seen == Via::Metadata && seenConformance == c.mem + 0x3500);
+		EXPECT(answerProtocol(kSwiftTablesShadow, t, proto, nullptr, nullptr, inMapped, all, onShadow) == nullptr);
+		EXPECT(calls == 3 && seenConformance == nullptr);
+		EXPECT(answerForeign(kSwiftTablesShadow, t, proto, "xyz", 3, inMapped, all, onShadow) == nullptr);
+		EXPECT(calls == 4 && seen == Via::Foreign && seenConformance == c.mem + 0x3600);
+		EXPECT(answerProtocol(kSwiftTablesOff, t, proto, meta, type, inMapped, all, onShadow) == nullptr);
+		EXPECT(answerForeign(kSwiftTablesOff, t, proto, "xyz", 3, inMapped, all, onShadow) == nullptr);
+		EXPECT(answerProtocol(kSwiftTablesOn, t, proto, meta, type, inMapped, all, onShadow) == c.mem + 0x3400);
+		EXPECT(answerForeign(kSwiftTablesOn, t, proto, "xyz", 3, inMapped, all, onShadow) == c.mem + 0x3600);
+		EXPECT(calls == 4);
+	}
+	// the running counters print at powers of two and every 4096 lookups, and at no other count
+	EXPECT(shadowReportDue(1) && shadowReportDue(2) && shadowReportDue(4) && shadowReportDue(2048) && shadowReportDue(4096) && shadowReportDue(8192));
+	EXPECT(shadowReportDue(12288) && shadowReportDue(16384) && shadowReportDue(20480));
+	EXPECT(!shadowReportDue(3) && !shadowReportDue(5) && !shadowReportDue(4095) && !shadowReportDue(4097) && !shadowReportDue(6000));
+	{
+		unsigned printed = 0;
+		for ( uint64_t n = 1; n <= 20000; ++n )
+			printed += shadowReportDue(n);
+		EXPECT(printed == 16);   // 15 powers of two up to 16384, and 12288
+	}
+	// the hit carries its table
+	EXPECT(lookupProtocol(t, proto, meta, type, inMapped, all).via == Via::Type);
+	EXPECT(lookupProtocol(t, proto, meta, nullptr, inMapped, all).via == Via::Metadata);
 	printf(failures ? "FAILED\n" : "ok\n");
 	return failures != 0;
 }

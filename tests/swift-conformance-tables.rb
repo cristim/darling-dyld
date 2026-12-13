@@ -50,6 +50,7 @@ Dir.mktmpdir('swift-conformance-tables-') do |dir|
     'the foreign name region check' => [' && inMapped(entryName, nameLength)', ''],
     'the foreign name comparison' => [' && memcmp(entryName, name, nameLength) == 0', ''],
     'the Swift header region check' => [' || !inMapped(base + swiftOptsOffset, sizeof(OptimizationHeader))', ''],
+    'the protocol low-bit mask' => ['(int64_t)(lowBitMeansCell ? (value & ~1) : value)', '(int64_t)value'],
     'the version check' => ['if ( h->version != OptimizationHeader::supportedVersion )', 'if ( false )'],
   }
   mutants.each do |name, (from, to)|

@@ -150,6 +150,20 @@ static void realCache(const std::string& dir)
 				printf("FAIL %s entry %zu does not round trip\n", k.name, i);
 				++failures;
 			}
+			// the descriptor the entry names says the same: its protocol and type resolve to the entry's own key. The cells hold
+			// slide-info v5 pointers on disk (34-bit runtime offset from the cache start), which dyld sees as slid addresses.
+			{
+				auto strip = [&](uint64_t v) { return (uint64_t)(uintptr_t)(span.base + (v & ((1ull << 34) - 1))); };
+				auto anyClass = [](const char* name, const void*) { return name[0] != '\0'; };
+				auto inLoadedImage = [](const void*) { return true; };
+				const Via via = (k.kind == kType) ? Via::Type : (k.kind == kMetadata) ? Via::Metadata : Via::Foreign;
+				const void* key = (k.kind == kForeign) ? nullptr : (const void*)(span.base + e.key1);
+				const Verdict want_ = (k.kind == kForeign) ? Verdict::Unverified : Verdict::Valid;
+				if ( validate(Hit{ want, via }, span.base + e.key2, key, inMapped, strip, inLoadedImage, anyClass) != want_ ) {
+					printf("FAIL %s entry %zu: its descriptor does not name its own key and protocol\n", k.name, i);
+					++failures;
+				}
+			}
 			if ( lookup(k.kind, t, e, 8, inMapped, allLoaded) != nullptr ) {
 				printf("FAIL %s entry %zu: a perturbed protocol still hits\n", k.name, i);
 				++failures;

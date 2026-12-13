@@ -9,7 +9,7 @@ root = File.realpath(ARGV.fetch(0, File.expand_path('..', __dir__)))
 api = File.read("#{root}/src/dyldAPIs.cpp")
 lib = File.read("#{root}/src/dyldAPIsInLibSystem.cpp")
 ['{"__dyld_find_protocol_conformance",', '{"__dyld_find_foreign_type_protocol_conformance",', 'swift_conformance::answerProtocol(dyld::gSwiftTablesMode,',
- 'swift_conformance::answerForeign(dyld::gSwiftTablesMode,', 'if ( const objc_opt::objc_opt_t* opt = cache->objcOpt() )',
+ 'swift_conformance::answerForeign(dyld::gSwiftTablesMode,', 'swift_conformance::shadowReportDue(lookups)', 'logShadowCounters("first validated hit in a table")', 'logShadowCounters("exit")', 'if ( const objc_opt::objc_opt_t* opt = cache->objcOpt() )',
  'const DyldSharedCache* cache = objcRuntimeCache();', 'cache->header.mappingOffset > offsetof(dyld_cache_header, swiftOptsSize)'].each do |text|
   api.include?(text) or abort "dyldAPIs.cpp lacks: #{text}"
 end
@@ -32,9 +32,23 @@ Dir.mktmpdir('swift-conformance-api-') do |dir|
   abort 'swift conformance api test failed' unless st.success?
   header = File.read("#{root}/include/swift-conformance-tables.h")
   mutants = {
-    'protocol answers in shadow mode' => ["found = findMetadata(t, protocol, metadata, inMapped, isLoaded);\n\treturn (mode == kSwiftTablesOn) ? found : nullptr;", "found = findMetadata(t, protocol, metadata, inMapped, isLoaded);\n\treturn found;"],
-    'the metadata fall-through' => ["\tif ( found == nullptr )\n\t\tfound = findMetadata(t, protocol, metadata, inMapped, isLoaded);\n", ''],
-    'the type table is skipped' => ['const void* found = findType(t, protocol, typeDescriptor, inMapped, isLoaded);', 'const void* found = nullptr;'],
+    'protocol answers in shadow mode' => ["return (mode == kSwiftTablesOn) ? hit.conformance : nullptr;\n}\n\ntemplate<class InMapped, class IsLoaded, class OnShadowHit>\nconst void* answerForeign", "return hit.conformance;\n}\n\ntemplate<class InMapped, class IsLoaded, class OnShadowHit>\nconst void* answerForeign"],
+    'foreign answers in shadow mode' => ["\tconst Hit hit = { findForeign(t, protocol, name, nameLength, inMapped, isLoaded), Via::Foreign };\n\tif ( mode == kSwiftTablesShadow )\n\t\tonShadow(hit);\n\treturn (mode == kSwiftTablesOn) ? hit.conformance : nullptr;", "\tconst Hit hit = { findForeign(t, protocol, name, nameLength, inMapped, isLoaded), Via::Foreign };\n\tif ( mode == kSwiftTablesShadow )\n\t\tonShadow(hit);\n\treturn hit.conformance;"],
+    'shadow protocol hits are not reported' => ["\tconst Hit hit = lookupProtocol(t, protocol, metadata, typeDescriptor, inMapped, isLoaded);\n\tif ( mode == kSwiftTablesShadow )\n\t\tonShadow(hit);", "\tconst Hit hit = lookupProtocol(t, protocol, metadata, typeDescriptor, inMapped, isLoaded);"],
+    'off mode probes the tables' => ["\tif ( mode == kSwiftTablesOff )\n\t\treturn nullptr;\n\tconst Hit hit = lookupProtocol(t, protocol, metadata, typeDescriptor, inMapped, isLoaded);\n\tif ( mode == kSwiftTablesShadow )\n\t\tonShadow(hit);", "\tconst Hit hit = lookupProtocol(t, protocol, metadata, typeDescriptor, inMapped, isLoaded);\n\tif ( mode != kSwiftTablesOn )\n\t\tonShadow(hit);"],
+    'the metadata table accepts any kind' => [': (kind == detail::kIndirectObjCClass);', ': true;'],
+    'the kind mask is two bits' => ['(d->flags >> 3) & 7;', '(d->flags >> 3) & 3;'],
+    'a name that does not resolve is valid' => ['return classMatches(name, typeOrMetadata) ? Verdict::Valid : Verdict::Mismatch;', 'return Verdict::Valid;'],
+    'a foreign hit of any kind passes' => ['return descriptorKind ? Verdict::Unverified : Verdict::Mismatch;', 'return Verdict::Unverified;'],
+    'the metadata fall-through' => ["\tif ( hit.conformance == nullptr )\n\t\thit = { findMetadata(t, protocol, metadata, inMapped, isLoaded), Via::Metadata };\n", ''],
+    'the type table is skipped' => ['Hit hit = { findType(t, protocol, typeDescriptor, inMapped, isLoaded), Via::Type };', 'Hit hit = { nullptr, Via::Type };'],
+    'the validator compares the wrong protocol' => ['resolved != (uint64_t)(uintptr_t)protocol )', 'resolved != (uint64_t)(uintptr_t)typeOrMetadata )'],
+    'the validator reads the build-time cell' => ['out = (uint64_t)strip(*(const uint64_t*)target);', 'out = (uint64_t)(uintptr_t)target;'],
+    'the validator skips the signature strip' => ['out = (uint64_t)strip(*(const uint64_t*)target);', 'out = *(const uint64_t*)target;'],
+    'the validator skips the loaded-image check' => [' || !inLoadedCacheImage(hit.conformance)', ''],
+    'a reference of the wrong kind is accepted' => ["\tif ( !wantsKind )\n\t\treturn Verdict::Mismatch;\n", ''],
+    'the report skips the powers of two' => ['(lookups & (lookups - 1)) == 0 || ', ''],
+    'the report skips every 4096th lookup' => [' || (lookups % 4096) == 0', ''],
   }
   mutants.each do |name, (from, to)|
     abort "mutant text not found: #{name}" unless header.scan(from).size == 1
@@ -45,13 +59,5 @@ Dir.mktmpdir('swift-conformance-api-') do |dir|
     puts "#{st.success? ? 'SURVIVED' : 'killed'}: #{name}"
     abort "mutant survived: #{name}" if st.success?
   end
-  # the foreign mode gate is a separate line of the header
-  from = "\tconst void* found = findForeign(t, protocol, name, nameLength, inMapped, isLoaded);\n\treturn (mode == kSwiftTablesOn) ? found : nullptr;"
-  abort 'foreign mutant text not found' unless header.scan(from).size == 1
-  File.write("#{dir}/m/swift-conformance-tables.h", header.sub(from) { "\treturn findForeign(t, protocol, name, nameLength, inMapped, isLoaded);" })
-  build(root, "#{dir}/m", "#{dir}/mutant", '-fsanitize=address')
-  _, st = Open3.capture2e("#{dir}/mutant")
-  puts "#{st.success? ? 'SURVIVED' : 'killed'}: foreign answers in shadow mode"
-  abort 'mutant survived: foreign answers in shadow mode' if st.success?
 end
 puts 'ALL PASS'

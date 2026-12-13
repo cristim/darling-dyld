@@ -216,6 +216,8 @@ extern bool gEnableSharedCacheDataConst;
 //
 //
 //
+void logSwiftTableCounters();	// dyldAPIs.cpp
+
 namespace dyld {
 	struct RegisteredDOF { const mach_header* mh; int registrationID; };
 	struct DylibOverride { const char* installName; const char* override; };
@@ -1787,6 +1789,7 @@ const char* getExecutablePath()
 
 static void runAllStaticTerminators(void* extra)
 {
+	::logSwiftTableCounters();
 	try {
 		const size_t imageCount = sImageFilesNeedingTermination.size();
 		for(size_t i=imageCount; i > 0; --i){
