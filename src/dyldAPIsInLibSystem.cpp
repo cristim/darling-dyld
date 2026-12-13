@@ -1934,9 +1934,16 @@ const void* _dyld_get_swift_prespecialized_data(void)
 // Version 0 is "no optimizations": the Swift runtime then ignores the find_* answers and the shared cache range, and scans
 // every conformance section, which does not depend on dyld_shared_cache_some_image_overridden() being true. The exports must
 // exist: a missing one leaves the cache's GOT slot on the cache's own libdyld code, which runs against dyld state that does not exist here.
+// The rule and its log live in dyld (dyldAPIs.cpp): dyld has the overridden flag and the switch, and needs this caller's
+// return address to name the querying image. Switch unset: 0, as above.
 uint32_t _dyld_swift_optimizations_version(void)
 {
-    return 0;
+    typedef uint32_t (*funcType)(const void*);
+    static funcType __ptrauth_dyld_function_ptr p = NULL;
+
+    if ( p == NULL )
+        dyld_func_lookup_and_resign("__dyld_swift_optimizations_version", &p);
+    return p(__builtin_return_address(0));
 }
 
 bool _dyld_has_preoptimized_swift_protocol_conformances(const struct mach_header* mh)

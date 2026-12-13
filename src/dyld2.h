@@ -29,6 +29,7 @@
 #include <mach-o/dyld_priv.h>
 
 #include "ImageLoader.h"
+#include "swift-optimizations-version.h"
 
 
 
@@ -69,6 +70,7 @@ namespace dyld {
 	extern bool								gLogObjCNotifications;
 	extern bool								gObjCPtrauthDisabled;
 	extern bool								gLogCachePolicy;
+	extern SwiftTablesMode						gSwiftTablesMode;	// DARLING_DYLD_SWIFT_TABLES
 	extern bool								gObjCRuntimeIsSharedCache;	// latched by _dyld_objc_register_callbacks
 #if SUPPORT_ACCELERATE_TABLES
 	extern bool								gLogAppAPIs;

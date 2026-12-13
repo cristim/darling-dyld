@@ -213,6 +213,8 @@ static void unimplemented()
 	dyld::halt("unimplemented dyld function\n");
 }
 
+uint32_t dyld_swift_optimizations_version(const void* callerAddress);
+
 struct dyld_func {
     const char* name;
     void*		implementation;
@@ -252,6 +254,7 @@ static const struct dyld_func dyld_funcs[] = {
 #endif
 	{"__dyld_image_path_containing_address",			(void*)dyld_image_path_containing_address },
 	{"__dyld_shared_cache_some_image_overridden",		(void*)dyld_shared_cache_some_image_overridden },
+	{"__dyld_swift_optimizations_version",				(void*)dyld_swift_optimizations_version },
 	{"__dyld_process_is_restricted",					(void*)dyld::processIsRestricted },
 	{"__dyld_dynamic_interpose",						(void*)dyld_dynamic_interpose },
 	{"__dyld_shared_cache_file_path",					(void*)dyld::getStandardSharedCacheFilePath },
@@ -2228,6 +2231,20 @@ bool dyld_shared_cache_some_image_overridden()
 	return dyld::gSharedCacheOverridden;
 }
 
+
+// Behind libdyld's _dyld_swift_optimizations_version; callerAddress is its return address, i.e. the querying image.
+uint32_t dyld_swift_optimizations_version(const void* callerAddress)
+{
+	const bool overridden = dyld::gSharedCacheOverridden;
+	const uint32_t version = swiftOptimizationsVersion(dyld::gSwiftTablesMode, overridden);
+	if ( dyld::gSwiftTablesMode != kSwiftTablesOff ) {
+		const ImageLoader* caller = dyld::findImageContainingAddress(callerAddress);
+		dyld::log("swift tables: version query from %s: switch=%s some_image_overridden=%d objc_runtime_is_cache=%d returned=%u\n",
+				  (caller != nullptr) ? caller->getRealPath() : "(unknown image)",
+				  (dyld::gSwiftTablesMode == kSwiftTablesOn) ? "1" : "shadow", overridden, dyld::gObjCRuntimeIsSharedCache, version);
+	}
+	return version;
+}
 
 void dyld_dynamic_interpose(const struct mach_header* mh, const struct dyld_interpose_tuple array[], size_t count)
 {

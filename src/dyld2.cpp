@@ -335,6 +335,7 @@ bool								gLogAPIs = false;
 bool								gLogObjCNotifications = false;
 bool								gObjCPtrauthDisabled = false;
 bool								gLogCachePolicy = false;
+SwiftTablesMode						gSwiftTablesMode = kSwiftTablesOff;
 bool								gObjCRuntimeIsSharedCache = false;
 #if SUPPORT_ACCELERATE_TABLES
 bool								gLogAppAPIs = false;
@@ -2889,6 +2890,8 @@ static void processDarlingLogVariable(const char* keyEqualsValue)
 		gLogCachePolicy = true;
 	else if ( (keyLen == strlen("DARLING_DYLD_OBJC_LOG")) && (strncmp(keyEqualsValue, "DARLING_DYLD_OBJC_LOG", keyLen) == 0) )
 		gLogObjCNotifications = true;
+	else if ( strncmp(keyEqualsValue, "DARLING_DYLD_SWIFT_TABLES=", 26) == 0 )
+		gSwiftTablesMode = swiftTablesModeFromEnv(&keyEqualsValue[26]);
 }
 
 #ifdef DARLING
