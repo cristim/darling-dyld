@@ -46,7 +46,7 @@ int main()
 	const void* meta = c.mem + Cache::metaOff;
 	auto all = [](uint32_t) { return true; };
 	auto none = [](uint32_t) { return false; };
-	auto ignore = [](const Hit&) { return true; };
+	auto ignore = [](const Hit&) { return Verdict::Valid; };
 	auto only = [](uint32_t want) { return [want](uint32_t i) { return i == want; }; };
 	// mode on answers, shadow and off never do
 	EXPECT(answerProtocol(kSwiftTablesOn, t, proto, nullptr, type, inMapped, all, ignore) == c.mem + 0x3400);
@@ -166,8 +166,8 @@ int main()
 		unsigned calls = 0;
 		Via seen = Via::Foreign;
 		const void* seenConformance = nullptr;
-		bool accept = true;
-		auto onShadow = [&](const Hit& h) { ++calls; seen = h.via; seenConformance = h.conformance; return accept; };
+		Verdict verdict = Verdict::Valid;
+		auto onShadow = [&](const Hit& h) { ++calls; seen = h.via; seenConformance = h.conformance; return verdict; };
 		EXPECT(answerProtocol(kSwiftTablesShadow, t, proto, meta, type, inMapped, all, onShadow) == nullptr);
 		EXPECT(calls == 1 && seen == Via::Type && seenConformance == c.mem + 0x3400);
 		EXPECT(answerProtocol(kSwiftTablesShadow, t, proto, meta, nullptr, inMapped, all, onShadow) == nullptr);
@@ -182,13 +182,15 @@ int main()
 		EXPECT(answerForeign(kSwiftTablesOn, t, proto, "xyz", 3, inMapped, all, onShadow) == c.mem + 0x3600);
 		EXPECT(calls == 6);
 		// mode on answers only what the validator accepted: a rejected hit is not_found, whichever table it came from
-		accept = false;
-		EXPECT(answerProtocol(kSwiftTablesOn, t, proto, meta, type, inMapped, all, onShadow) == nullptr);
-		EXPECT(answerProtocol(kSwiftTablesOn, t, proto, meta, nullptr, inMapped, all, onShadow) == nullptr);
-		EXPECT(answerForeign(kSwiftTablesOn, t, proto, "xyz", 3, inMapped, all, onShadow) == nullptr);
-		EXPECT(calls == 9);
+		for ( Verdict v : { Verdict::Unverified, Verdict::Mismatch } ) {
+			verdict = v;
+			EXPECT(answerProtocol(kSwiftTablesOn, t, proto, meta, type, inMapped, all, onShadow) == nullptr);
+			EXPECT(answerProtocol(kSwiftTablesOn, t, proto, meta, nullptr, inMapped, all, onShadow) == nullptr);
+			EXPECT(answerForeign(kSwiftTablesOn, t, proto, "xyz", 3, inMapped, all, onShadow) == nullptr);
+		}
+		EXPECT(calls == 12);
 		// shadow still never answers, and an accepted miss is not an answer
-		accept = true;
+		verdict = Verdict::Valid;
 		EXPECT(answerProtocol(kSwiftTablesShadow, t, proto, meta, type, inMapped, all, onShadow) == nullptr);
 		EXPECT(answerProtocol(kSwiftTablesOn, t, proto, nullptr, nullptr, inMapped, all, onShadow) == nullptr);
 	}

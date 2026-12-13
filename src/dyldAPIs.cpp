@@ -2610,25 +2610,25 @@ static const SwiftTableState* swiftTableState()
 }
 
 // Each would-hit is checked against the descriptor in the cache and counted per table. In shadow mode Swift is always told
-// not_found; in mode on only a hit whose verdict is Valid is answered (shadowCheck returns false for Mismatch and Unverified,
-// so Swift scans), which leaves every foreign hit unanswered: its identity cannot be verified.
-static struct { uint64_t lookups; struct { uint64_t hits, validated, mismatches, unverified; } table[3]; } sShadowCounts;
+// not_found; in mode on only a hit whose verdict is Valid is answered (the answer layer compares the verdict with Valid, so
+// Swift scans after a Mismatch or Unverified; "a" counts the answers actually returned), which leaves every foreign hit
+// unanswered: its identity cannot be verified.
+static struct { uint64_t lookups; struct { uint64_t hits, validated, mismatches, unverified, answered; } table[3]; } sShadowCounts;
 enum { kMaxLoggedMismatches = 20 };
 
 static uint64_t shadowCount(const uint64_t& counter) { return __atomic_load_n(&counter, __ATOMIC_RELAXED); }
 
 // dyld::log only: a printf-family call in dyld crashed in _localeconv_l (e40f2215b)
 static void logShadowCounters(const char* when)
-
 {
 	auto n = [](const uint64_t& counter) { return (unsigned long long)shadowCount(counter); };
 	const auto& type = sShadowCounts.table[0];
 	const auto& metadata = sShadowCounts.table[1];
 	const auto& foreign = sShadowCounts.table[2];
-	dyld::log("swift tables: %s %s lookups=%llu type[h=%llu v=%llu m=%llu u=%llu] metadata[h=%llu v=%llu m=%llu u=%llu] foreign[h=%llu v=%llu m=%llu u=%llu]\n",
-			  (dyld::gSwiftTablesMode == kSwiftTablesOn) ? "on" : "shadow", when, n(sShadowCounts.lookups), n(type.hits), n(type.validated), n(type.mismatches), n(type.unverified),
-			  n(metadata.hits), n(metadata.validated), n(metadata.mismatches), n(metadata.unverified),
-			  n(foreign.hits), n(foreign.validated), n(foreign.mismatches), n(foreign.unverified));
+	dyld::log("swift tables: %s %s lookups=%llu type[h=%llu v=%llu m=%llu u=%llu a=%llu] metadata[h=%llu v=%llu m=%llu u=%llu a=%llu] foreign[h=%llu v=%llu m=%llu u=%llu a=%llu]\n",
+			  (dyld::gSwiftTablesMode == kSwiftTablesOn) ? "on" : "shadow", when, n(sShadowCounts.lookups), n(type.hits), n(type.validated), n(type.mismatches), n(type.unverified), n(type.answered),
+			  n(metadata.hits), n(metadata.validated), n(metadata.mismatches), n(metadata.unverified), n(metadata.answered),
+			  n(foreign.hits), n(foreign.validated), n(foreign.mismatches), n(foreign.unverified), n(foreign.answered));
 }
 
 // Does the class name resolve, in the cache's objc class table, to the class the lookup asked about? libobjc takes the first
@@ -2642,15 +2642,15 @@ static bool objcClassNameIs(const char* name, const void* cls)
 	return first.object == cls;
 }
 
-// One call per shadow lookup. The running line is for processes that never reach the exit line (a crash at teardown); it
+// One call per lookup, in shadow and on mode. The running line is for processes that never reach the exit line (a crash at teardown); it
 // is printed before this lookup's own verdict is counted.
-static bool shadowCheck(const SwiftTableState* state, const swift_conformance::Hit& hit, const void* protocol, const void* typeOrMetadata)
+static swift_conformance::Verdict shadowCheck(const SwiftTableState* state, const swift_conformance::Hit& hit, const void* protocol, const void* typeOrMetadata)
 {
 	const uint64_t lookups = __atomic_add_fetch(&sShadowCounts.lookups, 1, __ATOMIC_RELAXED);
 	if ( dyld::gLogCachePolicy && swift_conformance::shadowReportDue(lookups) )
 		logShadowCounters("running");
 	if ( hit.conformance == nullptr )
-		return false;
+		return swift_conformance::Verdict::Unverified;
 	auto strip = [](uint64_t pointer) { return dyld3::darling::stripSignedPointer(pointer); };
 	auto inLoadedCacheImage = [](const void* address) {
 		const ImageLoader* image = dyld::findImageContainingAddress(address);
@@ -2669,7 +2669,7 @@ static bool shadowCheck(const SwiftTableState* state, const swift_conformance::H
 	else if ( __atomic_fetch_add(&counts.mismatches, 1, __ATOMIC_RELAXED) < kMaxLoggedMismatches && dyld::gLogCachePolicy )
 		dyld::log("swift tables: mismatch: table=%d protocol=%p type_or_class=%p conformance=%p%s\n", (int)hit.via, protocol, typeOrMetadata, hit.conformance,
 				  (dyld::gSwiftTablesMode == kSwiftTablesOn) ? " (answered not_found)" : "");
-	return verdict == swift_conformance::Verdict::Valid;
+	return verdict;
 }
 
 // At process exit (dyld2.cpp runAllStaticTerminators)
@@ -2682,16 +2682,20 @@ void logSwiftTableCounters()
 struct _dyld_protocol_conformance_result dyld_find_protocol_conformance(const void* protocolDescriptor, const void* metadataType, const void* typeDescriptor)
 {
 	const void* found = nullptr;
+	swift_conformance::Via via = swift_conformance::Via::Type;
 	if ( const SwiftTableState* state = swiftTableState() ) {
 		found = swift_conformance::answerProtocol(dyld::gSwiftTablesMode, state->tables, protocolDescriptor, metadataType, typeDescriptor,
 												  [state](const void* p, size_t n) { return state->inMapped(p, n); },
 												  [state](uint32_t i) { return state->isLoaded(i); },
 												  [&](const swift_conformance::Hit& hit) {
+													  via = hit.via;
 													  return shadowCheck(state, hit, protocolDescriptor, (hit.via == swift_conformance::Via::Type) ? typeDescriptor : metadataType);
 												  });
 	}
-	if ( found != nullptr )
+	if ( found != nullptr ) {
+		__atomic_fetch_add(&sShadowCounts.table[(int)via].answered, 1, __ATOMIC_RELAXED);
 		return { _dyld_protocol_conformance_result_kind_found_descriptor, found };
+	}
 	return { _dyld_protocol_conformance_result_kind_not_found, nullptr };
 }
 
@@ -2704,8 +2708,10 @@ struct _dyld_protocol_conformance_result dyld_find_foreign_type_protocol_conform
 												 [state](uint32_t i) { return state->isLoaded(i); },
 												 [&](const swift_conformance::Hit& hit) { return shadowCheck(state, hit, protocol, nullptr); });
 	}
-	if ( found != nullptr )
+	if ( found != nullptr ) {
+		__atomic_fetch_add(&sShadowCounts.table[(int)swift_conformance::Via::Foreign].answered, 1, __ATOMIC_RELAXED);
 		return { _dyld_protocol_conformance_result_kind_found_descriptor, found };
+	}
 	return { _dyld_protocol_conformance_result_kind_not_found, nullptr };
 }
 

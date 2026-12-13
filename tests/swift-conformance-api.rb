@@ -1,6 +1,6 @@
 # The answer layer of include/swift-conformance-tables.h (mode on answers, shadow and off never; type then metadata fall-through;
 # the loaded predicate decides) on a synthetic cache, plus mutants that must fail, and a check that dyldAPIs.cpp and libdyld
-# forward the two lookups. No real cache, no dyld build: the glue in dyldAPIs.cpp is proven by the guest runs (T4, T5).
+# forward the two lookups. No real cache, no dyld build: the glue in dyldAPIs.cpp is proven by the guest runs (T5), where the per-table a= counter shows what was answered.
 # Usage: ruby tests/swift-conformance-api.rb [checkout]
 require 'tmpdir'
 require 'open3'
@@ -9,8 +9,10 @@ root = File.realpath(ARGV.fetch(0, File.expand_path('..', __dir__)))
 api = File.read("#{root}/src/dyldAPIs.cpp")
 lib = File.read("#{root}/src/dyldAPIsInLibSystem.cpp")
 api.include?('snprintf(') and abort 'dyldAPIs.cpp calls snprintf: dyld::log only (e40f2215b)'
+api.include?('return swift_conformance::Verdict::Valid') and abort 'dyldAPIs.cpp answers Valid itself: the verdict comes from validate()'
+abort 'shadowCheck must return Verdict' unless api =~ /static swift_conformance::Verdict shadowCheck\(/
 ['swift_conformance::FirstLoaded first;', '{"__dyld_find_protocol_conformance",', '{"__dyld_find_foreign_type_protocol_conformance",', 'swift_conformance::answerProtocol(dyld::gSwiftTablesMode,',
- 'swift_conformance::answerForeign(dyld::gSwiftTablesMode,', 'swift_conformance::shadowReportDue(lookups)', 'return shadowCheck(state, hit, protocol, nullptr);', 'return verdict == swift_conformance::Verdict::Valid;', '(answered not_found)', 'logShadowCounters("first validated hit in a table")', 'logShadowCounters("exit")', 'if ( const objc_opt::objc_opt_t* opt = cache->objcOpt() )',
+ 'swift_conformance::answerForeign(dyld::gSwiftTablesMode,', 'swift_conformance::shadowReportDue(lookups)', 'return shadowCheck(state, hit, protocol, nullptr);', '(answered not_found)', 'return shadowCheck(state, hit, protocolDescriptor, (hit.via == swift_conformance::Via::Type) ? typeDescriptor : metadataType);', 'return shadowCheck(state, hit, protocol, nullptr);', 'return verdict;', 'table[(int)via].answered, 1, __ATOMIC_RELAXED)', 'table[(int)swift_conformance::Via::Foreign].answered, 1, __ATOMIC_RELAXED)', 'logShadowCounters("first validated hit in a table")', 'logShadowCounters("exit")', 'if ( const objc_opt::objc_opt_t* opt = cache->objcOpt() )',
  'const DyldSharedCache* cache = objcRuntimeCache();', 'cache->header.mappingOffset > offsetof(dyld_cache_header, swiftOptsSize)'].each do |text|
   api.include?(text) or abort "dyldAPIs.cpp lacks: #{text}"
 end
@@ -33,12 +35,14 @@ Dir.mktmpdir('swift-conformance-api-') do |dir|
   abort 'swift conformance api test failed' unless st.success?
   header = File.read("#{root}/include/swift-conformance-tables.h")
   mutants = {
-    'protocol answers in shadow mode' => ["const Hit hit = lookupProtocol(t, protocol, metadata, typeDescriptor, inMapped, isLoaded);\n\tconst bool accepted = onHit(hit);\n\treturn (mode == kSwiftTablesOn && accepted)", "const Hit hit = lookupProtocol(t, protocol, metadata, typeDescriptor, inMapped, isLoaded);\n\tconst bool accepted = onHit(hit);\n\treturn (mode != kSwiftTablesOff && accepted)"],
-    'foreign answers in shadow mode' => ["Via::Foreign };\n\tconst bool accepted = onHit(hit);\n\treturn (mode == kSwiftTablesOn && accepted)", "Via::Foreign };\n\tconst bool accepted = onHit(hit);\n\treturn (mode != kSwiftTablesOff && accepted)"],
-    'mode on answers a rejected protocol hit' => ["const Hit hit = lookupProtocol(t, protocol, metadata, typeDescriptor, inMapped, isLoaded);\n\tconst bool accepted = onHit(hit);\n\treturn (mode == kSwiftTablesOn && accepted)", "const Hit hit = lookupProtocol(t, protocol, metadata, typeDescriptor, inMapped, isLoaded);\n\tconst bool accepted = onHit(hit);\n\treturn (mode == kSwiftTablesOn)"],
-    'mode on answers a rejected foreign hit' => ["Via::Foreign };\n\tconst bool accepted = onHit(hit);\n\treturn (mode == kSwiftTablesOn && accepted)", "Via::Foreign };\n\tconst bool accepted = onHit(hit);\n\treturn (mode == kSwiftTablesOn)"],
-    'mode on answers without asking the validator (protocol)' => ["const Hit hit = lookupProtocol(t, protocol, metadata, typeDescriptor, inMapped, isLoaded);\n\tconst bool accepted = onHit(hit);", "const Hit hit = lookupProtocol(t, protocol, metadata, typeDescriptor, inMapped, isLoaded);\n\tconst bool accepted = true;"],
-    'shadow protocol hits are not reported' => ["const Hit hit = lookupProtocol(t, protocol, metadata, typeDescriptor, inMapped, isLoaded);\n\tconst bool accepted = onHit(hit);", "const Hit hit = lookupProtocol(t, protocol, metadata, typeDescriptor, inMapped, isLoaded);\n\tconst bool accepted = (mode == kSwiftTablesOn) && onHit(hit);"],
+    'protocol answers in shadow mode' => ["const Hit hit = lookupProtocol(t, protocol, metadata, typeDescriptor, inMapped, isLoaded);\n\tconst bool accepted = (onHit(hit) == Verdict::Valid);\n\treturn (mode == kSwiftTablesOn && accepted)", "const Hit hit = lookupProtocol(t, protocol, metadata, typeDescriptor, inMapped, isLoaded);\n\tconst bool accepted = (onHit(hit) == Verdict::Valid);\n\treturn (mode != kSwiftTablesOff && accepted)"],
+    'foreign answers in shadow mode' => ["Via::Foreign };\n\tconst bool accepted = (onHit(hit) == Verdict::Valid);\n\treturn (mode == kSwiftTablesOn && accepted)", "Via::Foreign };\n\tconst bool accepted = (onHit(hit) == Verdict::Valid);\n\treturn (mode != kSwiftTablesOff && accepted)"],
+    'mode on answers a rejected protocol hit' => ["const Hit hit = lookupProtocol(t, protocol, metadata, typeDescriptor, inMapped, isLoaded);\n\tconst bool accepted = (onHit(hit) == Verdict::Valid);\n\treturn (mode == kSwiftTablesOn && accepted)", "const Hit hit = lookupProtocol(t, protocol, metadata, typeDescriptor, inMapped, isLoaded);\n\tconst bool accepted = (onHit(hit) == Verdict::Valid);\n\treturn (mode == kSwiftTablesOn)"],
+    'mode on answers a rejected foreign hit' => ["Via::Foreign };\n\tconst bool accepted = (onHit(hit) == Verdict::Valid);\n\treturn (mode == kSwiftTablesOn && accepted)", "Via::Foreign };\n\tconst bool accepted = (onHit(hit) == Verdict::Valid);\n\treturn (mode == kSwiftTablesOn)"],
+    'mode on answers without asking the validator (protocol)' => ["const Hit hit = lookupProtocol(t, protocol, metadata, typeDescriptor, inMapped, isLoaded);\n\tconst bool accepted = (onHit(hit) == Verdict::Valid);", "const Hit hit = lookupProtocol(t, protocol, metadata, typeDescriptor, inMapped, isLoaded);\n\tconst bool accepted = true;"],
+    'shadow protocol hits are not reported' => ["const Hit hit = lookupProtocol(t, protocol, metadata, typeDescriptor, inMapped, isLoaded);\n\tconst bool accepted = (onHit(hit) == Verdict::Valid);", "const Hit hit = lookupProtocol(t, protocol, metadata, typeDescriptor, inMapped, isLoaded);\n\tconst bool accepted = (mode == kSwiftTablesOn) && (onHit(hit) == Verdict::Valid);"],
+    'mode on answers an unverified protocol hit' => ["const Hit hit = lookupProtocol(t, protocol, metadata, typeDescriptor, inMapped, isLoaded);\n\tconst bool accepted = (onHit(hit) == Verdict::Valid);", "const Hit hit = lookupProtocol(t, protocol, metadata, typeDescriptor, inMapped, isLoaded);\n\tconst bool accepted = (onHit(hit) != Verdict::Mismatch);"],
+    'mode on answers an unverified foreign hit' => ["Via::Foreign };\n\tconst bool accepted = (onHit(hit) == Verdict::Valid);", "Via::Foreign };\n\tconst bool accepted = (onHit(hit) != Verdict::Mismatch);"],
     'off mode probes the tables' => ["\tif ( mode == kSwiftTablesOff )\n\t\treturn nullptr;\n\tconst Hit hit = lookupProtocol", "\tconst Hit hit = lookupProtocol"],
     'the metadata table accepts any kind' => [': (kind == detail::kIndirectObjCClass);', ': true;'],
     'the kind mask is two bits' => ['(d->flags >> 3) & 7;', '(d->flags >> 3) & 3;'],

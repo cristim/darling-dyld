@@ -202,6 +202,8 @@ const void* findForeign(const Tables& t, const void* protocol, const char* name,
 						 }, inMapped, isLoaded);
 }
 
+enum class Verdict { Valid, Unverified, Mismatch };
+
 // Which table a would-hit came from.
 enum class Via { Type, Metadata, Foreign };
 struct Hit {
@@ -221,7 +223,7 @@ Hit lookupProtocol(const Tables& t, const void* protocol, const void* metadata, 
 }
 
 // What dyld answers for _dyld_find_protocol_conformance. Only mode "on" answers, and only a hit that onHit accepts (onHit
-// validates and counts it, and returns true only for a Valid verdict; an unvalidated or failed hit is not_found, so Swift
+// validates and counts it and returns its Verdict; only Valid is answered; an unvalidated or failed hit is not_found, so Swift
 // scans). In "shadow" the would-hit goes to onHit and nothing is answered; in "off" nothing happens.
 template<class InMapped, class IsLoaded, class OnHit>
 const void* answerProtocol(SwiftTablesMode mode, const Tables& t, const void* protocol, const void* metadata, const void* typeDescriptor,
@@ -230,7 +232,7 @@ const void* answerProtocol(SwiftTablesMode mode, const Tables& t, const void* pr
 	if ( mode == kSwiftTablesOff )
 		return nullptr;
 	const Hit hit = lookupProtocol(t, protocol, metadata, typeDescriptor, inMapped, isLoaded);
-	const bool accepted = onHit(hit);
+	const bool accepted = (onHit(hit) == Verdict::Valid);
 	return (mode == kSwiftTablesOn && accepted) ? hit.conformance : nullptr;
 }
 
@@ -241,7 +243,7 @@ const void* answerForeign(SwiftTablesMode mode, const Tables& t, const void* pro
 	if ( mode == kSwiftTablesOff )
 		return nullptr;
 	const Hit hit = { findForeign(t, protocol, name, nameLength, inMapped, isLoaded), Via::Foreign };
-	const bool accepted = onHit(hit);
+	const bool accepted = (onHit(hit) == Verdict::Valid);
 	return (mode == kSwiftTablesOn && accepted) ? hit.conformance : nullptr;
 }
 
@@ -256,7 +258,6 @@ struct ConformanceHead {
 };
 static_assert(sizeof(ConformanceHead) == 16, "ConformanceHead size");
 
-enum class Verdict { Valid, Unverified, Mismatch };
 
 // Shadow mode prints its running counters at every power of two of the lookup count, then every 4096 lookups.
 inline bool shadowReportDue(uint64_t lookups)
