@@ -520,6 +520,9 @@ public:
     bool patchOverrideDone(uint32_t imageIndex) const;
     const char* overridePatchGotSlots(uint32_t imageIndex, bool (^resolve)(const char* symbol, bool classExport, uint64_t* address),
                                       int (^clientAction)(uint32_t clientImageIndex), DataConstLogFunc logFunc, PatchOverrideStats* stats) const;
+    // Sets *anyKept when the exporter has an export that covered(symbol) says no: for a disk image standing in for it, an export it lacks.
+    // Nothing is written. Returns nullptr or why it stopped.
+    const char* patchExportsNotCovered(uint32_t imageIndex, bool (^covered)(const char* symbol), bool* anyKept) const;
 #endif
 
 #if !(BUILDING_LIBDYLD || BUILDING_DYLD)
