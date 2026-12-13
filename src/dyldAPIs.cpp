@@ -2616,26 +2616,28 @@ enum { kMaxLoggedMismatches = 20 };
 
 static uint64_t shadowCount(const uint64_t& counter) { return __atomic_load_n(&counter, __ATOMIC_RELAXED); }
 
+// dyld::log only: a printf-family call in dyld crashed in _localeconv_l (e40f2215b)
 static void logShadowCounters(const char* when)
 {
-	char tables[3][96];
-	for ( int i = 0; i < 3; ++i )
-		snprintf(tables[i], sizeof(tables[i]), "h=%llu v=%llu m=%llu u=%llu", shadowCount(sShadowCounts.table[i].hits), shadowCount(sShadowCounts.table[i].validated),
-				 shadowCount(sShadowCounts.table[i].mismatches), shadowCount(sShadowCounts.table[i].unverified));
-	dyld::log("swift tables: shadow %s lookups=%llu type[%s] metadata[%s] foreign[%s]\n", when, shadowCount(sShadowCounts.lookups), tables[0], tables[1], tables[2]);
+	auto n = [](const uint64_t& counter) { return (unsigned long long)shadowCount(counter); };
+	const auto& type = sShadowCounts.table[0];
+	const auto& metadata = sShadowCounts.table[1];
+	const auto& foreign = sShadowCounts.table[2];
+	dyld::log("swift tables: shadow %s lookups=%llu type[h=%llu v=%llu m=%llu u=%llu] metadata[h=%llu v=%llu m=%llu u=%llu] foreign[h=%llu v=%llu m=%llu u=%llu]\n",
+			  when, n(sShadowCounts.lookups), n(type.hits), n(type.validated), n(type.mismatches), n(type.unverified),
+			  n(metadata.hits), n(metadata.validated), n(metadata.mismatches), n(metadata.unverified),
+			  n(foreign.hits), n(foreign.validated), n(foreign.mismatches), n(foreign.unverified));
 }
 
-// Does the class name resolve, in the cache's objc class table, to the class the lookup asked about?
+// Does the class name resolve, in the cache's objc class table, to the class the lookup asked about? libobjc takes the first
+// loaded class of a name (objc4 objc-runtime-new.mm getPreoptimizedClass), so only that one counts.
 static bool objcClassNameIs(const char* name, const void* cls)
 {
-	__block bool found = false;
+	__block swift_conformance::FirstLoaded first;
 	forEachObjCName(name, ^(void* objectPtr, bool isLoaded, bool* stop) {
-		if ( objectPtr == cls ) {
-			found = true;
-			*stop = true;
-		}
+		*stop = first.visit(objectPtr, isLoaded);
 	}, false);
-	return found;
+	return first.object == cls;
 }
 
 // One call per shadow lookup. The running line is for processes that never reach the exit line (a crash at teardown); it

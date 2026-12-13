@@ -125,6 +125,10 @@ int main()
 		EXPECT(check(typeHit, proto, type) == Verdict::Mismatch);             // a type-table entry never names its type by string
 		memset(c.mem + 0x3720, 'A', 0x600);                                  // no terminator within the bound
 		EXPECT(check(metaHit, proto, meta) == Verdict::Mismatch);
+		// a name that ends at the last mapped byte without a terminator must not be read past it
+		memset(c.mem + 0x3FFB, 'A', 5);
+		d->typeRef = relTo(0x3404, 0x3FFB);
+		EXPECT(check(metaHit, proto, meta) == Verdict::Mismatch);
 		d->typeRef = 0x40000000;                                              // name outside the mapped memory
 		EXPECT(check(metaHit, proto, meta) == Verdict::Mismatch);
 		// the metadata table holds ObjC classes only: a descriptor kind there, with a cell holding the class, is a mismatch
@@ -146,6 +150,16 @@ int main()
 		EXPECT(check({ d, Via::Foreign }, type, nullptr) == Verdict::Mismatch);
 		d->flags = 2 << 3;
 		EXPECT(check({ d, Via::Foreign }, proto, nullptr) == Verdict::Mismatch);
+	}
+	// the first loaded class of a duplicated name is the one it resolves to
+	{
+		int a, b, cc;
+		FirstLoaded first;
+		EXPECT(!first.visit(&a, false) && first.object == nullptr);
+		EXPECT(first.visit(&b, true) && first.object == &b);
+		EXPECT(first.visit(&cc, true) && first.object == &b);
+		FirstLoaded none;
+		EXPECT(!none.visit(&a, false) && !none.visit(&b, false) && none.object == nullptr);
 	}
 	// the shadow contract of the answer layer: the hit goes to the callback, nothing is answered, and off never calls it
 	{

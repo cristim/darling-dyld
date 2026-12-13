@@ -288,6 +288,17 @@ namespace detail {
 	}
 }
 
+// The class libobjc's name lookup returns among same-named classes: the first loaded one (feed it the enumeration in order).
+struct FirstLoaded {
+	const void* object = nullptr;
+	// true once found, i.e. the enumeration can stop
+	bool visit(const void* candidate, bool isLoaded) {
+		if ( isLoaded && object == nullptr )
+			object = candidate;
+		return object != nullptr;
+	}
+};
+
 // Checks the conformance a table entry named against the key it was found under: its protocol is the queried protocol, its
 // type reference is the queried type descriptor (type table) or ObjC class (metadata table), and it lies in a loaded cache
 // image (inLoadedCacheImage, dyld's own list, independent of the objc bit). The kind must be one the table can hold (type

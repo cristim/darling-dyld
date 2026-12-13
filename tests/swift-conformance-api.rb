@@ -8,7 +8,8 @@ require 'fileutils'
 root = File.realpath(ARGV.fetch(0, File.expand_path('..', __dir__)))
 api = File.read("#{root}/src/dyldAPIs.cpp")
 lib = File.read("#{root}/src/dyldAPIsInLibSystem.cpp")
-['{"__dyld_find_protocol_conformance",', '{"__dyld_find_foreign_type_protocol_conformance",', 'swift_conformance::answerProtocol(dyld::gSwiftTablesMode,',
+api.include?('snprintf(') and abort 'dyldAPIs.cpp calls snprintf: dyld::log only (e40f2215b)'
+['swift_conformance::FirstLoaded first;', '{"__dyld_find_protocol_conformance",', '{"__dyld_find_foreign_type_protocol_conformance",', 'swift_conformance::answerProtocol(dyld::gSwiftTablesMode,',
  'swift_conformance::answerForeign(dyld::gSwiftTablesMode,', 'swift_conformance::shadowReportDue(lookups)', 'logShadowCounters("first validated hit in a table")', 'logShadowCounters("exit")', 'if ( const objc_opt::objc_opt_t* opt = cache->objcOpt() )',
  'const DyldSharedCache* cache = objcRuntimeCache();', 'cache->header.mappingOffset > offsetof(dyld_cache_header, swiftOptsSize)'].each do |text|
   api.include?(text) or abort "dyldAPIs.cpp lacks: #{text}"
@@ -40,6 +41,9 @@ Dir.mktmpdir('swift-conformance-api-') do |dir|
     'the kind mask is two bits' => ['(d->flags >> 3) & 7;', '(d->flags >> 3) & 3;'],
     'a name that does not resolve is valid' => ['return classMatches(name, typeOrMetadata) ? Verdict::Valid : Verdict::Mismatch;', 'return Verdict::Valid;'],
     'a foreign hit of any kind passes' => ['return descriptorKind ? Verdict::Unverified : Verdict::Mismatch;', 'return Verdict::Unverified;'],
+    'the first class of a name is not required to be loaded' => ['if ( isLoaded && object == nullptr )', 'if ( object == nullptr )'],
+    'the enumeration continues past the first loaded class' => ['return object != nullptr;', 'return false;'],
+    'the name end byte is not checked' => [' || !inMapped(name + length, 1)', ''],
     'the metadata fall-through' => ["\tif ( hit.conformance == nullptr )\n\t\thit = { findMetadata(t, protocol, metadata, inMapped, isLoaded), Via::Metadata };\n", ''],
     'the type table is skipped' => ['Hit hit = { findType(t, protocol, typeDescriptor, inMapped, isLoaded), Via::Type };', 'Hit hit = { nullptr, Via::Type };'],
     'the validator compares the wrong protocol' => ['resolved != (uint64_t)(uintptr_t)protocol )', 'resolved != (uint64_t)(uintptr_t)typeOrMetadata )'],
