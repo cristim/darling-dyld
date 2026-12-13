@@ -182,6 +182,17 @@ int main(int argc, char** argv)
 	CHECK(has("/usr/lib/libother.dylib\t_missingFunctionA\t/usr/lib/libmissing.dylib\t3\tstrong\tlazy\ttrap\tT0"), "same symbol, other referrer: its own line, shared slot");
 	CHECK(has("/app/Test\t_kMissingLazyData\t/usr/lib/libmissing.dylib\t2\tstrong\tlazy\ttrap\tT3"), "a lazy bind is a function even when the name looks like data");
 
+	// 2b. a missing objc class binds 0 even when strong, and is recorded as such; later checks never see its line
+	uintptr_t cls = collectMissingBind({ app, "_OBJC_CLASS_$_MissingBase", lib, 2, false, BindKind::Unknown });
+	CHECK(cls == 0, "a missing objc class binds 0, so libobjc drops a subclass of it instead of faulting");
+	{
+		bool found = false;
+		const std::string want = std::string("/app/Test\t_OBJC_CLASS_$_MissingBase\t/usr/lib/libmissing.dylib\t2\tstrong\tchained\tzero\t-\t") + std::to_string((int)getpid());
+		for (const std::string& r : readLines(out))
+			if ( r == want ) found = true;
+		CHECK(found, "the objc class line says zero with no slot");
+	}
+
 	// 3. the thunks: entered, they reach the trap, which halts naming the symbol
 	CHECK(callThunk(a) == "a collected missing symbol was called: _missingFunctionA (referenced from /app/Test, expected in /usr/lib/libmissing.dylib)", "calling A halts naming A: %s", sHaltMessage);
 	CHECK(callThunk(b).find("_missingFunctionB") != std::string::npos, "calling B halts naming B");

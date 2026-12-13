@@ -7636,7 +7636,11 @@ _main(const macho_header* mainExecutableMH, uintptr_t mainExecutableSlide,
 		gLinkContext.sharedRegionMode = ImageLoader::kUsePrivateSharedRegion;
 		if ( mapSplitSharedCache(mainExecutableMH) ) {
 			sClosureMode = ClosureMode::Off;
-			// mapSplitCachePrivate maps __DATA_CONST read-only whatever this process wants, so that is the state to match
+			// mapSplitCachePrivate maps __DATA_CONST read-only whatever this process wants, so that is the state to match.
+			// This process wants it writable: libobjc rewrites the @protocol refs of a cache image that is loaded after launch
+			// (to the definition another image registered first), and the mark_image_mutable callback does not change protections
+			// (markImageMutableImpl). Read-write also keeps the DataConstLazyScopedWriters from flipping it back to read-only.
+			gEnableSharedCacheDataConst = false;
 			matchSharedCacheDataConstState(true);
 		}
 	}

@@ -29,12 +29,16 @@ struct MissingImport {
 void collectMissingEnable(const char* outputPath);
 bool collectMissingEnabled();
 
-// Records one unresolved import and returns the address to bind: 0 for a weak import, else a thunk that halts with
-// "a collected missing symbol was called: <name> ..." or, for a name that looks like data, an address in a region with no access.
+// Records one unresolved import and returns the address to bind: 0 for a weak import or an objc class, else a thunk that halts
+// with "a collected missing symbol was called: <name> ...", or, for a name that looks like data, an address in a region with
+// no access.
 uintptr_t collectMissingBind(const MissingImport& import);
 
 // The name test that picks the guard region (a bind records no type, so this is a guess; see DESIGN notes in the .cpp).
 bool collectMissingNameLooksLikeData(const char* symbol);
+
+// A class or metaclass symbol; these bind 0 (a weak import's result) even when strong, so libobjc can drop a subclass of one.
+bool collectMissingNameIsObjCClass(const char* symbol);
 
 } // namespace darling
 } // namespace dyld3
