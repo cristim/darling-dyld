@@ -204,6 +204,8 @@ int main()
 			printed += shadowReportDue(n);
 		EXPECT(printed == 16);   // 15 powers of two up to 16384, and 12288
 	}
+	// a zero-initialised verdict is not Valid
+	EXPECT(Verdict() != Verdict::Valid && Verdict{} == Verdict::Mismatch);
 	// the hit carries its table
 	EXPECT(lookupProtocol(t, proto, meta, type, inMapped, all).via == Via::Type);
 	EXPECT(lookupProtocol(t, proto, meta, nullptr, inMapped, all).via == Via::Metadata);

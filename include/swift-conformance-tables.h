@@ -202,7 +202,8 @@ const void* findForeign(const Tables& t, const void* protocol, const char* name,
 						 }, inMapped, isLoaded);
 }
 
-enum class Verdict { Valid, Unverified, Mismatch };
+// Valid is last, so a zero-initialised Verdict is a Mismatch and fails safe.
+enum class Verdict { Mismatch, Unverified, Valid };
 
 // Which table a would-hit came from.
 enum class Via { Type, Metadata, Foreign };
@@ -257,7 +258,6 @@ struct ConformanceHead {
 	uint32_t flags;
 };
 static_assert(sizeof(ConformanceHead) == 16, "ConformanceHead size");
-
 
 // Shadow mode prints its running counters at every power of two of the lookup count, then every 4096 lookups.
 inline bool shadowReportDue(uint64_t lookups)
