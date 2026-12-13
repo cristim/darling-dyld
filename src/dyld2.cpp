@@ -1894,7 +1894,7 @@ static bool findClassInOtherStandIns(const ImageLoader* standIn, const char* sym
 // and a no-op without version 4 patch info or a cache image in the process. A symbol the loaded image does not export is looked up in its re-export siblings (findInReExportSiblings);
 // one that no Darling image defines keeps the cache's pointer and is counted. The clients' own data pointers to those symbols
 // (CoreFoundation's static allocator holds _malloc and _free) are rewritten too, or cache code would free through the cache's
-// uninitialized copy of the library. Only for the cache images in the process (every write copies a page of the cache's data):
+// uninitialized copy of the library. Only for the cache images in the process and the ones a disk image replaces (every write copies a page of the cache's data; CoreGraphics: 3144 locations on 18 pages):
 // the launch pass patches the ones loaded, and a pass at the end of a dlopen's link() patches the ones that dlopen loaded, before
 // they run. An image that an earlier pass has seen may have run, so when a stand-in appears later its plain locations stay as they
 // are, and the count of such images is logged under DYLD_PRINT_CACHE_POLICY.
@@ -1916,6 +1916,18 @@ static void overrideSplitCacheGotSlots()
 	for (const ImageLoader* image : sAllImages) {
 		uint32_t index;
 		if ( !image->inSharedCache() || !cache->findMachHeaderImageIndex(image->machHeader(), index) )
+			continue;
+		if ( clientActions.size() <= index )
+			clientActions.resize(index + 1, DyldSharedCache::kPlainClientIgnore);
+		const bool seen = (index < sCacheImagesSeen.size()) && sCacheImagesSeen[index];
+		clientActions[index] = seen ? DyldSharedCache::kPlainClientRunning : DyldSharedCache::kPlainClientPatch;
+		anyNewClient |= !seen;
+	}
+	// A replaced cache image is never loaded, but its code and data still run through the exports the stand-in lacks (they keep the cache's
+	// definition), so its own pointers to replaced exporters (a __cfstring isa) must be Darling's too: it is a client like a loaded cache image.
+	for (const DiskOverrideOfCacheImage& record : sDiskOverridesOfCacheImages) {
+		const uint32_t index = record.cacheImageIndex;
+		if ( dyld3::sharedCachePathIsAllowListed(cache->getIndexedImagePath(index), dyld3::sharedCacheAllowList()) )
 			continue;
 		if ( clientActions.size() <= index )
 			clientActions.resize(index + 1, DyldSharedCache::kPlainClientIgnore);
