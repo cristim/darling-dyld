@@ -1591,6 +1591,99 @@ template<typename FTy> static FTy *resign_for_dyld(FTy *func) {
 static dyld::LibSystemHelpers sHelpers = { 13 };
 
 static const objc_opt::objc_opt_t* gObjCOpt = nullptr;
+
+// begin objc header table
+// The cache libobjc's objc_opt_ro holds the objc header table that _dyld_is_preoptimized_objc_image_loaded indexes.
+// DyldSharedCache::objcOpt() returns nullptr unless the version equals objc_opt::VERSION (15 here), which would
+// hide the table of a version 16 cache, so the table is found separately and the exact-version contract of
+// objcOpt() (selopt, clsopt) is left alone. Versions 15 and 16 both put the version at byte 0 and
+// headeropt_ro_offset at byte 12 of the header, so those two fields are read at those offsets and no later
+// field is touched. Any other version leaves the table unset.
+//
+// The table is cache content: uint32 count, uint32 entsize, then count entries entsize apart. HeaderInfoOptimizer::init
+// (dyld3/shared-cache/ObjC2Abstraction.hpp:1543-1545) writes entsize = sizeof(objc_header_info_ro_t), two pointers
+// (ObjC2Abstraction.hpp:127-133): 16 on 64-bit, 8 on 32-bit. Each entry starts with a pointer-sized offset from the
+// entry to the image's mach header (ObjC2Abstraction.hpp:136-137). The offset is read pointer-sized, so a 32-bit
+// process reads its own cache's layout. The bound of 64 on entsize is four times the known size: room for a larger
+// entry in a newer cache, and it keeps count * entsize small. The cache file is writable by the prefix owner, so
+// every address read is checked to lie inside the cache and the mach header is checked for its magic.
+struct ObjCHeaderOptRO {
+    uint32_t count;
+    uint32_t entsize;
+    uint8_t  entries[];
+};
+
+static bool objcRangeHolds(const void* p, size_t n, const void* base, size_t len)
+{
+    const uintptr_t a = (uintptr_t)p;
+    const uintptr_t b = (uintptr_t)base;
+    return (base != nullptr) && (a >= b) && (n <= len) && ((a - b) <= (len - n));
+}
+
+// opt: the cache libobjc's __TEXT,__objc_opt_ro, or nullptr
+static const ObjCHeaderOptRO* objcHeaderTableFromOpt(const uint8_t* opt)
+{
+    if ( opt == nullptr )
+        return nullptr;
+    uint32_t version;
+    int32_t  tableOffset;
+    memcpy(&version, opt, sizeof(version));
+    memcpy(&tableOffset, opt + 12, sizeof(tableOffset));
+    if ( ((version != 15) && (version != 16)) || (tableOffset == 0) )
+        return nullptr;
+    return (const ObjCHeaderOptRO*)(opt + tableOffset);
+}
+
+// The mach header table entry imageID names, or nullptr when anything about it is out of bounds or not a mach header.
+static const void* objcHeaderTableMachHeader(const ObjCHeaderOptRO* images, uint16_t imageID, const void* cacheBase, size_t cacheLen)
+{
+    if ( !objcRangeHolds(images, sizeof(ObjCHeaderOptRO), cacheBase, cacheLen) )
+        return nullptr;
+    const uint32_t entsize = images->entsize;
+    if ( (imageID >= images->count) || (entsize < 2 * sizeof(intptr_t)) || (entsize > 64) )
+        return nullptr;
+    const uint8_t* entry = images->entries + (uint64_t)imageID * entsize;
+    if ( !objcRangeHolds(entry, entsize, cacheBase, cacheLen) )
+        return nullptr;
+    intptr_t offset;
+    memcpy(&offset, entry, sizeof(offset));
+    const uintptr_t header = (uintptr_t)entry + (uintptr_t)offset;
+    if ( !objcRangeHolds((const void*)header, sizeof(uint32_t), cacheBase, cacheLen) )
+        return nullptr;
+    uint32_t magic;
+    memcpy(&magic, (const void*)header, sizeof(magic));
+    if ( magic != ((sizeof(void*) == 8) ? 0xfeedfacfu : 0xfeedfaceu) )
+        return nullptr;
+    return (const void*)header;
+}
+// end objc header table
+
+static const ObjCHeaderOptRO* gObjCHeaderTable = nullptr;
+
+// Same lookup as DyldSharedCache::objcOpt() (DyldSharedCache.cpp:993-1027) without its version test.
+static const uint8_t* objcOptROContent(const DyldSharedCache* cache)
+{
+    uint32_t imageIndex;
+    if ( !cache->hasImagePath("/usr/lib/libobjc.A.dylib", imageIndex) )
+        return nullptr;
+    const dyld3::closure::ImageArray* images = cache->cachedDylibsImageArray();
+    const dyld3::closure::Image* image = images->imageForNum(imageIndex+1);
+    const dyld3::MachOAnalyzer* objcMA = (const dyld3::MachOAnalyzer*)((uintptr_t)cache + image->cacheOffset());
+    __block const uint8_t* content = nullptr;
+    int64_t slide = objcMA->getSlide();
+    objcMA->forEachSection(^(const dyld3::MachOAnalyzer::SectionInfo& info, bool malformedSectionRange, bool& stop) {
+        if ( strcmp(info.segInfo.segName, "__TEXT") != 0 )
+            return;
+        if ( strcmp(info.sectName, "__objc_opt_ro") != 0 )
+            return;
+        if ( malformedSectionRange ) {
+            stop = true;
+            return;
+        }
+        content = (const uint8_t*)(info.sectAddr + slide);
+    });
+    return content;
+}
 //
 // during initialization of libSystem this routine will run
 // and call dyld, registering the helper functions.
@@ -1627,8 +1720,10 @@ void _dyld_initializer()
     const dyld_all_image_infos* allInfo = _dyld_get_all_image_infos();
     if ( allInfo != nullptr  ) {
         const DyldSharedCache* cache = (const DyldSharedCache*)(allInfo->sharedCacheBaseAddress);
-        if ( cache != nullptr )
+        if ( cache != nullptr ) {
             gObjCOpt = cache->objcOpt();
+            gObjCHeaderTable = objcHeaderTableFromOpt(objcOptROContent(cache));
+        }
     }
 
 	if ( gUseDyld3 ) {
@@ -1949,18 +2044,59 @@ bool _dyld_shared_cache_optimized()
     return false;
 }
 
-bool _dyld_is_preoptimized_objc_image_loaded(uint16_t imageIndex)
+// libobjc asks this for every entry of a relative list of lists, and skips the entry unless the answer is true.
+// imageID indexes the cache's objc header table (dyld-1285.19 DyldAPIs.cpp:2504 reads the same index in headeropt_rw).
+// Darling's libobjc keeps its own header_info and never sets the cache's loaded bit, so the answer is whether the mach
+// header that entry names is an image of the process now. A cache image the policy serves from disk loads at another
+// address, and one never loaded is not in the list: both are false.
+
+// Cache images are never unloaded, so a true answer is kept. A false answer is kept for the value of
+// infoArrayChangeTimestamp it was computed at, which dyld sets on every add and every removal
+// (dlclose, failed-load cleanup), so an unchanged stamp means an unchanged image list. Relaxed atomics are
+// enough, a lost update only costs another walk.
+static uint8_t sObjCImageSeenLoaded[65536/8];
+static uint64_t sObjCImageFalseAtStamp[65536];
+
+// Known issue, predates this function: _dyld_get_image_header reads dyld's image array without its lock, so a
+// concurrent dlopen that grows the array can be observed mid-update.
+bool _dyld_is_preoptimized_objc_image_loaded(uint16_t imageID)
 {
-	if ( gUseDyld3 )
-		return dyld3::_dyld_is_preoptimized_objc_image_loaded(imageIndex);
+    if ( gObjCHeaderTable == nullptr ) {
+        // The cache's objc_opt version is not one this code knows (or there is no cache): keep the old behaviour
+        // instead of answering false for every image.
+        if ( gUseDyld3 )
+            return dyld3::_dyld_is_preoptimized_objc_image_loaded(imageID);
 
-	DYLD_NO_LOCK_THIS_BLOCK;
-	typedef bool (*funcType)(uint16_t);
-	static funcType __ptrauth_dyld_function_ptr p = NULL;
+        DYLD_NO_LOCK_THIS_BLOCK;
+        typedef bool (*funcType)(uint16_t);
+        static funcType __ptrauth_dyld_function_ptr p = NULL;
 
-	if(p == NULL)
-		dyld_func_lookup_and_resign("__dyld_is_preoptimized_objc_image_loaded", &p);
-	return p(imageIndex);
+        if(p == NULL)
+            dyld_func_lookup_and_resign("__dyld_is_preoptimized_objc_image_loaded", &p);
+        return p(imageID);
+    }
+    size_t cacheLen = 0;
+    const void* cacheBase = _dyld_get_shared_cache_range(&cacheLen);
+    const void* cacheHeader = objcHeaderTableMachHeader(gObjCHeaderTable, imageID, cacheBase, cacheLen);
+    if ( cacheHeader == nullptr )
+        return false;
+    const uint8_t bit = (uint8_t)(1u << (imageID & 7));
+    if ( __atomic_load_n(&sObjCImageSeenLoaded[imageID >> 3], __ATOMIC_RELAXED) & bit )
+        return true;
+    // read before the walk: a change during it makes the next call see a different stamp
+    const dyld_all_image_infos* allInfo = _dyld_get_all_image_infos();
+    const uint64_t stamp = (allInfo != nullptr) ? (uint64_t)allInfo->infoArrayChangeTimestamp : 0;
+    if ( (stamp != 0) && (__atomic_load_n(&sObjCImageFalseAtStamp[imageID], __ATOMIC_RELAXED) == stamp) )
+        return false;
+    const uint32_t count = _dyld_image_count();
+    for ( uint32_t i = 0; i < count; ++i ) {
+        if ( _dyld_get_image_header(i) == cacheHeader ) {
+            __atomic_fetch_or(&sObjCImageSeenLoaded[imageID >> 3], bit, __ATOMIC_RELAXED);
+            return true;
+        }
+    }
+    __atomic_store_n(&sObjCImageFalseAtStamp[imageID], stamp, __ATOMIC_RELAXED);
+    return false;
 }
 
 uint32_t _dyld_objc_class_count()
