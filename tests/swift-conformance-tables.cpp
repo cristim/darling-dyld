@@ -58,16 +58,20 @@ static bool mapCache(const std::string& dir, Span& span, uint64_t& swiftOptsOffs
 	close(fd);
 	struct Piece { int fd; uint64_t at, size, fileOffset; };
 	std::vector<Piece> pieces;
+	std::vector<int> fds;
+	auto fail = [&]() { for ( int f : fds ) close(f); return false; };
 	uint64_t total = 0;
 	for ( auto& f : files ) {
 		int sfd = open(f.c_str(), O_RDONLY);
+		if ( sfd >= 0 )
+			fds.push_back(sfd);
 		std::vector<uint8_t> sh(0x1000);
 		if ( sfd < 0 || !readAt(sfd, sh.data(), sh.size(), 0) )
-			return false;
+			return fail();
 		const dyld_cache_header* sc = (const dyld_cache_header*)sh.data();
 		std::vector<dyld_cache_mapping_info> maps(sc->mappingCount);
 		if ( !readAt(sfd, maps.data(), maps.size() * sizeof(dyld_cache_mapping_info), sc->mappingOffset) )
-			return false;
+			return fail();
 		for ( auto& m : maps ) {
 			pieces.push_back({ sfd, m.address - start, m.size, m.fileOffset });
 			total = std::max(total, m.address - start + m.size);
@@ -75,15 +79,16 @@ static bool mapCache(const std::string& dir, Span& span, uint64_t& swiftOptsOffs
 	}
 	void* region = mmap(nullptr, total, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
 	if ( region == MAP_FAILED )
-		return false;
+		return fail();
 	span.base = (const uint8_t*)region;
 	for ( auto& p : pieces ) {
 		if ( mmap((uint8_t*)region + p.at, p.size, PROT_READ, MAP_PRIVATE | MAP_FIXED, p.fd, p.fileOffset) == MAP_FAILED ) {
 			perror("mmap");
-			return false;
+			return fail();
 		}
 		span.regions.push_back({ span.base + p.at, span.base + p.at + p.size });
 	}
+	fail(); // the mappings keep the files
 	return true;
 }
 
@@ -286,6 +291,19 @@ static void synthetic()
 	Synthetic cap(3, 0);
 	cap.typeTable()->capacity = 0x40000000;
 	run(cap, 3, { 0 }, nullptr, "arrays beyond the mapped region");
+	// check bytes mapped, targets array not: only counting the targets in the extent rejects it
+	Synthetic ext(3, 0);
+	{
+		HashTable* tt = ext.typeTable();
+		tt->capacity = 1500;
+		uint8_t* checkbytes = tt->tab + 8;
+		checkbytes[2] = (uint8_t)(((Synthetic::typeOff & 7) << 5) | 16);
+		uint32_t* targets = (uint32_t*)(checkbytes + 1500);
+		for ( int i = 0; i < 4; ++i )
+			targets[i] = ~0u;
+		targets[2] = (uint32_t)(Synthetic::entryOff - Synthetic::tableOff);
+	}
+	run(ext, 3, { 0 }, nullptr, "targets array beyond the mapped region");
 	Synthetic hdr(3, 0);
 	((OptimizationHeader*)(hdr.mem + Synthetic::optsOff))->typeTableOffset = 0x10000000;
 	run(hdr, 3, { 0 }, nullptr, "table header beyond the mapped region");
@@ -302,10 +320,10 @@ static void synthetic()
 	unm.typeTargets()[2] = 0x10000000;
 	run(unm, 3, { 0 }, nullptr, "entry beyond the mapped region");
 	// the foreign table: found by name content, a name outside the mapped region misses
-	auto foreign = [](Synthetic& s, const char* name, const void* want, const char* what) {
+	auto foreign = [](Synthetic& s, const std::string& name, const void* want, const char* what, uint64_t protoDelta = 0) {
 		auto inMapped = [&](const void* p, size_t n) { return s.inMapped(p, n); };
 		Tables t = decode(s.mem, Synthetic::optsOff, inMapped);
-		const void* got = findForeign(t, s.mem + Synthetic::protoOff, name, strlen(name), inMapped, [](uint32_t) { return true; });
+		const void* got = findForeign(t, s.mem + Synthetic::protoOff + protoDelta, name.data(), name.size(), inMapped, [](uint32_t) { return true; });
 		if ( got != want ) {
 			printf("FAIL synthetic foreign %s: got %p want %p\n", what, got, want);
 			++failures;
@@ -314,6 +332,9 @@ static void synthetic()
 	Synthetic f(3, 0);
 	foreign(f, "abc", f.mem + 0x800, "by name");
 	foreign(f, "abd", nullptr, "another name in the same slot");
+	foreign(f, "abc", nullptr, "another protocol in the same slot", 8);
+	// 35 bytes: the same check byte (35 & 0x1f == 3), the entry's 3 name bytes then zeros, so only the length differs
+	foreign(f, std::string("abc") + std::string(32, '\0'), nullptr, "a longer name with the entry's name as prefix");
 	Synthetic fu(3, 0);
 	((uint32_t*)(((HashTable*)(fu.mem + Synthetic::foreignOff))->tab + 8 + 4))[2] = 0x10000000;
 	foreign(fu, "abc", nullptr, "entry beyond the mapped region");
