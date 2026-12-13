@@ -1686,8 +1686,17 @@ void ImageLoaderMachO::makeTextSegmentWritable(const LinkContext& context, bool 
 }
 #endif
 
+#ifdef DARLING
+// Measurement only (DARLING_DYLD_POLICY_LOG): non-null while the split cache GOT override pass runs, counts every trie walk including re-export recursion.
+extern "C" uint64_t* gDarlingExportWalkCounter = nullptr;
+#endif
+
 const ImageLoader::Symbol* ImageLoaderMachO::findExportedSymbol(const char* name, bool searchReExports, const char* thisPath, const ImageLoader** foundIn, const ExportLookup* parent) const
 {
+#ifdef DARLING
+	if ( gDarlingExportWalkCounter != nullptr )
+		++*gDarlingExportWalkCounter;
+#endif
 	// Track this lookup's ancestry, not global/thread ownership. Include the
 	// symbol name because re-export trie entries may rename the requested symbol.
 	for (const ExportLookup* p = parent; p != nullptr; p = p->parent) {

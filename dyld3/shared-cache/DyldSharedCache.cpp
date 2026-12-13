@@ -1483,9 +1483,10 @@ bool DyldSharedCache::patchOverrideDone(uint32_t imageIndex) const
 }
 
 const char* DyldSharedCache::overridePatchGotSlots(uint32_t imageIndex, bool (^resolve)(const char* symbol, bool classExport, uint64_t* address),
-                                                    int (^clientAction)(uint32_t clientImageIndex), DataConstLogFunc logFunc, PatchOverrideStats* stats) const
+                                                    int (^clientAction)(uint32_t clientImageIndex), DataConstLogFunc logFunc, PatchOverrideStats* stats, uint64_t (*phaseClock)()) const
 {
     memset(stats, 0, sizeof(*stats));
+    const uint64_t tStart = (phaseClock != nullptr) ? phaseClock() : 0;
     if ( imageIndex >= kMaxPatchableImages )
         return kPatchErrImage;
     patchedCacheIs(this);
@@ -1515,9 +1516,13 @@ const char* DyldSharedCache::overridePatchGotSlots(uint32_t imageIndex, bool (^r
     ExportMemo memo;
     if ( !memo.allocate(p.exportsCount) )
         return kPatchErrMemo;
+    if ( p.exportsCount != 0 )
+        ++stats->memoAllocations;
     PatchWriter writer(maps, t.slide, logFunc);
     const dyld_cache_image_got_clients_v4& g = t.gotClients[imageIndex];
     const uint64_t gotExportCount = gotDone ? 0 : g.exportsCount;
+    const uint64_t tSetup = (phaseClock != nullptr) ? phaseClock() : 0;
+    stats->setupTicks = tSetup - tStart;
     for (uint64_t i = g.exportsStartIndex; i != (uint64_t)g.exportsStartIndex + gotExportCount; ++i) {
         const dyld_cache_got_client_export_v4& e = t.gotExports[i];
         ++stats->exports;
@@ -1540,6 +1545,8 @@ const char* DyldSharedCache::overridePatchGotSlots(uint32_t imageIndex, bool (^r
                 return error;
         }
     }
+    const uint64_t tGot = (phaseClock != nullptr) ? phaseClock() : 0;
+    stats->gotTicks = tGot - tSetup;
     // The clients' own data pointers to the exporter's symbols (a static allocator's malloc and free callbacks, say) are not in the
     // coalesced GOT. Only the clients the caller says are in the process are patched: the rest of the cache's data stays untouched
     // (each write copies a page), and the caller asks again for a client that is loaded later, before it runs.
@@ -1574,6 +1581,10 @@ const char* DyldSharedCache::overridePatchGotSlots(uint32_t imageIndex, bool (^r
                     return error;
             }
         }
+    }
+    if ( phaseClock != nullptr ) {
+        stats->plainTicks = phaseClock() - tGot;
+        stats->phasesMeasured = true;
     }
     if ( !writer.restore() )
         return kPatchErrRestore;

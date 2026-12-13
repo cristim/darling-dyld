@@ -69,6 +69,12 @@ Dir.mktmpdir('patch-info-v4-wiring-') do |dir|
                  void _Block_object_assign(void*, const void*, const int) {}
                  void _Block_object_dispose(const void*, const int) {} }
     static int failures = 0;
+    // the clock of the perf counters (1 tick = 1 ns here, every read advances time by 7) and the counter of trie walks that ImageLoaderMachO.cpp owns
+    static uint64_t fakeNow = 0;
+    uint64_t mach_absolute_time() { return fakeNow += 7; }
+    typedef struct { uint32_t numer, denom; } mach_timebase_info_data_t;
+    int mach_timebase_info(mach_timebase_info_data_t *i) { i->numer = 1; i->denom = 1; return 0; }
+    extern "C" uint64_t *gDarlingExportWalkCounter = nullptr;
     #define CHECK(cond) do { if (!(cond)) { printf("FAIL line %d: %s\\n", __LINE__, #cond); ++failures; } } while (0)
     struct DyldSharedCache;
     namespace dyld3 {
@@ -85,7 +91,7 @@ Dir.mktmpdir('patch-info-v4-wiring-') do |dir|
     struct mach_header { int cpusubtype; uint32_t cacheIndex = 0; };   // cacheIndex: where the cache lists the image, for the images that are in it
     // The cache: which images it has, whether it has version 4 patch info, and what overridePatchGotSlots does.
     struct DyldSharedCache {
-      struct PatchOverrideStats { uint64_t exports, slots, patched, unexplained, missingExports, missingSlots, plainSlots, plainPatched, plainUnexplained, plainMissing, plainClientsRunning; bool alreadyApplied; };
+      struct PatchOverrideStats { uint64_t exports, slots, patched, unexplained, missingExports, missingSlots, plainSlots, plainPatched, plainUnexplained, plainMissing, plainClientsRunning; bool alreadyApplied; uint64_t setupTicks, gotTicks, plainTicks, memoAllocations; bool phasesMeasured; };
       enum { kPlainClientIgnore = 0, kPlainClientPatch = 1, kPlainClientRunning = 2 };
       typedef void (*DataConstLogFunc)(const char*, ...);
       bool patchInfo = true;
@@ -98,12 +104,15 @@ Dir.mktmpdir('patch-info-v4-wiring-') do |dir|
       bool findMachHeaderImageIndex(const mach_header *mh, uint32_t &index) const { index = mh->cacheIndex; return true; }
       // Every image of the cache is a client of every exporter, with one plain location per symbol. Symbols the exporter has in its GOT: two the loaded
       // image defines and one it does not; index 4 has two unexplained slots, and index 5 only a refused plain location, per client to patch.
-      const char *overridePatchGotSlots(uint32_t index, bool (^resolve)(const char *symbol, bool classExport, uint64_t *address), int (^clientAction)(uint32_t), DataConstLogFunc logFunc, PatchOverrideStats *s) const {
+      const char *overridePatchGotSlots(uint32_t index, bool (^resolve)(const char *symbol, bool classExport, uint64_t *address), int (^clientAction)(uint32_t), DataConstLogFunc logFunc, PatchOverrideStats *s, uint64_t (*phaseClock)() = nullptr) const {
         calls.push_back(index); logOn.push_back(logFunc != nullptr); actionNull.push_back(clientAction == nullptr);
         memset(s, 0, sizeof *s);
         const bool wasApplied = applied.count(index) != 0;
+        // the phase clock is read at the start, after the setup, after the GOT loop and after the plain loop, as the real reader does
+        struct Phases { uint64_t (*c)(); PatchOverrideStats *s; uint64_t t0, t1; ~Phases() { if (c && t1) { const uint64_t t2 = c(); s->setupTicks = t1 - t0; s->gotTicks = t2 - t1; s->plainTicks = c() - t2; s->phasesMeasured = true; } } } phases = {phaseClock, s, phaseClock ? phaseClock() : 0, 0};
         if (wasApplied) { s->alreadyApplied = true; if (!clientAction) return nullptr; }
         else { if (index == 2 && error) return error; applied.insert(index); }
+        s->memoAllocations = 1; if (phaseClock) phases.t1 = phaseClock();
         uint64_t patchClients = 0;
         if (clientAction) for (uint32_t c = 0; c < images.size(); ++c) { const int a = clientAction(c); if (a == kPlainClientPatch) { ++patchClients; thunk[c] = 0xB007; }   // a plain location of a TLV descriptor: the stand-in's _tlv_bootstrap
            if (a == kPlainClientRunning && !wasApplied) ++s->plainClientsRunning; }
@@ -135,6 +144,7 @@ Dir.mktmpdir('patch-info-v4-wiring-') do |dir|
       void forEachReExportDependent(void (^callback)(const ImageLoader*, bool &stop)) const { bool stop = false; for (const ImageLoader *i : reExports) { callback(i, stop); if (stop) break; } }
       // the real lookup is ImageLoader::findExportedSymbolAddress (searchReExports, resolvers run for a GOT pointer)
       bool findExportedSymbolAddress(const LinkContext &, const char *name, const ImageLoader *requestor, int ordinal, bool runResolver, const ImageLoader **foundIn, uintptr_t *address) const {
+        if (gDarlingExportWalkCounter) ++*gDarlingExportWalkCounter;
         if (requestor != nullptr || ordinal != -1) return false;
         auto res = resolvers.find(name);
         if (res != resolvers.end()) {
@@ -159,7 +169,7 @@ Dir.mktmpdir('patch-info-v4-wiring-') do |dir|
       std::vector<ImageLoader*> sAllImages;
       std::vector<DiskOverrideOfCacheImage> sDiskOverridesOfCacheImages;
       std::vector<std::string> logged;
-      void log(const char *format, ...) { char buffer[512]; va_list a; va_start(a, format); vsnprintf(buffer, sizeof buffer, format, a); va_end(a); logged.push_back(buffer); }
+      void log(const char *format, ...) { char buffer[4096]; va_list a; va_start(a, format); vsnprintf(buffer, sizeof buffer, format, a); va_end(a); logged.push_back(buffer); }
       const char *mkstringf(const char *format, ...) { static char buffer[512]; va_list a; va_start(a, format); vsnprintf(buffer, sizeof buffer, format, a); va_end(a); return buffer; }
       void halt(const char *message) { throw std::runtime_error(message); }
       #{override_fn}
@@ -526,6 +536,33 @@ Dir.mktmpdir('patch-info-v4-wiring-') do |dir|
         CHECK(cache.byIndex[1].count("_only_in_owner") == 0);
         run({{"/usr/lib/system/libsystem_c.dylib", 2, true, false, A}}, false, false);
         CHECK(redirected() == 0);
+        gLogCachePolicy = false;
+      }
+
+      // --- the perf counters (DARLING_DYLD_POLICY_LOG): one line per pass with cumulative totals, none without the variable, no change to the bindings ---
+      std::map<std::string, uint64_t> offAddresses;
+      for (int on = 0; on != 2; ++on) {
+        reset(cache); sGotPerf = {}; sGotPerfLog = on != 0; gLogCachePolicy = on != 0;
+        sAllImages.push_back(image("/usr/lib/libz.1.dylib", true)); shadow("/usr/lib/system/libsystem_kernel.dylib", 1);
+        overrideSplitCacheGotSlots();
+        auto perfLines = [&]() { std::vector<std::string> v; for (const std::string &l : logged) if (l.find("split cache GOT override perf: ") != std::string::npos) v.push_back(l); return v; };
+        if (!on) { CHECK(perfLines().empty() && sGotPerf.passes == 0 && gDarlingExportWalkCounter == nullptr); offAddresses = cache.lastAddress; continue; }
+        CHECK(!offAddresses.empty() && cache.lastAddress == offAddresses);   // the same bindings with the counters on
+        std::vector<std::string> first = perfLines();
+        // the fake clock moves 7 per read and nothing else takes time: once the reads of each span (nested ones included) are subtracted every span is 0
+        CHECK(first.size() == 1 && first[0].find("pass_ns=0 ") != std::string::npos && first[0].find("setup_ns=0 got_ns=0 plain_ns=0 ") != std::string::npos && first[0].find("resolve_ns=0 ") != std::string::npos && first[0].find("call_ns=0 ") != std::string::npos);
+        CHECK(first[0].find("setup_calls=1 ") != std::string::npos && first[0].find("calls_done_immediate=0 ") != std::string::npos);
+        CHECK(first.size() == 1 && first[0].find("pass=1 ") != std::string::npos && first[0].find("calls=1 calls_done=0 ") != std::string::npos);
+        CHECK(first[0].find("resolve_calls=3 ") != std::string::npos && first[0].find("resolve_hits_first=2 ") != std::string::npos && first[0].find("resolve_misses=1 ") != std::string::npos);
+        CHECK(first[0].find("prelude_lookups=1 ") != std::string::npos && first[0].find("memo_vm_allocs=1 ") != std::string::npos && first[0].find("timer_ns_per_1000_reads=") != std::string::npos);
+        CHECK(gDarlingExportWalkCounter == nullptr && sGotPerf.trieWalks == 3);          // the pointer is only set during the pass
+        logged.clear(); shadow("/usr/lib/libSystem.B.dylib", 0);
+        overrideSplitCacheGotSlots();                                         // a done exporter re-entered for a new client that has no plain location: a no-op
+        std::vector<std::string> second = perfLines();
+        CHECK(second.size() == 1 && second[0].find("pass_ns=0 ") != std::string::npos && second[0].find("got_ns=0 plain_ns=0 ") != std::string::npos);
+        CHECK(second.size() == 1 && second[0].find("calls_done_immediate=1 setup_calls=2 calls_done_noop=0 ") != std::string::npos);
+        CHECK(second.size() == 1 && second[0].find("pass=2 ") != std::string::npos && second[0].find("calls=3 calls_done=1 ") != std::string::npos);   // cumulative
+        sGotPerfLog = false; logged.clear(); overrideSplitCacheGotSlots(); CHECK(perfLines().empty() && sGotPerf.passes == 2);
         gLogCachePolicy = false;
       }
 

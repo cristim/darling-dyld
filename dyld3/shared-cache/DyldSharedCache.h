@@ -487,6 +487,10 @@ public:
         uint64_t    plainSlots, plainPatched, plainUnexplained, plainMissing;
         uint64_t    plainClientsRunning;    // clients with plain locations of this exporter that the caller called running: left alone
         bool        alreadyApplied;
+        // measurement only: the table setup up to the export memo, the GOT loop and the plain loop, in the ticks of the clock the caller passes
+        // (0 without one); memoAllocations counts the vm_allocate calls of the export memo
+        uint64_t    setupTicks, gotTicks, plainTicks, memoAllocations;
+        bool        phasesMeasured;     // the call reached the end of the plain loop with a clock
     };
     // What overridePatchGotSlots does with the plain locations of one client image of the exporter (its index in the cache's image table).
     enum { kPlainClientIgnore = 0, kPlainClientPatch = 1, kPlainClientRunning = 2 };
@@ -519,7 +523,8 @@ public:
     // True once the GOT of this exporter has been overridden: a new call needs a clientAction only for the clients that appeared since.
     bool patchOverrideDone(uint32_t imageIndex) const;
     const char* overridePatchGotSlots(uint32_t imageIndex, bool (^resolve)(const char* symbol, bool classExport, uint64_t* address),
-                                      int (^clientAction)(uint32_t clientImageIndex), DataConstLogFunc logFunc, PatchOverrideStats* stats) const;
+                                      int (^clientAction)(uint32_t clientImageIndex), DataConstLogFunc logFunc, PatchOverrideStats* stats,
+                                      uint64_t (*phaseClock)() = nullptr) const;
 #endif
 
 #if !(BUILDING_LIBDYLD || BUILDING_DYLD)

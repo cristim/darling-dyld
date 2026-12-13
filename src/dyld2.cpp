@@ -1807,6 +1807,33 @@ static struct { uint64_t patched, missing, unexplained, plainPatched, plainMissi
 // patched later).
 static std::vector<bool> sCacheImagesSeen;
 
+// Measurement only, under DARLING_DYLD_POLICY_LOG (sGotPerfLog): where the time of the passes goes. Off, each site is one branch on
+// sGotPerfLog. A span is the sum of its intervals and their count, so the cost of the two clock reads of each can be subtracted.
+struct GotPerfSpan { uint64_t ticks, reads; };
+static struct GotPerf {
+	uint64_t passes, earlyPasses, lastPassTicks, lastPassTotal, calls, callsDone, callsDoneNoop, memoAllocations, preludeLookups;
+	uint64_t resolveCalls, resolveCallsOnDone, hitsFirst, hitsSibling, hitsClass, refused, classLate, misses;
+	uint64_t siblingCalls, siblingUmbrellaVisits, siblingDepWalks, siblingLookups, classCalls, classStandInVisits, classLookups;
+	uint64_t trieWalks, timerReads, calibTicks, setupCalls, callsDoneImmediate;
+	GotPerfSpan pass, prelude, call, setup, got, plain, resolve;
+} sGotPerf;
+static bool sGotPerfLog = false;
+extern "C" uint64_t* gDarlingExportWalkCounter;
+static uint64_t gotPerfNow() { ++sGotPerf.timerReads; return mach_absolute_time(); }
+// the clock reads of the phase clock the DSC reader calls, by order: [start, setup end, GOT end, plain end]
+static uint64_t sGotPerfPhaseReads[4];
+static unsigned sGotPerfPhaseCount;
+static uint64_t gotPerfPhaseNow() { const uint64_t t = gotPerfNow(); sGotPerfPhaseReads[sGotPerfPhaseCount++ & 3] = sGotPerf.timerReads; return t; }
+// A span from the read that gave t0 (timerReads was c0 right after it) to a read taken now; every read inside it, nested spans' included, is subtracted
+static void gotPerfAdd(GotPerfSpan& span, uint64_t t0, uint64_t c0) { const uint64_t t1 = gotPerfNow(); span.ticks += t1 - t0; span.reads += sGotPerf.timerReads - c0; }
+static mach_timebase_info_data_t sGotPerfTimebase;
+// ns of a span without the reads: each interval holds about one read, of the cost the first pass measured
+static uint64_t gotPerfNs(const GotPerfSpan& span)
+{
+	const uint64_t overhead = span.reads * sGotPerf.calibTicks / 1001;
+	return ((span.ticks > overhead) ? (span.ticks - overhead) : 0) * sGotPerfTimebase.numer / sGotPerfTimebase.denom;
+}
+
 // An export can sit in another library of the libSystem family on Darling than in the cache: Apple's libsystem_malloc
 // exports reallocf, Darling's is in libsystem_c. The stand-in's clients reach both through the umbrella that re-exports
 // them, so look in the other re-exports of every loaded disk image that re-exports the stand-in. Otherwise the cache keeps
@@ -1815,11 +1842,17 @@ static std::vector<bool> sCacheImagesSeen;
 // stand-in's dependencies would let a symbol that Darling's libz lacks resolve to any libSystem function of that name.
 static bool findInReExportSiblings(const ImageLoader* standIn, const char* symbol, const ImageLoader** foundIn, uintptr_t* address)
 {
+	if ( sGotPerfLog )
+		++sGotPerf.siblingCalls;
 	for (const ImageLoader* umbrella : sAllImages) {
+		if ( sGotPerfLog )
+			++sGotPerf.siblingUmbrellaVisits;
 		if ( umbrella->inSharedCache() )
 			continue;
 		__block bool reExportsStandIn = false;
 		__block std::vector<const ImageLoader*> siblings;
+		if ( sGotPerfLog )
+			++sGotPerf.siblingDepWalks;
 		umbrella->forEachReExportDependent(^(const ImageLoader* dependent, bool&) {
 			if ( dependent == standIn )
 				reExportsStandIn = true;
@@ -1829,6 +1862,8 @@ static bool findInReExportSiblings(const ImageLoader* standIn, const char* symbo
 		if ( !reExportsStandIn )
 			continue;
 		for (const ImageLoader* sibling : siblings) {
+			if ( !sibling->inSharedCache() && sGotPerfLog )
+				++sGotPerf.siblingLookups;
 			if ( !sibling->inSharedCache() && sibling->findExportedSymbolAddress(gLinkContext, symbol, nullptr, -1, true, foundIn, address) )
 				return true;
 		}
@@ -1851,14 +1886,20 @@ static bool findClassInOtherStandIns(const ImageLoader* standIn, const char* sym
 	const ImageLoader* plainDefiner = nullptr;
 	uintptr_t plainAddress = 0;
 	const ImageLoader* winner = nullptr;
+	if ( sGotPerfLog )
+		++sGotPerf.classCalls;
 	for (const ImageLoader* other : sAllImages) {
 		if ( other == standIn )
 			continue;
+		if ( sGotPerfLog )
+			sGotPerf.classStandInVisits += sDiskOverridesOfCacheImages.size();
 		bool isStandIn = false;
 		for (const DiskOverrideOfCacheImage& record : sDiskOverridesOfCacheImages)
 			isStandIn |= (record.image == other);
 		const ImageLoader* definer;
 		uintptr_t definerAddress;
+		if ( isStandIn && sGotPerfLog )
+			++sGotPerf.classLookups;
 		if ( !isStandIn || !other->findExportedSymbolAddress(gLinkContext, symbol, nullptr, -1, true, &definer, &definerAddress) )
 			continue;
 		if ( !dyld3::darling::cpusubtypeIsArm64e(definer->machHeader()->cpusubtype) ) {
@@ -1912,13 +1953,36 @@ static bool findClassInOtherStandIns(const ImageLoader* standIn, const char* sym
 static void overrideSplitCacheGotSlots()
 {
 	const DyldSharedCache* cache = sSharedCacheLoadInfo.loadAddress;
-	if ( (cache == nullptr) || !cache->hasPatchInfoV4() || gLinkContext.linkingMainExecutable )
+	if ( (cache == nullptr) || !cache->hasPatchInfoV4() || gLinkContext.linkingMainExecutable ) {
+		if ( sGotPerfLog )
+			++sGotPerf.earlyPasses;
 		return;
+	}
 	bool cacheImageLoaded = false;
 	for (const ImageLoader* image : sAllImages)
 		cacheImageLoaded |= image->inSharedCache();
-	if ( !cacheImageLoaded )
+	if ( !cacheImageLoaded ) {
+		if ( sGotPerfLog )
+			++sGotPerf.earlyPasses;
 		return;
+	}
+	const bool perf = sGotPerfLog;
+	uint64_t tPass = 0, tPrelude = 0, cPass = 0, cPrelude = 0;
+	if ( perf ) {
+		if ( sGotPerf.passes == 0 ) {
+			// the cost of one clock read: 1000 back to back, once (it may be a real syscall on Darling)
+			mach_timebase_info(&sGotPerfTimebase);
+			const uint64_t a = mach_absolute_time();
+			for (int i = 0; i != 1000; ++i)
+				(void)mach_absolute_time();
+			sGotPerf.calibTicks = mach_absolute_time() - a;		// 1001 gaps between 1002 reads
+
+		}
+		++sGotPerf.passes;
+		gDarlingExportWalkCounter = &sGotPerf.trieWalks;
+		tPass = tPrelude = gotPerfNow();
+		cPass = cPrelude = sGotPerf.timerReads;
+	}
 	const bool verbose = gLinkContext.verboseMapping;
 	uint64_t exporters = 0, newUnexplained = 0, plainWork = 0;
 	// what to do with the plain locations of each cache image of the process: patch the new ones, leave the ones seen before
@@ -1926,6 +1990,8 @@ static void overrideSplitCacheGotSlots()
 	bool anyNewClient = false;
 	for (const ImageLoader* image : sAllImages) {
 		uint32_t index;
+		if ( perf && image->inSharedCache() )
+			++sGotPerf.preludeLookups;
 		if ( !image->inSharedCache() || !cache->findMachHeaderImageIndex(image->machHeader(), index) )
 			continue;
 		if ( clientActions.size() <= index )
@@ -1934,6 +2000,8 @@ static void overrideSplitCacheGotSlots()
 		clientActions[index] = seen ? DyldSharedCache::kPlainClientRunning : DyldSharedCache::kPlainClientPatch;
 		anyNewClient |= !seen;
 	}
+	if ( perf )
+		gotPerfAdd(sGotPerf.prelude, tPrelude, cPrelude);
 	const uint8_t* actions = clientActions.data();
 	const size_t actionCount = clientActions.size();
 	int (^clientAction)(uint32_t) = ^(uint32_t client) { return (client < actionCount) ? (int)actions[client] : (int)DyldSharedCache::kPlainClientIgnore; };
@@ -1948,19 +2016,30 @@ static void overrideSplitCacheGotSlots()
 		// a real cache leaves thousands of symbols to the cache (an empty libswiftCore stand-in: 3843): one line per exporter, not per symbol
 		struct { uint64_t count; const char* first[3]; } initialUndefined = { 0, { nullptr, nullptr, nullptr } };	// names point into the cache's string table, which stays mapped
 		__block decltype(initialUndefined) undefined = initialUndefined;
-		const char* error = cache->overridePatchGotSlots(record.cacheImageIndex, ^(const char* symbol, bool classExport, uint64_t* address) {
+		bool (^resolveExport)(const char*, bool, uint64_t*) = ^(const char* symbol, bool classExport, uint64_t* address) {
 			const ImageLoader* foundIn;
 			uintptr_t found;
-			bool resolved = image->findExportedSymbolAddress(gLinkContext, symbol, nullptr, -1, true, &foundIn, &found) || findInReExportSiblings(image, symbol, &foundIn, &found);
+			if ( perf ) {
+				++sGotPerf.resolveCalls;
+				sGotPerf.resolveCallsOnDone += done;
+			}
+			const bool first = image->findExportedSymbolAddress(gLinkContext, symbol, nullptr, -1, true, &foundIn, &found);
+			bool viaClass = false, late = false;
+			bool resolved = first || findInReExportSiblings(image, symbol, &foundIn, &found);
 			if ( !resolved && classExport && ((strncmp(symbol, "_OBJC_CLASS_$_", 14) == 0) || (strncmp(symbol, "_OBJC_METACLASS_$_", 18) == 0)) ) {
 				// Only until objc has registered: later the target class may be realized already, and a cache image's uses must not move under it
 				if ( findClassInOtherStandIns(image, symbol, &foundIn, &found) ) {
 					if ( sNotifyObjCMapped == nullptr ) {
-						resolved = true;
+						resolved = viaClass = true;
 						if ( gLogCachePolicy )
 							dyld::log("dyld: objc class %s of %s is defined by %s, not by its stand-in\n", symbol, installPath, foundIn->getPath());
 					}
-					else if ( !sClassRedirectLateReported ) {
+					else {
+						late = true;
+						if ( perf )
+							++sGotPerf.classLate;
+					}
+					if ( late && !sClassRedirectLateReported ) {
 						sClassRedirectLateReported = true;
 						dyld::log("dyld: objc class %s of %s keeps the cache's class: another stand-in defines it, but the objc runtime is registered, and a class is only redirected during the launch pass\n", symbol, installPath);
 					}
@@ -1970,10 +2049,14 @@ static void overrideSplitCacheGotSlots()
 				const bool foundInIsArm64e = dyld3::darling::cpusubtypeIsArm64e(foundIn->machHeader()->cpusubtype);
 				// an arm64e runtime never realizes the classes of a plain image, so cache code would get an unsigned class pointer
 				if ( !gObjCPtrauthDisabled && classExport && !foundInIsArm64e ) {
+					if ( perf )
+						++sGotPerf.refused;
 					if ( verbose || gLogCachePolicy )
 						dyld::log("dyld: split cache GOT override: %s of %s is a class export of a non-arm64e image, the cache's pointer stays\n", symbol, foundIn->getPath());
 					return false;
 				}
+				if ( perf )
+					++(first ? sGotPerf.hitsFirst : viaClass ? sGotPerf.hitsClass : sGotPerf.hitsSibling);
 				// the importer is a cache image, which is arm64e; a callback-taking export of a plain image gets a thunk. found is
 				// the exporter's own definition, so unlike a resolved bind it can never be an interposer's address
 				*address = dyld3::darling::adaptedTarget(symbol, found, foundInIsArm64e);
@@ -1981,13 +2064,45 @@ static void overrideSplitCacheGotSlots()
 					dyld::log("dyld: patched %s %s -> %s\n", installPath, symbol, foundIn->getPath());
 				return true;
 			}
+			if ( perf && !late )
+				++sGotPerf.misses;
 			if ( undefined.count < 3 )
 				undefined.first[undefined.count] = symbol;
 			++undefined.count;
 			if ( verbose )
 				dyld::log("dyld: split cache GOT override: neither %s nor a library re-exported with it defines %s, the cache's own definition stays\n", installPath, symbol);
 			return false;
-		}, (done && !anyNewClient) ? (int (^)(uint32_t))nullptr : clientAction, (verbose || gLogCachePolicy) ? &dyld::log : nullptr, &stats);
+		};
+		// one clock pair around the whole block (the first lookup, resolvers, adaptedTarget and the verbose logging included)
+		bool (^resolve)(const char*, bool, uint64_t*) = resolveExport;
+		if ( perf )
+			resolve = ^(const char* symbol, bool classExport, uint64_t* address) {
+				const uint64_t t0 = gotPerfNow(), c0 = sGotPerf.timerReads;
+				const bool result = resolveExport(symbol, classExport, address);
+				gotPerfAdd(sGotPerf.resolve, t0, c0);
+				return result;
+			};
+		const uint64_t tCall = perf ? gotPerfNow() : 0, cCall = sGotPerf.timerReads;
+		sGotPerfPhaseCount = 0;
+		const char* error = cache->overridePatchGotSlots(record.cacheImageIndex, resolve, (done && !anyNewClient) ? (int (^)(uint32_t))nullptr : clientAction,
+														 (verbose || gLogCachePolicy) ? &dyld::log : nullptr, &stats, perf ? &gotPerfPhaseNow : nullptr);
+		if ( perf ) {
+			gotPerfAdd(sGotPerf.call, tCall, cCall);
+			++sGotPerf.calls;
+			sGotPerf.callsDone += done;
+			sGotPerf.memoAllocations += stats.memoAllocations;
+			if ( stats.phasesMeasured ) {
+				// a done call that returned at once (no new client) never gets here; the no-op ones are those that examined no plain slot
+				sGotPerf.callsDoneNoop += (done && (stats.plainSlots == 0));
+				++sGotPerf.setupCalls;
+				const uint64_t* r = sGotPerfPhaseReads;
+				sGotPerf.setup.ticks += stats.setupTicks; sGotPerf.setup.reads += r[1] - r[0];
+				sGotPerf.got.ticks += stats.gotTicks; sGotPerf.got.reads += r[2] - r[1];
+				sGotPerf.plain.ticks += stats.plainTicks; sGotPerf.plain.reads += r[3] - r[2];
+			}
+			else
+				sGotPerf.callsDoneImmediate += done;
+		}
 		if ( error != nullptr )
 			halt(mkstringf("split cache GOT override of '%s': %s\n", installPath, error));
 		sSplitCachePatchTotals.plainPatched += stats.plainPatched;
@@ -2021,6 +2136,32 @@ static void overrideSplitCacheGotSlots()
 		if ( sCacheImagesSeen.size() <= index )
 			sCacheImagesSeen.resize(index + 1, false);
 		sCacheImagesSeen[index] = true;
+	}
+	if ( perf ) {
+		gDarlingExportWalkCounter = nullptr;
+		gotPerfAdd(sGotPerf.pass, tPass, cPass);
+		sGotPerf.lastPassTicks = sGotPerf.pass.ticks - sGotPerf.lastPassTotal;
+		sGotPerf.lastPassTotal = sGotPerf.pass.ticks;
+		const GotPerf& g = sGotPerf;
+		const uint64_t passNs = gotPerfNs(g.pass), preludeNs = gotPerfNs(g.prelude), callNs = gotPerfNs(g.call);
+		const uint64_t setupNs = gotPerfNs(g.setup), gotNs = gotPerfNs(g.got), plainNs = gotPerfNs(g.plain);
+		const uint64_t loopNs = (passNs > preludeNs + callNs) ? (passNs - preludeNs - callNs) : 0;
+		const uint64_t restNs = (callNs > setupNs + gotNs + plainNs) ? (callNs - setupNs - gotNs - plainNs) : 0;
+		const uint64_t div = (passNs != 0) ? passNs : 1;
+#define P(x) (unsigned long long)(x)
+		dyld::log("dyld: split cache GOT override perf: pass=%llu early_return_passes=%llu last_pass_ns=%llu pass_ns=%llu prelude_ns=%llu prelude_lookups=%llu loop_ns=%llu "
+				  "calls=%llu calls_done=%llu calls_done_immediate=%llu setup_calls=%llu calls_done_noop=%llu call_ns=%llu setup_ns=%llu got_ns=%llu plain_ns=%llu rest_ns=%llu memo_vm_allocs=%llu "
+				  "resolve_ns=%llu resolve_calls=%llu resolve_calls_on_done=%llu resolve_hits_first=%llu resolve_hits_sibling=%llu resolve_hits_class=%llu "
+				  "resolve_refused=%llu class_found_late=%llu resolve_misses=%llu sibling_calls=%llu sibling_umbrella_visits=%llu sibling_dep_walks=%llu sibling_lookups=%llu "
+				  "class_calls=%llu class_standin_visits=%llu class_lookups=%llu trie_walks=%llu timer_reads=%llu timer_ns_per_1000_reads=%llu "
+				  "share_pct: prelude=%llu setup=%llu got=%llu plain=%llu loop=%llu (cumulative totals; got_ns and plain_ns include resolve_ns, rest_ns is call_ns minus the three phases)\n",
+				  P(g.passes), P(g.earlyPasses), P(g.lastPassTicks * sGotPerfTimebase.numer / sGotPerfTimebase.denom), P(passNs), P(preludeNs), P(g.preludeLookups), P(loopNs),
+				  P(g.calls), P(g.callsDone), P(g.callsDoneImmediate), P(g.setupCalls), P(g.callsDoneNoop), P(callNs), P(setupNs), P(gotNs), P(plainNs), P(restNs), P(g.memoAllocations),
+				  P(gotPerfNs(g.resolve)), P(g.resolveCalls), P(g.resolveCallsOnDone), P(g.hitsFirst), P(g.hitsSibling), P(g.hitsClass),
+				  P(g.refused), P(g.classLate), P(g.misses), P(g.siblingCalls), P(g.siblingUmbrellaVisits), P(g.siblingDepWalks), P(g.siblingLookups),
+				  P(g.classCalls), P(g.classStandInVisits), P(g.classLookups), P(g.trieWalks), P(g.timerReads), P(g.calibTicks * sGotPerfTimebase.numer / sGotPerfTimebase.denom),
+				  P(preludeNs * 100 / div), P(setupNs * 100 / div), P(gotNs * 100 / div), P(plainNs * 100 / div), P(loopNs * 100 / div));
+#undef P
 	}
 	// one line per pass: with the verbose mapping option, and without it only for an anomaly (an encoding or an export kind
 	// that was refused). Missing symbols are normal (Darling lacks some of the exports), so they are only in the verbose line.
@@ -2886,7 +3027,12 @@ static void processDarlingLogVariable(const char* keyEqualsValue)
 		return;
 	const size_t keyLen = equals - keyEqualsValue;
 	if ( (keyLen == strlen("DARLING_DYLD_POLICY_LOG")) && (strncmp(keyEqualsValue, "DARLING_DYLD_POLICY_LOG", keyLen) == 0) )
+	{
 		gLogCachePolicy = true;
+#ifdef DARLING
+		sGotPerfLog = true;
+#endif
+	}
 	else if ( (keyLen == strlen("DARLING_DYLD_OBJC_LOG")) && (strncmp(keyEqualsValue, "DARLING_DYLD_OBJC_LOG", keyLen) == 0) )
 		gLogObjCNotifications = true;
 }
