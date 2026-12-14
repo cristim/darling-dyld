@@ -46,6 +46,7 @@
 #include "Array.h"
 #ifdef DARLING
 #include "DarlingArm64eAdapters.h"
+#include "DarlingTiming.h"
 #endif
 #ifdef DARLING
 #include "DarlingCollectMissing.h"
@@ -1153,6 +1154,8 @@ void ImageLoaderMachOCompressed::doBindJustLazies(const LinkContext& context, Dy
 void ImageLoaderMachOCompressed::doApplyFixups(const LinkContext& context, const dyld_chained_fixups_header* fixupsHeader,
 											   DyldSharedCache::DataConstLazyScopedWriter& patcher)
 {
+	DarlingScopedTick fixupsTick(&gDarlingTiming.fixups, fixupsHeader->imports_count);
+	if ( gDarlingTimingOn && (fixupsHeader->imports_count > 128) ) { ++gDarlingTiming.fixupsAlloc.calls; gDarlingTiming.fixupsAlloc.items += fixupsHeader->imports_count * sizeof(void*); }
 	const dyld3::MachOLoaded* ml = (dyld3::MachOLoaded*)machHeader();
 	const dyld_chained_starts_in_image* starts = (dyld_chained_starts_in_image*)((uint8_t*)fixupsHeader + fixupsHeader->starts_offset);
 

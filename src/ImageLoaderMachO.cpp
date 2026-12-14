@@ -67,6 +67,7 @@ extern "C" void __simple_kprintf(const char* format, ...);
 #include "dyld2.h"
 #if defined(__aarch64__) || defined(__arm64__)
 #include "DarlingTSDIslands.h"
+#include "DarlingTiming.h"
 #include "DarlingArm64eAdapters.h"
 extern "C" unsigned long sys_thread_get_native_tsd_slot_offset(void);
 #endif
@@ -2785,9 +2786,11 @@ void ImageLoaderMachO::mapSegments(int fd, uint64_t offsetInFat, uint64_t lenInF
 #if defined(__aarch64__) || defined(__arm64__)
 			if ( (protection & PROT_EXEC) && loadAddress != MAP_FAILED && size > 0 ) {
 				if (mprotect(loadAddress, size, PROT_READ | PROT_WRITE) == 0) {
+					DarlingScopedTick tsdTick(&gDarlingTiming.tsd, size);
 					size_t rewritten;
 					const bool complete = dyld3::darling_tsd::rewriteDiskTSDReads((uint32_t*)loadAddress, size / sizeof(uint32_t),
 					                                                              sys_thread_get_native_tsd_slot_offset(), &rewritten);
+					if ( gDarlingTimingOn ) { gDarlingTiming.tsdHits.items += rewritten; ++gDarlingTiming.tsdHits.calls; }
 					if (mprotect(loadAddress, size, protection) != 0) {
 						dyld::throwf("mprotect() failed to restore execute permission: %s", strerror(errno));
 					}

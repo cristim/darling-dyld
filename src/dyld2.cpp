@@ -33,6 +33,7 @@
 #include <libproc.h>
 #include <sys/param.h>
 #include <mach/mach_time.h> // mach_absolute_time()
+#include "DarlingTiming.h"
 #include <mach/mach_init.h>
 #include <mach/mach_traps.h>
 #include <sys/types.h>
@@ -335,6 +336,8 @@ bool								gLogAPIs = false;
 bool								gLogObjCNotifications = false;
 bool								gObjCPtrauthDisabled = false;
 bool								gLogCachePolicy = false;
+bool								gDarlingTimingOn = false;
+DarlingTimingState					gDarlingTiming;
 bool								gObjCRuntimeIsSharedCache = false;
 #if SUPPORT_ACCELERATE_TABLES
 bool								gLogAppAPIs = false;
@@ -1898,7 +1901,30 @@ static bool findClassInOtherStandIns(const ImageLoader* standIn, const char* sym
 // the launch pass patches the ones loaded, and a pass at the end of a dlopen's link() patches the ones that dlopen loaded, before
 // they run. An image that an earlier pass has seen may have run, so when a stand-in appears later its plain locations stay as they
 // are, and the count of such images is logged under DYLD_PRINT_CACHE_POLICY.
+static void darlingTimingReport(const char* when)
+{
+	if ( !gDarlingTimingOn )
+		return;
+	mach_timebase_info_data_t tb;
+	mach_timebase_info(&tb);
+	auto ms = [&](const DarlingTimingCounter& c) { return (double)c.ticks * tb.numer / tb.denom / 1e6; };
+	const DarlingTimingState& s = gDarlingTiming;
+	dyld::log("dyld-timing[%s] images=%lu tsd=%.1fms/%llu segs/%lluMB hits=%llu | override=%.1fms/%llu passes/%llu records resolve=%.1fms/%llu lookups/%llu failed | fixups=%.1fms/%llu images/%llu imports, big(>128)=%llu allocs\n",
+		when, (unsigned long)sAllImages.size(), ms(s.tsd), (unsigned long long)s.tsd.calls, (unsigned long long)(s.tsd.items >> 20), (unsigned long long)s.tsdHits.items,
+		ms(s.override_), (unsigned long long)s.override_.calls, (unsigned long long)s.override_.items, ms(s.resolve), (unsigned long long)s.resolve.calls, (unsigned long long)s.resolve.items,
+		ms(s.fixups), (unsigned long long)s.fixups.calls, (unsigned long long)s.fixups.items, (unsigned long long)s.fixupsAlloc.calls);
+}
+
+static void overrideSplitCacheGotSlotsImpl();
 static void overrideSplitCacheGotSlots()
+{
+	DarlingScopedTick tick(&gDarlingTiming.override_);
+	overrideSplitCacheGotSlotsImpl();
+	if ( gDarlingTimingOn && !gLinkContext.linkingMainExecutable )
+		darlingTimingReport("dlopen");
+}
+
+static void overrideSplitCacheGotSlotsImpl()
 {
 	const DyldSharedCache* cache = sSharedCacheLoadInfo.loadAddress;
 	if ( (cache == nullptr) || !cache->hasPatchInfoV4() || gLinkContext.linkingMainExecutable )
@@ -1949,7 +1975,9 @@ static void overrideSplitCacheGotSlots()
 		// a real cache leaves thousands of symbols to the cache (an empty libswiftCore stand-in: 3843): one line per exporter, not per symbol
 		struct { uint64_t count; const char* first[3]; } initialUndefined = { 0, { nullptr, nullptr, nullptr } };	// names point into the cache's string table, which stays mapped
 		__block decltype(initialUndefined) undefined = initialUndefined;
+		++gDarlingTiming.override_.items;
 		const char* error = cache->overridePatchGotSlots(record.cacheImageIndex, ^(const char* symbol, bool classExport, uint64_t* address) {
+			DarlingScopedTick resolveTick(&gDarlingTiming.resolve);
 			const ImageLoader* foundIn;
 			uintptr_t found;
 			bool resolved = image->findExportedSymbolAddress(gLinkContext, symbol, nullptr, -1, true, &foundIn, &found) || findInReExportSiblings(image, symbol, &foundIn, &found);
@@ -1982,6 +2010,7 @@ static void overrideSplitCacheGotSlots()
 					dyld::log("dyld: patched %s %s -> %s\n", installPath, symbol, foundIn->getPath());
 				return true;
 			}
+			++gDarlingTiming.resolve.items;
 			if ( undefined.count < 3 )
 				undefined.first[undefined.count] = symbol;
 			++undefined.count;
@@ -2864,6 +2893,8 @@ static void processDarlingLogVariable(const char* keyEqualsValue)
 	const size_t keyLen = equals - keyEqualsValue;
 	if ( (keyLen == strlen("DARLING_DYLD_POLICY_LOG")) && (strncmp(keyEqualsValue, "DARLING_DYLD_POLICY_LOG", keyLen) == 0) )
 		gLogCachePolicy = true;
+	else if ( (keyLen == strlen("DARLING_DYLD_TIMING")) && (strncmp(keyEqualsValue, "DARLING_DYLD_TIMING", keyLen) == 0) )
+		gDarlingTimingOn = true;
 	else if ( (keyLen == strlen("DARLING_DYLD_OBJC_LOG")) && (strncmp(keyEqualsValue, "DARLING_DYLD_OBJC_LOG", keyLen) == 0) )
 		gLogObjCNotifications = true;
 }
@@ -8039,6 +8070,7 @@ reloadAllImages:
 		overrideSplitCacheGotSlots();
 #endif
 
+		darlingTimingReport("launch");
 		sMainExecutable->recursiveMakeDataReadOnly(gLinkContext);
 
 		CRSetCrashLogMessage("dyld: launch, running initializers");
