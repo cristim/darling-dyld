@@ -34,6 +34,9 @@
 #include <sys/param.h>
 #include <mach/mach_time.h> // mach_absolute_time()
 #include "DarlingTiming.h"
+// Global, not in namespace dyld: DarlingTiming.h declares them for ImageLoader*.cpp too.
+bool gDarlingTimingOn = false;
+DarlingTimingState gDarlingTiming;
 #include <mach/mach_init.h>
 #include <mach/mach_traps.h>
 #include <sys/types.h>
@@ -336,8 +339,6 @@ bool								gLogAPIs = false;
 bool								gLogObjCNotifications = false;
 bool								gObjCPtrauthDisabled = false;
 bool								gLogCachePolicy = false;
-bool								gDarlingTimingOn = false;
-DarlingTimingState					gDarlingTiming;
 bool								gObjCRuntimeIsSharedCache = false;
 #if SUPPORT_ACCELERATE_TABLES
 bool								gLogAppAPIs = false;

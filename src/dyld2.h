@@ -69,7 +69,6 @@ namespace dyld {
 	extern bool								gLogObjCNotifications;
 	extern bool								gObjCPtrauthDisabled;
 	extern bool								gLogCachePolicy;
-	extern bool								gDarlingTimingOn;
 	extern bool								gObjCRuntimeIsSharedCache;	// latched by _dyld_objc_register_callbacks
 #if SUPPORT_ACCELERATE_TABLES
 	extern bool								gLogAppAPIs;
