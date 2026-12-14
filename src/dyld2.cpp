@@ -1908,12 +1908,13 @@ static void darlingTimingReport(const char* when)
 		return;
 	mach_timebase_info_data_t tb;
 	mach_timebase_info(&tb);
-	auto ms = [&](const DarlingTimingCounter& c) { return (double)c.ticks * tb.numer / tb.denom / 1e6; };
+	// dyld::log has no %f: report integer microseconds
+	auto us = [&](const DarlingTimingCounter& c) { return (unsigned long long)(c.ticks * tb.numer / tb.denom / 1000); };
 	const DarlingTimingState& s = gDarlingTiming;
-	dyld::log("dyld-timing[%s] images=%lu tsd=%.1fms/%llu segs/%lluMB hits=%llu | override=%.1fms/%llu passes/%llu records resolve=%.1fms/%llu lookups/%llu failed | fixups=%.1fms/%llu images/%llu imports, big(>128)=%llu allocs\n",
-		when, (unsigned long)sAllImages.size(), ms(s.tsd), (unsigned long long)s.tsd.calls, (unsigned long long)(s.tsd.items >> 20), (unsigned long long)s.tsdHits.items,
-		ms(s.override_), (unsigned long long)s.override_.calls, (unsigned long long)s.override_.items, ms(s.resolve), (unsigned long long)s.resolve.calls, (unsigned long long)s.resolve.items,
-		ms(s.fixups), (unsigned long long)s.fixups.calls, (unsigned long long)s.fixups.items, (unsigned long long)s.fixupsAlloc.calls);
+	dyld::log("dyld-timing[%s] images=%lu tsd_us=%llu segs=%llu MB=%llu hits=%llu | override_us=%llu passes=%llu records=%llu | resolve_us=%llu lookups=%llu failed=%llu | fixups_us=%llu images=%llu imports=%llu big=%llu\n",
+		when, (unsigned long)sAllImages.size(), us(s.tsd), (unsigned long long)s.tsd.calls, (unsigned long long)(s.tsd.items >> 20), (unsigned long long)s.tsdHits.items,
+		us(s.override_), (unsigned long long)s.override_.calls, (unsigned long long)s.override_.items, us(s.resolve), (unsigned long long)s.resolve.calls, (unsigned long long)s.resolve.items,
+		us(s.fixups), (unsigned long long)s.fixups.calls, (unsigned long long)s.fixups.items, (unsigned long long)s.fixupsAlloc.calls);
 }
 
 static void overrideSplitCacheGotSlotsImpl();
