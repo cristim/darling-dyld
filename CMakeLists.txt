@@ -148,7 +148,7 @@ if (BUILD_TARGET_32BIT)
 endif (BUILD_TARGET_32BIT)
 
 if (BUILD_TARGET_64BIT)
-	target_link_libraries(system_loader libc_static64 compiler_rt_static64 platform_static64 system_kernel_static64)
+	target_link_libraries(system_loader libc_static64 compiler_rt_static platform_static system_kernel_static64)
 endif (BUILD_TARGET_64BIT)
 
 make_fat(system_loader)
