@@ -1808,25 +1808,41 @@ static std::vector<bool> sCacheImagesSeen;
 // its own reallocf while malloc, realloc and free are Darling's, and reallocf is handed pointers its allocator never made.
 // The same rule as the override in ImageLoaderMachOCompressed::doBind (<rdar://problem/59196856>). Only siblings: the
 // stand-in's dependencies would let a symbol that Darling's libz lacks resolve to any libSystem function of that name.
+// The siblings of a stand-in are the same for every symbol of it, and a GOT override pass misses tens of thousands of
+// symbols: walking every image per miss made one dlopen of Xcode spend seconds here. They are computed once per stand-in
+// and pass; a pass adds and removes no image, and the next pass starts over (resetReExportSiblings).
+static const ImageLoader*					sSiblingsStandIn = nullptr;
+static std::vector<const ImageLoader*>		sSiblings;
+
+static void resetReExportSiblings()
+{
+	sSiblingsStandIn = nullptr;
+	sSiblings.clear();
+}
+
 static bool findInReExportSiblings(const ImageLoader* standIn, const char* symbol, const ImageLoader** foundIn, uintptr_t* address)
 {
-	for (const ImageLoader* umbrella : sAllImages) {
-		if ( umbrella->inSharedCache() )
-			continue;
-		__block bool reExportsStandIn = false;
-		__block std::vector<const ImageLoader*> siblings;
-		umbrella->forEachReExportDependent(^(const ImageLoader* dependent, bool&) {
-			if ( dependent == standIn )
-				reExportsStandIn = true;
-			else
-				siblings.push_back(dependent);
-		});
-		if ( !reExportsStandIn )
-			continue;
-		for (const ImageLoader* sibling : siblings) {
-			if ( !sibling->inSharedCache() && sibling->findExportedSymbolAddress(gLinkContext, symbol, nullptr, -1, true, foundIn, address) )
-				return true;
+	if ( standIn != sSiblingsStandIn ) {
+		sSiblings.clear();
+		for (const ImageLoader* umbrella : sAllImages) {
+			if ( umbrella->inSharedCache() )
+				continue;
+			__block bool reExportsStandIn = false;
+			__block std::vector<const ImageLoader*> siblings;
+			umbrella->forEachReExportDependent(^(const ImageLoader* dependent, bool&) {
+				if ( dependent == standIn )
+					reExportsStandIn = true;
+				else if ( !dependent->inSharedCache() )
+					siblings.push_back(dependent);
+			});
+			if ( reExportsStandIn )
+				sSiblings.insert(sSiblings.end(), siblings.begin(), siblings.end());
 		}
+		sSiblingsStandIn = standIn;
+	}
+	for (const ImageLoader* sibling : sSiblings) {
+		if ( sibling->findExportedSymbolAddress(gLinkContext, symbol, nullptr, -1, true, foundIn, address) )
+			return true;
 	}
 	return false;
 }
@@ -1928,6 +1944,7 @@ static void overrideSplitCacheGotSlots()
 
 static void overrideSplitCacheGotSlotsImpl()
 {
+	resetReExportSiblings();
 	const DyldSharedCache* cache = sSharedCacheLoadInfo.loadAddress;
 	if ( (cache == nullptr) || !cache->hasPatchInfoV4() || gLinkContext.linkingMainExecutable )
 		return;
