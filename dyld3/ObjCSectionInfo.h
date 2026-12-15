@@ -11,7 +11,7 @@
 // The section each kind names, in _dyld_section_location_kind order. Darwin fills SectionLocations from the
 // same image sections; matching by section name is enough because these occur at most once per image.
 static const char* const kObjCSectionNames[] = {
-    "__swift5_protos", "__swift5_proto", "__swift5_types", "__swift5_replace", "__swift5_replace2", "__swift5_ac_funcs",
+    "__swift5_protos", "__swift5_proto", "__swift5_types", "__swift5_replace", "__swift5_replac2", "__swift5_acfuncs",
     "__objc_imageinfo", "__objc_selrefs", "__objc_msgrefs", "__objc_classrefs", "__objc_superrefs",
     "__objc_protorefs", "__objc_classlist", "__objc_nlclslist", "__objc_stublist", "__objc_catlist",
     "__objc_catlist2", "__objc_nlcatlist", "__objc_protolist", "__objc_fork_ok", "__objc_rawisa",
