@@ -52,6 +52,7 @@
 #include "ImageLoader.h"
 #include "ImageLoaderMachO.h"
 #include "dyld2.h"
+#include "DarlingTiming.h"
 #include "dyldLibSystemInterface.h"
 #include "DyldSharedCache.h"
 #include "objc-shared-cache.h"
@@ -1690,7 +1691,11 @@ void* dlopen_internal(const char* path, int mode, void* callerAddress)
 		context.rpath			= &callersRPaths;				// rpaths from caller and main executable
 
 		unsigned cacheIndex;
-		image = load(path, context, cacheIndex);
+		{
+			DarlingScopedTick noloadTick(context.dontLoad ? &gDarlingTiming.noload : nullptr);
+			image = load(path, context, cacheIndex);
+			if ( context.dontLoad && image == NULL && gDarlingTimingOn ) ++gDarlingTiming.noload.items;
+		}
 #if SUPPORT_ACCELERATE_TABLES
 		if ( (image != NULL) && (cacheIndex != UINT32_MAX) ) {
             // found in cache, but under a different path
