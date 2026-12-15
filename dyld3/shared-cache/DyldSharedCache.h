@@ -519,7 +519,11 @@ public:
     // True once the GOT of this exporter has been overridden: a new call needs a clientAction only for the clients that appeared since.
     bool patchOverrideDone(uint32_t imageIndex) const;
     const char* overridePatchGotSlots(uint32_t imageIndex, bool (^resolve)(const char* symbol, bool classExport, uint64_t* address),
-                                      int (^clientAction)(uint32_t clientImageIndex), DataConstLogFunc logFunc, PatchOverrideStats* stats) const;
+                                      int (^clientAction)(uint32_t clientImageIndex), DataConstLogFunc logFunc, PatchOverrideStats* stats,
+                                      uint64_t (^traceMissing)(const char* symbol, uint64_t implAddress) = nullptr) const;
+    // traceMissing (a diagnostic, nullptr normally) is asked about a kind 0 or 1 export that resolve() has no address for, with the
+    // address of the cache's own definition (mach header plus dylibOffsetOfImpl, slid). A non-zero answer replaces the address that the
+    // slots get, written and signed like any resolved one; 0 leaves the export missing. Asked once per export per call.
 #endif
 
 #if !(BUILDING_LIBDYLD || BUILDING_DYLD)

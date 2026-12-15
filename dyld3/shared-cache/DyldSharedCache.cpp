@@ -1368,7 +1368,7 @@ struct PatchWriter {
 // and one verdict. Kept per export of the exporter's slice, in memory that vm_allocate zero-fills (libdyld has no C++ library).
 namespace {
 enum : uint8_t { kExportUnseen = 0, kExportResolved, kExportMissing, kExportKindNotUnderstood, kExportNilClass };
-struct ExportResolution { uint64_t address; uint8_t state; };
+struct ExportResolution { uint64_t address; uint8_t state; bool traced; };
 struct ExportMemo {
     ExportResolution*   entries = nullptr;
     vm_size_t           size = 0;
@@ -1393,8 +1393,9 @@ struct ExportMemo {
 // ___kCFBooleanTrue/False, ___NSArray0__struct, ___NSDictionary0__struct), which are overridden like kind 0 so that cache code
 // uses the loaded CoreFoundation's objects. Other kinds are left alone. The resolver decides whether a kind 8 export may be
 // overridden: a plain libsystem_blocks or libxpc substitute leaves the __NSConcrete*Block and __xpc_type_* slots on the cache copy
-static ExportResolution& resolveExportOnce(const PatchTablesV4& t, ExportResolution* entries, const dyld_cache_image_patches_v4& p, uint32_t exportIndex,
-                                           bool (^resolve)(const char* symbol, bool classExport, uint64_t* address), DyldSharedCache::DataConstLogFunc logFunc)
+static ExportResolution& resolveExportOnce(const PatchTablesV4& t, ExportResolution* entries, const dyld_cache_image_patches_v4& p, uint32_t exportIndex, uint32_t imageIndex,
+                                           bool (^resolve)(const char* symbol, bool classExport, uint64_t* address), DyldSharedCache::DataConstLogFunc logFunc,
+                                           uint64_t (^traceMissing)(const char* symbol, uint64_t implAddress))
 {
     ExportResolution& r = entries[exportIndex - p.exportsStartIndex];
     if ( r.state != kExportUnseen )
@@ -1408,6 +1409,10 @@ static ExportResolution& resolveExportOnce(const PatchTablesV4& t, ExportResolut
     }
     else if ( resolve(symbol, kind == 8, &r.address) )
         r.state = kExportResolved;
+    else if ( (traceMissing != nullptr) && (kind != 8) && ((r.address = traceMissing(symbol, t.images[imageIndex].address + t.slide + t.exports[exportIndex].dylibOffsetOfImpl)) != 0) ) {
+        r.state = kExportResolved;
+        r.traced = true;    // one thunk per export: a location with an addend would land beside the thunk, so it keeps the cache's pointer
+    }
     else if ( (kind == 8) && ((strncmp(symbol, "_OBJC_CLASS_$_", 14) == 0) || (strncmp(symbol, "_OBJC_METACLASS_$_", 18) == 0)) ) {
         // an objc class that no image of the process defines: the cache's class lives in an image that is never loaded, so objc never
         // registers it and the first message aborts ("no class for metaclass", darlinghq/darling#3437). Its GOT slots become nil;
@@ -1479,7 +1484,8 @@ bool DyldSharedCache::patchOverrideDone(uint32_t imageIndex) const
 }
 
 const char* DyldSharedCache::overridePatchGotSlots(uint32_t imageIndex, bool (^resolve)(const char* symbol, bool classExport, uint64_t* address),
-                                                    int (^clientAction)(uint32_t clientImageIndex), DataConstLogFunc logFunc, PatchOverrideStats* stats) const
+                                                    int (^clientAction)(uint32_t clientImageIndex), DataConstLogFunc logFunc, PatchOverrideStats* stats,
+                                                    uint64_t (^traceMissing)(const char* symbol, uint64_t implAddress)) const
 {
     memset(stats, 0, sizeof(*stats));
     if ( imageIndex >= kMaxPatchableImages )
@@ -1518,7 +1524,7 @@ const char* DyldSharedCache::overridePatchGotSlots(uint32_t imageIndex, bool (^r
         const dyld_cache_got_client_export_v4& e = t.gotExports[i];
         ++stats->exports;
         stats->slots += e.locationsCount;
-        const ExportResolution& r = resolveExportOnce(t, memo.entries, p, e.imageExportIndex, resolve, logFunc);
+        const ExportResolution& r = resolveExportOnce(t, memo.entries, p, e.imageExportIndex, imageIndex, resolve, logFunc, traceMissing);
         if ( r.state == kExportKindNotUnderstood ) {
             stats->unexplained += e.locationsCount;
             continue;
@@ -1532,6 +1538,8 @@ const char* DyldSharedCache::overridePatchGotSlots(uint32_t imageIndex, bool (^r
             const dyld_cache_patchable_got_location_v4& l = t.gotLocations[k];
             const uint64_t slotUnslid = t.unslidBase + (((uint64_t)l.cacheOffsetHi << 32) | l.cacheOffsetLo);
             const PatchLocationV4 loc = patchLocation(t, e.imageExportIndex, slotUnslid, l.flags);
+            if ( r.traced && loc.explained && (loc.encoding.addend != 0) )
+                continue;
             if ( const char* error = applyPatchLocation(maps, writer, logFunc, "GOT slot", loc, slotUnslid, r.address, r.state == kExportNilClass, &stats->patched, &stats->unexplained) )
                 return error;
         }
@@ -1554,7 +1562,7 @@ const char* DyldSharedCache::overridePatchGotSlots(uint32_t imageIndex, bool (^r
         for (uint64_t j = client.exportsStartIndex; j != (uint64_t)client.exportsStartIndex + client.exportsCount; ++j) {
             const dyld_cache_patch_client_export_v4& e = t.clientExports[j];
             stats->plainSlots += e.locationsCount;
-            const ExportResolution& r = resolveExportOnce(t, memo.entries, p, e.imageExportIndex, resolve, logFunc);
+            const ExportResolution& r = resolveExportOnce(t, memo.entries, p, e.imageExportIndex, imageIndex, resolve, logFunc, traceMissing);
             if ( r.state == kExportKindNotUnderstood ) {
                 stats->plainUnexplained += e.locationsCount;
                 continue;
@@ -1566,6 +1574,8 @@ const char* DyldSharedCache::overridePatchGotSlots(uint32_t imageIndex, bool (^r
             for (uint64_t k = e.locationsStartIndex; k != (uint64_t)e.locationsStartIndex + e.locationsCount; ++k) {
                 const uint64_t slotUnslid = clientAddress + t.locations[k].dylibOffsetOfUse;
                 const PatchLocationV4 loc = patchLocation(t, e.imageExportIndex, slotUnslid, t.locations[k].flags);
+                if ( r.traced && loc.explained && (loc.encoding.addend != 0) )
+                    continue;
                 if ( const char* error = applyPatchLocation(maps, writer, logFunc, "plain location", loc, slotUnslid, r.address, false, &stats->plainPatched, &stats->plainUnexplained) )
                     return error;
             }
