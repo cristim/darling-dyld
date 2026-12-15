@@ -77,6 +77,17 @@ int main()
 	Image truncated; truncated.segment("__TEXT", base, 0, 5, 1); truncated.header()->sizeofcmds -= 8;
 	CHECK(!gotTraceOffsetIsCode((const mach_header*)truncated.bytes, 0x10));
 
+	// a shared cache image: __TEXT's fileoff is its place in the cache file, and other segments follow
+	{
+		Image cached;
+		segment_command_64* t = cached.segment("__TEXT", base, 0x5000000, 5, 1);
+		Image::section(t, 0, "__text", base + 0x1000, 0x800, S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS);
+		cached.segment("__DATA_CONST", base + 0x4000, 0x5004000, 3, 0);
+		cached.segment("__LINKEDIT", base + 0x8000, 0x5008000, 1, 0);
+		CHECK(gotTraceOffsetIsCode((const mach_header*)cached.bytes, 0x1000));
+		CHECK(!gotTraceOffsetIsCode((const mach_header*)cached.bytes, 0x4000));
+	}
+
 	// entry words
 	uint32_t words[8];
 	gotTraceWriteEntry(words, 0x1122334455667788ULL, 0x99aabbccddeeff00ULL);
