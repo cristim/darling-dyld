@@ -271,7 +271,9 @@ static const struct dyld_func dyld_funcs[] = {
     {"__dyld_for_objc_header_opt_ro",					(void*)_dyld_for_objc_header_opt_ro },
     {"__dyld_for_objc_header_opt_rw",					(void*)_dyld_for_objc_header_opt_rw },
     {"__dyld_objc_class_count",							(void*)_dyld_objc_class_count },
+#if !__ppc__
     {"__dyld_lookup_section_info",						(void*)_dyld_lookup_section_info },
+#endif
     {"__dyld_for_each_objc_class",						(void*)_dyld_for_each_objc_class },
     {"__dyld_for_each_objc_protocol",					(void*)_dyld_for_each_objc_protocol },
     {"__dyld_get_shared_cache_uuid",					(void*)_dyld_get_shared_cache_uuid },
