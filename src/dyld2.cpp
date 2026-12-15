@@ -4199,6 +4199,19 @@ static ImageLoader* loadPhase5load(const char* path, const char* orgPath, const 
 			return sAllCacheImagesProxy;
 	}
 #endif
+#ifdef DARLING
+	// An RTLD_NOLOAD probe of a loaded disk image under another spelling (CFBundle asks for X.framework/X; the image was
+	// loaded as .../Versions/A/X) would otherwise realpath its way through the shared cache lookup first, which costs ~1 ms
+	// per call under Darling's path translation and CFBundle makes hundreds of these at launch. The inode match is the same
+	// one the end of this function does; anything it does not find takes the full path below.
+	if ( context.dontLoad ) {
+		struct stat probe;
+		if ( dyld3::stat(path, &probe) == 0 ) {
+			if ( ImageLoader* loaded = findLoadedImage(probe) )
+				return loaded;
+		}
+	}
+#endif
 	uint statErrNo;
 	struct stat statBuf;
 	bool didStat = false;
