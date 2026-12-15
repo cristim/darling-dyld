@@ -4676,7 +4676,11 @@ static ImageLoader* loadPhase1(const char* path, const char* orgPath, const Load
 	ImageLoader* image = NULL;
 
 	bool pathIsInDyldCacheWhichCannotBeOverridden = false;
-	if ( sSharedCacheLoadInfo.loadAddress != nullptr ) {
+	// The flag only gates the LD_LIBRARY_PATH / DYLD_*_PATH searches below; working it out costs a realpath under Darling's
+	// path translation (findInSharedCacheImageBySpelling), so it is skipped when neither search would run.
+	const bool searchesCanRun = (context.useLdLibraryPath && (sEnv.LD_LIBRARY_PATH != NULL))
+							 || (context.useSearchPaths && ((sEnv.DYLD_FRAMEWORK_PATH != NULL) || (sEnv.DYLD_LIBRARY_PATH != NULL)));
+	if ( searchesCanRun && (sSharedCacheLoadInfo.loadAddress != nullptr) ) {
 		char resolved[PATH_MAX];
 		dyld3::SharedCacheFindDylibResults found;
 		bool pathIsACachePath = findInSharedCacheImageBySpelling(path, resolved, found);
