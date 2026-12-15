@@ -145,6 +145,8 @@ private:
 // reads the Linux thread pointer, not the TSD base, and reports nothing (known issue, not changed here).
 // Returns false, after rewriting everything else, when a read needs the slot and `slotOffset` is not usable.
 bool rewriteDiskTSDReads(uint32_t* instructions, size_t count, unsigned long slotOffset, size_t* rewritten);
+// Read-only pre-scan: true if any word is an `mrs Xt, TPIDRRO_EL0`. Lets the loader skip the RW/RX mprotect pair and the cache flush for the common image.
+bool containsTSDRead(const uint32_t* instructions, size_t count);
 
 }
 }

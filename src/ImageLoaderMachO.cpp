@@ -2785,7 +2785,8 @@ void ImageLoaderMachO::mapSegments(int fd, uint64_t offsetInFat, uint64_t lenInF
 			}
 #if defined(__aarch64__) || defined(__arm64__)
 			if ( (protection & PROT_EXEC) && loadAddress != MAP_FAILED && size > 0 ) {
-				if (mprotect(loadAddress, size, PROT_READ | PROT_WRITE) == 0) {
+				// Almost no disk image reads TPIDRRO_EL0: a read-only scan first spares the others the RW/RX mprotect pair and the cache flush.
+				if ( dyld3::darling_tsd::containsTSDRead((const uint32_t*)loadAddress, size / sizeof(uint32_t)) && (mprotect(loadAddress, size, PROT_READ | PROT_WRITE) == 0) ) {
 					DarlingScopedTick tsdTick(&gDarlingTiming.tsd, size);
 					size_t rewritten;
 					const bool complete = dyld3::darling_tsd::rewriteDiskTSDReads((uint32_t*)loadAddress, size / sizeof(uint32_t),

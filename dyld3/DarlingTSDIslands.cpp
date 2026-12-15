@@ -364,6 +364,14 @@ Memory ProcSelfMemory::memory()
     return { &fd, procRead, procWrite, procSync };
 }
 
+bool containsTSDRead(const uint32_t* instructions, size_t count)
+{
+    for (size_t k = 0; k != count; ++k)
+        if ( (instructions[k] & 0xFFFFFFE0U) == kMRSTPIDRRO )
+            return true;
+    return false;
+}
+
 bool rewriteDiskTSDReads(uint32_t* instructions, size_t count, unsigned long slotOffset, size_t* rewritten)
 {
     bool complete = true;
