@@ -13,9 +13,8 @@
 #endif
 
 // Design (DARLING_DYLD_TRACE_GOT_MISSES):
-//  - Entry, 32 bytes in an executable region (the same pattern as the thunks of DarlingCollectMissing.cpp: map read-write, write the
-//    words, __builtin___clear_cache, then read-execute; that file's regions are 16-byte entries that trap, so they are mirrored here,
-//    not reused):
+//  - Entry, 32 bytes in an executable region (the region pattern of DarlingCollectMissing.cpp (map read-write, write the words,
+//    __builtin___clear_cache, read-execute), whose 16-byte trapping entries are written one by one, so it is mirrored, not reused):
 //        ldr x16, <info>; ldr x17, <stub>; br x17; nop; .quad info; .quad stub
 //    Only x16 and x17 are touched, the intra-procedure-call scratch registers, so every argument register is the caller's.
 //  - darling_got_trace_stub (DarlingGotTraceStub.S) sees x16 = the TraceInfo. Logged already: load the original and branch.
@@ -23,8 +22,8 @@
 //    The stack pointer is the caller's at the branch, so stack arguments and variadics survive.
 //  - The logger uses write(2) on a stack buffer: no stdio, no malloc, no dyld lock. The caller image comes from a lock-free resolver
 //    (see gotTraceSetCallerResolver), so the log line can come from inside malloc or with any lock held.
-//  - The page of an entry is read-write only while the entry is written: another thread that runs a thunk of the same page in that
-//    window faults. Accepted for a diagnostic; entries are written under dyld's lock during the override, before the slot is patched.
+//  - The region holds all kMaxThunks entries, written once at creation and then read-execute for good; making a thunk only fills its
+//    info record (read-write data), under dyld's lock during the override and before the slot that publishes the address is written.
 
 namespace dyld3 {
 namespace darling {
@@ -107,6 +106,14 @@ static bool makeRegions()
 	void* hash = mmap(nullptr, kHashSlots * sizeof(uint32_t), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
 	if ( (region == MAP_FAILED) || (infos == MAP_FAILED) || (hash == MAP_FAILED) )
 		return false;
+	// Every entry differs only by the info record it points at, so the whole region is written now and sealed: it is never written
+	// again, and no thread can run a thunk while a page is read-write.
+	for (size_t i = 0; i != kMaxThunks; ++i)
+		gotTraceWriteEntry((uint32_t*)((uint8_t*)region + kEntryBytes * i), (uint64_t)(uintptr_t)((TraceInfo*)infos + i), (uint64_t)(uintptr_t)&darling_got_trace_stub);
+	// Linux arm64 syncs the instruction cache for a page when it first becomes executable, not for later rewrites of it
+	__builtin___clear_cache((char*)region, (char*)region + kRegionBytes);
+	if ( mprotect(region, kRegionBytes, PROT_READ | PROT_EXEC) != 0 )
+		return false;
 	sInfos = (TraceInfo*)infos;
 	sByOriginal = (uint32_t*)hash;
 	sRegion = (uint8_t*)region;
@@ -146,18 +153,10 @@ uintptr_t gotTraceThunk(const char* installPath, const char* symbol, uintptr_t o
 	info.symbol = name;
 	info.logged = 0;
 	uint8_t* entry = sRegion + kEntryBytes * sCount;
-	// only the page of this entry flips: an entry never straddles a page, and the other pages keep running as they are
-	const uintptr_t pageSize = (uintptr_t)getpagesize();
-	uint8_t* page = (uint8_t*)((uintptr_t)entry & ~(pageSize - 1));
-	if ( mprotect(page, pageSize, PROT_READ | PROT_WRITE) != 0 )
-		return 0;
-	gotTraceWriteEntry((uint32_t*)entry, (uint64_t)(uintptr_t)&info, (uint64_t)(uintptr_t)&darling_got_trace_stub);
-	// Linux arm64 syncs the instruction cache for a page when it first becomes executable, not for later rewrites of it
-	__builtin___clear_cache((char*)entry, (char*)(entry + kEntryBytes));
-	if ( mprotect(page, pageSize, PROT_READ | PROT_EXEC) != 0 )
-		return 0;
 	++sCount;
 	sByOriginal[h] = (uint32_t)sCount;
+	// the record is complete before the caller writes the address into a slot, where another thread can reach it
+	__atomic_thread_fence(__ATOMIC_RELEASE);
 	return (uintptr_t)entry;
 }
 
