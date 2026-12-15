@@ -337,6 +337,26 @@ DRIVER = <<~'CPP'
     expect("ncmds larger than the command area", lookupObjCSectionInfo((const struct mach_header*)lh, _dyld_section_location_data_class_list),
            NULL, 0);
 
+
+    // Swift sections: section names are 16 bytes, so kinds 4 and 5 are __swift5_replac2 and __swift5_acfuncs.
+    static uint8_t swiftImage[0x400];
+    struct mach_header_64* sw = (struct mach_header_64*)swiftImage;
+    sw->magic = 0xfeedfacf; sw->ncmds = 1;
+    struct segment_command_64* swText = (struct segment_command_64*)(swiftImage + sizeof(*sw));
+    swText->cmd = 0x19; swText->cmdsize = sizeof(*swText) + 3 * sizeof(struct section_64);
+    setName(swText->segname, "__TEXT"); swText->vmaddr = base; swText->fileoff = 0; swText->nsects = 3;
+    struct section_64* swSects = (struct section_64*)(swText + 1);
+    const char* swNames[3] = { "__swift5_replace", "__swift5_replac2", "__swift5_acfuncs" };
+    for (int i = 0; i < 3; i++) {
+      setName(swSects[i].sectname, swNames[i]); setName(swSects[i].segname, "__TEXT");
+      swSects[i].addr = base + 0x200 + 0x10 * i; swSects[i].size = 0x10 + i;
+    }
+    sw->sizeofcmds = swText->cmdsize;
+    const struct mach_header* swh = (const struct mach_header*)sw;
+    expect("swift5_replace is not swift5_replac2", lookupObjCSectionInfo(swh, _dyld_section_location_text_swift5_replace), swiftImage + 0x200, 0x10);
+    expect("swift5_replace2 is __swift5_replac2", lookupObjCSectionInfo(swh, _dyld_section_location_text_swift5_replace2), swiftImage + 0x210, 0x11);
+    expect("swift5_ac_funcs is __swift5_acfuncs", lookupObjCSectionInfo(swh, _dyld_section_location_text_swift5_ac_funcs), swiftImage + 0x220, 0x12);
+
     if ( failures != 0 )
       return 1;
     printf("all section lookup cases pass\n");
