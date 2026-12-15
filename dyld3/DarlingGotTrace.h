@@ -23,6 +23,10 @@ bool gotTraceOffsetIsCode(const mach_header* mh, uint64_t offsetFromMachHeader);
 typedef bool (*GotTraceCallerResolver)(uintptr_t address, const char** path, uintptr_t* machHeader);
 void gotTraceSetCallerResolver(GotTraceCallerResolver resolver);
 
+// DARLING_DYLD_TRACE_GOT_ARGS: a comma separated list (at most 16 names, Mach-O spelling). A thunk of one of these symbols logs its
+// first 4 calls with x0-x7 (a GOTARGS line each), not just the first. Call before any thunk is made.
+void gotTraceSetArgSymbols(const char* list);
+
 // Returns the address of the trace thunk for `symbol` of the stand-in `installPath` whose definition is at `original`, or 0 when
 // the thunks cannot be made (the caller then keeps the original). The same original gives the same thunk.
 uintptr_t gotTraceThunk(const char* installPath, const char* symbol, uintptr_t original);

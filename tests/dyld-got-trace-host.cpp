@@ -43,6 +43,11 @@ static long target(long a, long b, long c, long d, long e, long f, long g, long 
 	return a + 2 * b + 3 * c + 4 * d + 5 * e + 6 * f + 7 * g + 8 * h + 9 * i + 10 * j + (long)(x * 100) + (long)(y * 1000) + (long)(q2 * 11) + (long)(q3 * 13) + (long)(q4 * 17) + (long)(q5 * 19) + (long)(q6 * 23) + (long)(q7 * 29);
 }
 
+static long argTarget(long a, long b, long c, long d, long e, long f, long g, long h)
+{
+	return a ^ (b << 1) ^ (c << 2) ^ (d << 3) ^ (e << 4) ^ (f << 5) ^ (g << 6) ^ (h << 7);
+}
+
 static bool resolver(uintptr_t address, const char** path, uintptr_t* machHeader)
 {
 	*path = "/lib/test.dylib";
@@ -139,6 +144,39 @@ int main()
 	CHECK(sCalls == 2);
 	CHECK(strncmp(buf, "GOTTRACE /stand/in.dylib _sym caller=/lib/test.dylib+0x", 55) == 0);
 	CHECK(strchr(buf, '\n') == buf + n - 1);	// exactly one line
+	// DARLING_DYLD_TRACE_GOT_ARGS: the first 4 calls of a listed symbol log x0-x7; the first of them also logs the GOTTRACE line
+	{
+		gotTraceSetArgSymbols("_other,_args,_third");
+		int p2[2];
+		assert(pipe(p2) == 0);
+		const int saved = dup(2);
+		dup2(p2[1], 2);
+		const uintptr_t t = gotTraceThunk("/stand/in.dylib", "_args", (uintptr_t)&argTarget);
+		auto f = (long (*)(long, long, long, long, long, long, long, long))t;
+		long sum = 0;
+		for (int i = 0; i != 6; ++i)
+			sum += f(0x10 + i, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80 + i);
+		dup2(saved, 2);
+		close(saved);
+		close(p2[1]);
+		char out[8192];
+		ssize_t m = read(p2[0], out, sizeof(out) - 1);
+		out[m > 0 ? m : 0] = '\0';
+		long want = 0;
+		for (int i = 0; i != 6; ++i)
+			want += argTarget(0x10 + i, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80 + i);
+		CHECK(sum == want);
+		int lines = 0;
+		for (const char* c = out; *c; ++c)
+			lines += (*c == '\n');
+		CHECK(lines == 5);	// one GOTTRACE and four GOTARGS, none for calls 5 and 6
+		CHECK(strncmp(out, "GOTTRACE /stand/in.dylib _args caller=", 38) == 0);
+		CHECK(strstr(out, "GOTARGS _args n=1 x0=0x10 x1=0x20 x2=0x30 x3=0x40 x4=0x50 x5=0x60 x6=0x70 x7=0x80 caller=/lib/test.dylib+0x") != nullptr);
+		CHECK(strstr(out, "GOTARGS _args n=4 x0=0x13 x1=0x20 x2=0x30 x3=0x40 x4=0x50 x5=0x60 x6=0x70 x7=0x83 caller=") != nullptr);
+		CHECK(strstr(out, "n=5") == nullptr);
+		if ( sFailures != 0 )
+			fprintf(stderr, "args log: %s\n", out);
+	}
 	if ( sFailures == 0 )
 		printf("ok\n");
 	else

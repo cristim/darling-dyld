@@ -1,5 +1,5 @@
 // Common stub of the DARLING_DYLD_TRACE_GOT_MISSES thunks (see DarlingGotTrace.cpp). Entered by `br` from a thunk with
-// x16 = the TraceInfo (+0 original target, +24 logged byte); x17 is free. Every other register is the caller's.
+// x16 = the TraceInfo (+0 original target, +24 the count of calls still to log); x17 is free. Every other register is the caller's.
 #if defined(__aarch64__) || defined(__arm64__)
 
 #ifdef __APPLE__
@@ -12,8 +12,8 @@
 	.align 4
 	.globl SYM(darling_got_trace_stub)
 SYM(darling_got_trace_stub):
-	ldrb	w17, [x16, #24]
-	cbnz	w17, 1f
+	ldr	w17, [x16, #24]
+	cbz	w17, 1f
 	// 224 bytes: fp/lr 0, x0-x7 16, x8/x16 80, q0-q7 96
 	sub	sp, sp, #224
 	stp	x29, x30, [sp, #0]
@@ -29,6 +29,7 @@ SYM(darling_got_trace_stub):
 	mov	x29, sp
 	mov	x0, x16
 	mov	x1, x30
+	add	x2, sp, #16
 	bl	SYM(darling_got_trace_log)
 	ldp	q6, q7, [sp, #192]
 	ldp	q4, q5, [sp, #160]
