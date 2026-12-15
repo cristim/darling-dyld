@@ -184,7 +184,8 @@ bool gotTraceOffsetIsCode(const mach_header* mh, uint64_t offset)
 				if ( lc->cmdsize < sizeof(segment_command_64) + (uint64_t)seg->nsects * sizeof(section_64) )
 					return false;
 				if ( pass == 0 ) {
-					if ( (seg->fileoff == 0) && (seg->filesize != 0) && !haveText ) {
+					// by name: in a shared cache image __TEXT's fileoff is its place in the cache file, not 0
+					if ( (strcmp(seg->segname, "__TEXT") == 0) && !haveText ) {
 						textAddr = seg->vmaddr;
 						haveText = true;
 					}
