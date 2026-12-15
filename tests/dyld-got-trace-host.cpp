@@ -100,6 +100,24 @@ int main()
 	const long expected = 1 + 2 * 2 + 3 * 3 + 4 * 4 + 5 * 5 + 6 * 6 + 7 * 7 + 8 * 8 + 9 * 9 + 10 * 10 + 150 + 2500 + 22 + 39 + 68 + 95 + 138 + 203;
 	long r1 = call(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 1.5, 2.5, 2, 3, 4, 5, 6, 7);
 	long r2 = call(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 1.5, 2.5, 2, 3, 4, 5, 6, 7);
+	// the sealed region is prefilled: all 32768 entries have the same code words, and info literals one record (32 bytes) apart
+	{
+		const uintptr_t third = gotTraceThunk("/s", "_a", (uintptr_t)&main);
+		const uint8_t* base = (const uint8_t*)thunk;
+		// thunk is entry 0 (the first one made); entries follow at 32 bytes
+		uint64_t info0, stub0;
+		memcpy(&info0, base + 16, 8); memcpy(&stub0, base + 24, 8);
+		bool all = true;
+		for (size_t i = 0; i != 32768; ++i) {
+			const uint8_t* e = base + 32 * i;
+			uint64_t info, stub;
+			memcpy(&info, e + 16, 8); memcpy(&stub, e + 24, 8);
+			all &= (((const uint32_t*)e)[0] == 0x58000090u) && (((const uint32_t*)e)[1] == 0x580000b1u) && (((const uint32_t*)e)[2] == 0xD61F0220u)
+				&& (info == info0 + 32 * i) && (stub == stub0);
+		}
+		CHECK(all);
+		CHECK(third == (uintptr_t)base + 32 * 2);	// the third thunk made is entry 2
+	}
 	dup2(savedErr, 2);
 	close(savedErr);
 	close(pipefd[1]);
