@@ -112,6 +112,8 @@ add_executable(system_loader
 	dyld3/Diagnostics.cpp
 	dyld3/DarlingArm64eAdapters.cpp
 	dyld3/DarlingCollectMissing.cpp
+	dyld3/DarlingGotTrace.cpp
+	dyld3/DarlingGotTraceStub.S
 	dyld3/SharedCacheRuntime.cpp
 	dyld3/shared-cache/DyldSharedCache.cpp
 	#dyld3/shared-cache/FileUtils.cpp
