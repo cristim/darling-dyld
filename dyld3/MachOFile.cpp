@@ -45,6 +45,9 @@
     #include <subsystem.h>
 #endif
 
+#if BUILDING_DYLD
+#include "../src/DarlingTiming.h"
+#endif
 namespace dyld3 {
 
 ////////////////////////////  posix wrappers ////////////////////////////////////////
@@ -54,7 +57,10 @@ int stat(const char* path, struct stat* buf)
 {
     int result;
     do {
-#if BUILDING_DYLD || BUILDING_LIBDYLD
+#if BUILDING_DYLD
+        DarlingScopedTick statTick(&gDarlingTiming.stats);
+        result = ::stat_with_subsystem(path, buf);
+#elif BUILDING_LIBDYLD
         result = ::stat_with_subsystem(path, buf);
 #else
         result = ::stat(path, buf);

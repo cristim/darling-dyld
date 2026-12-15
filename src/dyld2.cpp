@@ -2034,7 +2034,12 @@ static void overrideSplitCacheGotSlotsImpl()
 			uint64_t mTime, inode;
 			const mach_header* cacheMh = cache->getIndexedImageEntry(record.cacheImageIndex, mTime, inode);
 			traceMissing = ^(const char* symbol, uint64_t implAddress) {
-				if ( !dyld3::darling::gotTraceOffsetIsCode(cacheMh, implAddress - (uint64_t)(uintptr_t)cacheMh) )
+				static unsigned sSeen, sCode;
+				const bool isCode = dyld3::darling::gotTraceOffsetIsCode(cacheMh, implAddress - (uint64_t)(uintptr_t)cacheMh);
+				++sSeen; if ( isCode ) ++sCode;
+				if ( (sSeen <= 3) || ((sSeen & 4095) == 0) )
+					dyld::log("dyld-gottrace-debug seen=%u code=%u sym=%s impl=0x%llx mh=%p\n", sSeen, sCode, symbol, (unsigned long long)implAddress, cacheMh);
+				if ( !isCode )
 					return (uint64_t)0;
 				return (uint64_t)dyld3::darling::gotTraceThunk(installPath, symbol, (uintptr_t)implAddress);
 			};
@@ -4173,8 +4178,11 @@ static bool findInSharedCacheImageBySpelling(const char* path, char (&resolved)[
 		return true;
 	if ( (sSharedCacheLoadInfo.loadAddress == nullptr) || !sSharedCacheLoadInfo.loadAddress->isSplitCache() || (path[0] != '/') )
 		return false;
-	if ( realpath(path, resolved) == NULL )
-		return false;
+	{
+		DarlingScopedTick realpathTick(&gDarlingTiming.realpaths);
+		if ( realpath(path, resolved) == NULL )
+			return false;
+	}
 	const char* const resolvedAsCacheKnowsIt = pathWithoutRoot(resolved);
 	if ( strcmp(resolvedAsCacheKnowsIt, asCacheKnowsIt) == 0 )
 		return false;

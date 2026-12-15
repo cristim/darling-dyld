@@ -1693,6 +1693,7 @@ void* dlopen_internal(const char* path, int mode, void* callerAddress)
 		unsigned cacheIndex;
 		{
 			const uint64_t noloadT0 = (gDarlingTimingOn && context.dontLoad) ? mach_absolute_time() : 0;
+			const DarlingTimingCounter stats0 = gDarlingTiming.stats, realpaths0 = gDarlingTiming.realpaths;
 			DarlingScopedTick noloadTick(context.dontLoad ? &gDarlingTiming.noload : nullptr);
 			image = load(path, context, cacheIndex);
 			if ( context.dontLoad && image == NULL && gDarlingTimingOn ) ++gDarlingTiming.noload.items;
@@ -1701,7 +1702,10 @@ void* dlopen_internal(const char* path, int mode, void* callerAddress)
 				mach_timebase_info(&tb);
 				const uint64_t us = (mach_absolute_time() - noloadT0) * tb.numer / tb.denom / 1000;
 				if ( us >= 300 )
-					dyld::log("dyld-timing[noload] us=%llu found=%s path=%s got=%s\n", (unsigned long long)us, image ? "yes" : "no", path, image ? image->getPath() : "-");
+					dyld::log("dyld-timing[noload] us=%llu found=%s stats=%llu stat_us=%llu realpaths=%llu realpath_us=%llu path=%s got=%s\n", (unsigned long long)us, image ? "yes" : "no",
+						(unsigned long long)(gDarlingTiming.stats.calls - stats0.calls), (unsigned long long)((gDarlingTiming.stats.ticks - stats0.ticks) * tb.numer / tb.denom / 1000),
+						(unsigned long long)(gDarlingTiming.realpaths.calls - realpaths0.calls), (unsigned long long)((gDarlingTiming.realpaths.ticks - realpaths0.ticks) * tb.numer / tb.denom / 1000),
+						path, image ? image->getPath() : "-");
 			}
 		}
 #if SUPPORT_ACCELERATE_TABLES

@@ -10,6 +10,8 @@ struct DarlingTimingState {
 	DarlingTimingCounter resolve;    // resolve block (findExportedSymbolAddress + siblings); items = failed lookups
 	DarlingTimingCounter fixups;     // doApplyFixups; items = imports
 	DarlingTimingCounter noload;     // dlopen(RTLD_NOLOAD) load(); items = calls that found no image
+	DarlingTimingCounter stats;      // dyld3::stat (dyld only)
+	DarlingTimingCounter realpaths;  // realpath in findInSharedCacheImageBySpelling
 	DarlingTimingCounter fixupsAlloc;// calls where imports > 128 (vm_allocate taken); items = bytes
 };
 extern bool gDarlingTimingOn;
