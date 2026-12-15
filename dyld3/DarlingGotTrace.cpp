@@ -32,9 +32,12 @@ struct TraceInfo {
 	uint64_t		original;	// Apple's definition: what the thunk jumps to (read by the stub at offset 0)
 	const char*		standIn;	// install path of the stand-in
 	const char*		symbol;
-	volatile uint8_t logged;	// read by the stub at offset 24
+	volatile uint32_t remaining;	// calls still to log; the stub reads it at offset 24 and branches straight to the original at 0
+	uint32_t		limit;		// what remaining started at: 1, or kArgCalls for a symbol of DARLING_DYLD_TRACE_GOT_ARGS
 };
 
+static const uint32_t kArgCalls = 4;	// calls logged with their arguments for a symbol of DARLING_DYLD_TRACE_GOT_ARGS
+static const size_t kMaxArgSymbols = 16;
 static const size_t kEntryBytes = 32;
 static const size_t kMaxThunks = 32768;
 static const size_t kRegionBytes = kEntryBytes * kMaxThunks;	// 1 MiB: pages are only committed when written
@@ -45,12 +48,39 @@ static TraceInfo* sInfos = nullptr;
 static uint32_t* sByOriginal = nullptr;	// open addressing: index+1 of the info with that original, 0 empty
 static size_t sCount = 0;
 static GotTraceCallerResolver sResolver = nullptr;
+static char sArgList[1024];
+static const char* sArgSymbols[kMaxArgSymbols];
+static size_t sArgSymbolCount = 0;
+
+void gotTraceSetArgSymbols(const char* list)
+{
+	strlcpy(sArgList, list, sizeof(sArgList));
+	sArgSymbolCount = 0;
+	for (char* at = sArgList; *at != '\0' && sArgSymbolCount != kMaxArgSymbols; ) {
+		sArgSymbols[sArgSymbolCount++] = at;
+		char* comma = strchr(at, ',');
+		if ( comma == nullptr )
+			break;
+		*comma = '\0';
+		at = comma + 1;
+	}
+}
+
+static bool wantsArgs(const char* symbol)
+{
+	for (size_t i = 0; i != sArgSymbolCount; ++i) {
+		if ( strcmp(sArgSymbols[i], symbol) == 0 )
+			return true;
+	}
+	return false;
+}
 
 extern "C" void darling_got_trace_stub();
-extern "C" void darling_got_trace_log(TraceInfo* info, uintptr_t lr);
+extern "C" void darling_got_trace_log(TraceInfo* info, uintptr_t lr, const uint64_t* x0to7);
 
 static_assert(__builtin_offsetof(TraceInfo, original) == 0, "the stub loads the original at offset 0");
-static_assert(__builtin_offsetof(TraceInfo, logged) == 24, "the stub tests the logged byte at offset 24");
+static_assert(__builtin_offsetof(TraceInfo, remaining) == 24, "the stub tests the remaining count at offset 24");
+static_assert(sizeof(TraceInfo) == 32, "entries point at records 32 bytes apart");
 
 void gotTraceSetCallerResolver(GotTraceCallerResolver resolver)
 {
@@ -74,26 +104,51 @@ static size_t putHex(char* out, size_t cap, size_t at, uint64_t v)
 	return at;
 }
 
-extern "C" void darling_got_trace_log(TraceInfo* info, uintptr_t lr)
+extern "C" void darling_got_trace_log(TraceInfo* info, uintptr_t lr, const uint64_t* x0to7)
 {
-	if ( __atomic_exchange_n(&info->logged, (uint8_t)1, __ATOMIC_ACQ_REL) != 0 )
-		return;
+	// take one of the calls still to log; two threads never take the same one
+	uint32_t old = info->remaining;
+	do {
+		if ( old == 0 )
+			return;
+	} while ( !__atomic_compare_exchange_n(&info->remaining, &old, old - 1, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED) );
+	const uint32_t n = info->limit - old + 1;	// 1-based number of this call
 	const int savedErrno = errno;
 	char line[2048];
 	const size_t cap = sizeof(line) - 1;	// the last byte is the newline
 	const char* path = nullptr;
 	uintptr_t base = 0;
 	const bool found = (sResolver != nullptr) && sResolver(lr, &path, &base) && (path != nullptr);
-	size_t n = put(line, cap, 0, "GOTTRACE ");
-	n = put(line, cap, n, info->standIn);
-	n = put(line, cap, n, " ");
-	n = put(line, cap, n, info->symbol);
-	n = put(line, cap, n, " caller=");
-	n = put(line, cap, n, found ? path : "?");
-	n = put(line, cap, n, "+0x");
-	n = putHex(line, cap, n, found ? (uint64_t)(lr - base) : (uint64_t)lr);
-	line[n++] = '\n';
-	(void)!write(2, line, n);
+	if ( n == 1 ) {
+		size_t at = put(line, cap, 0, "GOTTRACE ");
+		at = put(line, cap, at, info->standIn);
+		at = put(line, cap, at, " ");
+		at = put(line, cap, at, info->symbol);
+		at = put(line, cap, at, " caller=");
+		at = put(line, cap, at, found ? path : "?");
+		at = put(line, cap, at, "+0x");
+		at = putHex(line, cap, at, found ? (uint64_t)(lr - base) : (uint64_t)lr);
+		line[at++] = '\n';
+		(void)!write(2, line, at);
+	}
+	if ( info->limit > 1 ) {
+		size_t at = put(line, cap, 0, "GOTARGS ");
+		at = put(line, cap, at, info->symbol);
+		at = put(line, cap, at, " n=");
+		at = putHex(line, cap, at, n);
+		for (unsigned i = 0; i != 8; ++i) {
+			char reg[5] = { ' ', 'x', (char)('0' + i), '=', '\0' };
+			at = put(line, cap, at, reg);
+			at = put(line, cap, at, "0x");
+			at = putHex(line, cap, at, x0to7[i]);
+		}
+		at = put(line, cap, at, " caller=");
+		at = put(line, cap, at, found ? path : "?");
+		at = put(line, cap, at, "+0x");
+		at = putHex(line, cap, at, found ? (uint64_t)(lr - base) : (uint64_t)lr);
+		line[at++] = '\n';
+		(void)!write(2, line, at);
+	}
 	errno = savedErrno;
 }
 
@@ -151,7 +206,7 @@ uintptr_t gotTraceThunk(const char* installPath, const char* symbol, uintptr_t o
 	info.original = original;
 	info.standIn = standIn;
 	info.symbol = name;
-	info.logged = 0;
+	info.limit = info.remaining = wantsArgs(symbol) ? kArgCalls : 1;
 	uint8_t* entry = sRegion + kEntryBytes * sCount;
 	++sCount;
 	sByOriginal[h] = (uint32_t)sCount;

@@ -2965,6 +2965,8 @@ static void processDarlingLogVariable(const char* keyEqualsValue)
 #if defined(__arm64__)
 	else if ( (keyLen == strlen("DARLING_DYLD_TRACE_GOT_MISSES")) && (strncmp(keyEqualsValue, "DARLING_DYLD_TRACE_GOT_MISSES", keyLen) == 0) )
 		gTraceGotMisses = (strcmp(equals + 1, "1") == 0);
+	else if ( (keyLen == strlen("DARLING_DYLD_TRACE_GOT_ARGS")) && (strncmp(keyEqualsValue, "DARLING_DYLD_TRACE_GOT_ARGS", keyLen) == 0) )
+		dyld3::darling::gotTraceSetArgSymbols(equals + 1);
 #endif
 	else if ( (keyLen == strlen("DARLING_DYLD_OBJC_LOG")) && (strncmp(keyEqualsValue, "DARLING_DYLD_OBJC_LOG", keyLen) == 0) )
 		gLogObjCNotifications = true;
