@@ -1692,9 +1692,17 @@ void* dlopen_internal(const char* path, int mode, void* callerAddress)
 
 		unsigned cacheIndex;
 		{
+			const uint64_t noloadT0 = (gDarlingTimingOn && context.dontLoad) ? mach_absolute_time() : 0;
 			DarlingScopedTick noloadTick(context.dontLoad ? &gDarlingTiming.noload : nullptr);
 			image = load(path, context, cacheIndex);
 			if ( context.dontLoad && image == NULL && gDarlingTimingOn ) ++gDarlingTiming.noload.items;
+			if ( noloadT0 != 0 ) {
+				mach_timebase_info_data_t tb;
+				mach_timebase_info(&tb);
+				const uint64_t us = (mach_absolute_time() - noloadT0) * tb.numer / tb.denom / 1000;
+				if ( us >= 300 )
+					dyld::log("dyld-timing[noload] us=%llu found=%s path=%s got=%s\n", (unsigned long long)us, image ? "yes" : "no", path, image ? image->getPath() : "-");
+			}
 		}
 #if SUPPORT_ACCELERATE_TABLES
 		if ( (image != NULL) && (cacheIndex != UINT32_MAX) ) {
