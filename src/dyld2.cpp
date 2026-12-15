@@ -152,6 +152,7 @@ extern "C" int __fork();
 #endif
 #ifdef DARLING
 #include "DarlingCollectMissing.h"
+#include "DarlingGotTrace.h"
 #endif
 #include "StringUtils.h"
 #include "Tracing.h"
@@ -274,6 +275,7 @@ struct EnvironmentVariables {
 							//	DYLD_PRINT_APIS					==> gLogAPIs
 							//	DARLING_DYLD_OBJC_LOG			==> gLogObjCNotifications (Darling only, own prefix: see processDarlingLogVariable)
 							//	DARLING_DYLD_POLICY_LOG			==> gLogCachePolicy (Darling only, own prefix: see processDarlingLogVariable)
+							//	DARLING_DYLD_TRACE_GOT_MISSES	==> gTraceGotMisses (Darling only, arm64, =1: see processDarlingLogVariable)
 							//	DYLD_IGNORE_PREBINDING			==> gLinkContext.prebindUsage
 							//	DYLD_PREBIND_DEBUG				==> gLinkContext.verbosePrebinding
 							//	DYLD_NEW_LOCAL_SHARED_REGIONS	==> gLinkContext.sharedRegionMode
@@ -339,6 +341,9 @@ bool								gLogAPIs = false;
 bool								gLogObjCNotifications = false;
 bool								gObjCPtrauthDisabled = false;
 bool								gLogCachePolicy = false;
+#if defined(__arm64__)
+static bool							gTraceGotMisses = false;	// DARLING_DYLD_TRACE_GOT_MISSES=1: see DarlingGotTrace.h
+#endif
 bool								gObjCRuntimeIsSharedCache = false;
 #if SUPPORT_ACCELERATE_TABLES
 bool								gLogAppAPIs = false;
@@ -1934,6 +1939,32 @@ static void darlingTimingReport(const char* when)
 		us(s.noload), (unsigned long long)s.noload.calls, (unsigned long long)s.noload.items);
 }
 
+#if defined(__arm64__)
+// For the GOT trace logger, which may run inside malloc or with any lock held: no lock here. The mapped ranges are an append-only list
+// that findMappedRange reads without one (as findImageContainingAddress does), and the accelerate-table lookup only reads the cache.
+static bool gotTraceResolveCaller(uintptr_t address, const char** path, uintptr_t* machHeader)
+{
+  #if SUPPORT_ACCELERATE_TABLES
+	if ( sAllCacheImagesProxy != NULL ) {
+		const mach_header* mh;
+		const char* cachePath;
+		unsigned index;
+		if ( sAllCacheImagesProxy->addressInCache((const void*)address, &mh, &cachePath, &index) ) {
+			*path = cachePath;
+			*machHeader = (uintptr_t)mh;
+			return true;
+		}
+	}
+  #endif
+	const ImageLoader* image = findMappedRange(address);
+	if ( image == NULL )
+		return false;
+	*path = image->getPath();
+	*machHeader = (uintptr_t)image->machHeader();
+	return true;
+}
+#endif
+
 static void overrideSplitCacheGotSlotsImpl();
 static void overrideSplitCacheGotSlots()
 {
@@ -1995,6 +2026,22 @@ static void overrideSplitCacheGotSlotsImpl()
 		// a real cache leaves thousands of symbols to the cache (an empty libswiftCore stand-in: 3843): one line per exporter, not per symbol
 		struct { uint64_t count; const char* first[3]; } initialUndefined = { 0, { nullptr, nullptr, nullptr } };	// names point into the cache's string table, which stays mapped
 		__block decltype(initialUndefined) undefined = initialUndefined;
+#if defined(__arm64__)
+		// Diagnostic: a CODE export that nothing defines gets a thunk that logs its first call and jumps to the cache's definition.
+		uint64_t (^traceMissing)(const char*, uint64_t) = nullptr;
+		if ( gTraceGotMisses ) {
+			dyld3::darling::gotTraceSetCallerResolver(&gotTraceResolveCaller);
+			uint64_t mTime, inode;
+			const mach_header* cacheMh = cache->getIndexedImageEntry(record.cacheImageIndex, mTime, inode);
+			traceMissing = ^(const char* symbol, uint64_t implAddress) {
+				if ( !dyld3::darling::gotTraceOffsetIsCode(cacheMh, implAddress - (uint64_t)(uintptr_t)cacheMh) )
+					return (uint64_t)0;
+				return (uint64_t)dyld3::darling::gotTraceThunk(installPath, symbol, (uintptr_t)implAddress);
+			};
+		}
+#else
+		uint64_t (^traceMissing)(const char*, uint64_t) = nullptr;
+#endif
 		++gDarlingTiming.override_.items;
 		const char* error = cache->overridePatchGotSlots(record.cacheImageIndex, ^(const char* symbol, bool classExport, uint64_t* address) {
 			DarlingScopedTick resolveTick(&gDarlingTiming.resolve);
@@ -2037,7 +2084,7 @@ static void overrideSplitCacheGotSlotsImpl()
 			if ( verbose )
 				dyld::log("dyld: split cache GOT override: neither %s nor a library re-exported with it defines %s, the cache's own definition stays\n", installPath, symbol);
 			return false;
-		}, (done && !anyNewClient) ? (int (^)(uint32_t))nullptr : clientAction, (verbose || gLogCachePolicy) ? &dyld::log : nullptr, &stats);
+		}, (done && !anyNewClient) ? (int (^)(uint32_t))nullptr : clientAction, (verbose || gLogCachePolicy) ? &dyld::log : nullptr, &stats, traceMissing);
 		if ( error != nullptr )
 			halt(mkstringf("split cache GOT override of '%s': %s\n", installPath, error));
 		sSplitCachePatchTotals.plainPatched += stats.plainPatched;
@@ -2915,6 +2962,10 @@ static void processDarlingLogVariable(const char* keyEqualsValue)
 		gLogCachePolicy = true;
 	else if ( (keyLen == strlen("DARLING_DYLD_TIMING")) && (strncmp(keyEqualsValue, "DARLING_DYLD_TIMING", keyLen) == 0) )
 		gDarlingTimingOn = true;
+#if defined(__arm64__)
+	else if ( (keyLen == strlen("DARLING_DYLD_TRACE_GOT_MISSES")) && (strncmp(keyEqualsValue, "DARLING_DYLD_TRACE_GOT_MISSES", keyLen) == 0) )
+		gTraceGotMisses = (strcmp(equals + 1, "1") == 0);
+#endif
 	else if ( (keyLen == strlen("DARLING_DYLD_OBJC_LOG")) && (strncmp(keyEqualsValue, "DARLING_DYLD_OBJC_LOG", keyLen) == 0) )
 		gLogObjCNotifications = true;
 }
