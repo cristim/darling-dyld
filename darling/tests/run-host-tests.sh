@@ -17,3 +17,6 @@ trap 'rm -rf "$tmp"' EXIT
 "$tmp/dyld-free-pool-lookup-overflow"
 "$cxx" -O2 -std=c++17 -Wall -Wextra -Werror "$root/tests/dyld-image-lookup-index.cpp" -o "$tmp/dyld-image-lookup-index"
 "$tmp/dyld-image-lookup-index"
+if command -v ruby >/dev/null 2>&1; then
+	ruby "$root/tests/dyld-fast-triewalk.rb" "$root"
+fi
