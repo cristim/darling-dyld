@@ -298,6 +298,67 @@ int main()
         CHECK(rebase(content, slideInfo({ 0 }, valueAdd), &stats, &signer) == nullptr && r.calls.empty() && stats.authSigned == 0);
     }
 
+    // ---- one page at a time: the same result as the whole table, errors for a bad index, every slot target reported
+    {
+        struct Seen { std::vector<std::pair<uint64_t, uint64_t>> slots; };   // offset in mapping, target
+        auto onSlot = [](void* context, uint64_t offset, uint64_t target) { ((Seen*)context)->slots.push_back({ offset, target }); };
+        std::vector<uint8_t> content(3 * kPage, 0xEE);
+        put(content, 0x10, plain(0x5000, 0x12, 2));
+        put(content, 0x20, authEntry(0x6000, 7, 1, 0, 1));
+        put(content, 0x28, plain(0x7000, 0, 0));
+        put(content, 2 * kPage, plain(0x1000, 0xFF, 1));
+        put(content, 2 * kPage + 8, plain(0x2000, 0, 0));
+        const std::vector<uint8_t> before = content;
+        const std::vector<uint8_t> info = slideInfo({ 0x10, DYLD_CACHE_SLIDE_V5_PAGE_ATTR_NO_REBASE, 0 }, valueAdd);
+        Recorder whole, paged;
+        const dyld_split_signer wholeSigner = { record, &whole }, pagedSigner = { record, &paged };
+        std::vector<uint8_t> all = content;
+        dyld_split_rebase_stats allStats;
+        CHECK(rebase(all, info, &allStats, &wholeSigner) == nullptr);
+
+        dyld_cache_slide_info5 header;
+        CHECK(dyld_split_validate_v5(content.size(), info.data(), info.size(), &header) == nullptr && header.page_starts_count == 3);
+        CHECK_ERROR(dyld_split_validate_v5(content.size(), info.data(), 20, &header), "split cache slide info is truncated");
+        CHECK_ERROR(dyld_split_validate_v5(content.size() - kPage, info.data(), info.size(), &header), "split cache slide info covers more pages than its mapping");
+
+        Seen seen;
+        memset(&stats, 0, sizeof stats);
+        CHECK_ERROR(dyld_split_rebase_v5_page(content.data(), header, 3, kRegion, kRegionSize, info.data(), &pagedSigner, onSlot, &seen, &stats), "split cache slide info page index is out of range");
+        CHECK_ERROR(dyld_split_rebase_v5_page(content.data(), header, 0xFFFFFFFF, kRegion, kRegionSize, info.data(), &pagedSigner, onSlot, &seen, &stats), "split cache slide info page index is out of range");
+        CHECK(content == before && seen.slots.empty() && paged.calls.empty());
+        for (uint32_t page = 0; page != 3; ++page)
+            CHECK(dyld_split_rebase_v5_page(content.data(), header, page, kRegion, kRegionSize, info.data(), &pagedSigner, onSlot, &seen, &stats) == nullptr);
+        CHECK(stats.pagesWithChains == allStats.pagesWithChains && stats.plainRebased == allStats.plainRebased && stats.authSigned == allStats.authSigned);
+        const uint64_t offsets[5] = { 0x10, 0x20, 0x28, 2 * kPage, 2 * kPage + 8 };
+        const uint64_t targets[5] = { valueAdd + 0x5000, valueAdd + 0x6000, valueAdd + 0x7000, valueAdd + 0x1000, valueAdd + 0x2000 };
+        CHECK(seen.slots.size() == 5);
+        if ( seen.slots.size() == 5 ) {
+            for (int i = 0; i != 5; ++i)
+                CHECK(seen.slots[i].first == offsets[i] && seen.slots[i].second == targets[i]);
+            CHECK(at(all, 0x10) == (targets[0] | (0x12ULL << 56)) && at(all, 0x28) == targets[2] && at(all, 2 * kPage + 8) == targets[4]);
+        }
+        CHECK(paged.calls.size() == 1 && whole.calls.size() == 1);
+        if ( paged.calls.size() == 1 && whole.calls.size() == 1 ) {
+            CHECK(paged.calls[0].target == targets[1] && at(content, 0x20) == modelSigned(paged.calls[0]) && at(all, 0x20) == modelSigned(whole.calls[0]));
+            std::vector<uint8_t> a = content, b = all;        // the signed slot embeds its own address in the model
+            put(a, 0x20, 0);
+            put(b, 0x20, 0);
+            CHECK(a == b);
+        }
+        // a null signer still reports authenticated slots, and fails on a bad target before writing
+        Seen none;
+        std::vector<uint8_t> again = before;
+        CHECK(dyld_split_rebase_v5_page(again.data(), header, 0, kRegion, kRegionSize, info.data(), nullptr, onSlot, &none, &stats) == nullptr && none.slots.size() == 3);
+        CHECK(none.slots.size() == 3 && none.slots[1].first == 0x20 && none.slots[1].second == targets[1] && at(again, 0x20) == at(before, 0x20));
+        std::vector<uint8_t> bad = before;
+        put(bad, 0x20, authEntry(kRegionSize + 1, 7, 1, 0, 1));
+        Seen partial;
+        memset(&stats, 0, sizeof stats);
+        CHECK_ERROR(dyld_split_rebase_v5_page(bad.data(), header, 0, kRegion, kRegionSize, info.data(), nullptr, onSlot, &partial, &stats), "split cache slide info target lies outside the cache region");
+        CHECK(at(bad, 0x20) == authEntry(kRegionSize + 1, 7, 1, 0, 1) && stats.authLeftAlone == 0);
+        CHECK(partial.slots.size() == 1 && partial.slots[0].first == 0x10);
+    }
+
     // ---- the host check on an auxiliary vector (AT_HWCAP = 16, HWCAP_PACA = bit 30)
     {
         const char* none = "split cache has authenticated pointers but the host has no pointer authentication (HWCAP_PACA is not set)";

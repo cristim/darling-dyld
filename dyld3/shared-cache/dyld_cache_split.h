@@ -106,6 +106,101 @@ static inline bool dyld_split_slide_target(const dyld_cache_slide_info5& header,
     return true;
 }
 
+// Called once per slot, plain or authenticated (also when a null signer leaves it alone): slotOffsetInMapping is the
+// slot's byte offset in the mapping, target is value_add + runtimeOffset (slide 0).
+typedef void (*dyld_split_slot_fn)(void* context, uint64_t slotOffsetInMapping, uint64_t target);
+
+// Checks the header of a v5 slide info table against a mapping of mappingSize bytes and copies it to *header.
+static inline const char* dyld_split_validate_v5(uint64_t mappingSize, const uint8_t* slideInfo, uint64_t slideInfoSize,
+                                                 dyld_cache_slide_info5* header)
+{
+    if ( slideInfoSize < sizeof(dyld_cache_slide_info5) )
+        return "split cache slide info is truncated";
+    memcpy(header, slideInfo, sizeof(*header));
+    if ( header->version != 5 )
+        return "split cache slide info has an unknown version";
+    const uint64_t pageSize = header->page_size;
+    if ( pageSize < sizeof(uint64_t) || (pageSize & (pageSize - 1)) != 0 || pageSize > UINT16_MAX + 1ULL )
+        return "split cache slide info has an invalid page size";
+    if ( header->page_starts_count > (slideInfoSize - sizeof(*header)) / sizeof(uint16_t) )
+        return "split cache slide info page_starts exceed the slide info";
+    if ( header->page_starts_count > mappingSize / pageSize )
+        return "split cache slide info covers more pages than its mapping";
+    return nullptr;
+}
+
+// Rebases the chain of one page (index page < header.page_starts_count) of a table that dyld_split_validate_v5
+// accepted for this mapping (header and slideInfo must come from that call, slideInfo must stay alive), with the
+// semantics of dyld_split_rebase_v5 below. onSlot, when set, sees every slot as it is rebased.
+static inline const char* dyld_split_rebase_v5_page(uint8_t* mappingContent, const dyld_cache_slide_info5& header,
+                                                    uint32_t page, uint64_t regionStart, uint64_t regionSize,
+                                                    const uint8_t* slideInfo, const dyld_split_signer* signer,
+                                                    dyld_split_slot_fn onSlot, void* onSlotContext,
+                                                    dyld_split_rebase_stats* stats)
+{
+    if ( page >= header.page_starts_count )
+        return "split cache slide info page index is out of range";
+    const uint64_t pageSize = header.page_size;
+    uint16_t start;
+    memcpy(&start, slideInfo + offsetof(dyld_cache_slide_info5, page_starts) + page * sizeof(uint16_t), sizeof(start));
+    if ( start == DYLD_CACHE_SLIDE_V5_PAGE_ATTR_NO_REBASE )
+        return nullptr;
+    if ( (start & 7) != 0 )
+        return "split cache slide info chain start is misaligned";
+    if ( start > pageSize - sizeof(uint64_t) )
+        return "split cache slide info chain starts outside its page";
+    uint8_t* pageContent = mappingContent + (uint64_t)page * pageSize;
+    uint64_t offset = start;
+    for (;;) {
+        uint64_t raw;
+        memcpy(&raw, pageContent + offset, sizeof(raw));
+        dyld_cache_slide_pointer5 pointer;
+        pointer.raw = raw;
+        if ( pointer.auth.auth && signer == nullptr ) {
+            if ( onSlot != nullptr ) {
+                uint64_t target;
+                const char* error = nullptr;
+                if ( !dyld_split_slide_target(header, pointer.auth.runtimeOffset, regionStart, regionSize, &target, &error) )
+                    return error;
+                onSlot(onSlotContext, (uint64_t)page * pageSize + offset, target);
+            }
+            ++stats->authLeftAlone;
+        }
+        else if ( pointer.auth.auth ) {
+            uint64_t target;
+            const char* error = nullptr;
+            if ( !dyld_split_slide_target(header, pointer.auth.runtimeOffset, regionStart, regionSize, &target, &error) )
+                return error;
+            if ( onSlot != nullptr )
+                onSlot(onSlotContext, (uint64_t)page * pageSize + offset, target);
+            if ( (error = signer->sign(signer->context, target, pageContent + offset, pointer.auth.addrDiv != 0,
+                                       (uint16_t)pointer.auth.diversity, pointer.auth.keyIsData ? 2 : 0, &raw)) != nullptr )
+                return error;
+            memcpy(pageContent + offset, &raw, sizeof(raw));
+            ++stats->authSigned;
+        }
+        else {
+            uint64_t target;
+            const char* error = nullptr;
+            if ( !dyld_split_slide_target(header, pointer.regular.runtimeOffset, regionStart, regionSize, &target, &error) )
+                return error;
+            if ( onSlot != nullptr )
+                onSlot(onSlotContext, (uint64_t)page * pageSize + offset, target);
+            raw = target | ((uint64_t)pointer.regular.high8 << 56);
+            memcpy(pageContent + offset, &raw, sizeof(raw));
+            ++stats->plainRebased;
+        }
+        const uint64_t strides = pointer.regular.next;
+        if ( strides == 0 )
+            break;
+        if ( strides * sizeof(uint64_t) > (pageSize - sizeof(uint64_t)) - offset )
+            return "split cache slide info chain leaves its page";
+        offset += strides * sizeof(uint64_t);
+    }
+    ++stats->pagesWithChains;
+    return nullptr;
+}
+
 // Rebases the v5 entries of one mapping in place at its preferred address (slide 0), which is also the address of
 // every slot; the caller guarantees mappingContent is that address when signer is used (mapSplitCachePrivate maps
 // MAP_FIXED at the preferred address and refuses any other). Plain entries become pointers.
@@ -116,67 +211,13 @@ static inline const char* dyld_split_rebase_v5(uint8_t* mappingContent, uint64_t
                                                uint64_t regionSize, const uint8_t* slideInfo, uint64_t slideInfoSize,
                                                const dyld_split_signer* signer, dyld_split_rebase_stats* stats)
 {
-    if ( slideInfoSize < sizeof(dyld_cache_slide_info5) )
-        return "split cache slide info is truncated";
     dyld_cache_slide_info5 header;
-    memcpy(&header, slideInfo, sizeof(header));
-    if ( header.version != 5 )
-        return "split cache slide info has an unknown version";
-    const uint64_t pageSize = header.page_size;
-    if ( pageSize < sizeof(uint64_t) || (pageSize & (pageSize - 1)) != 0 || pageSize > UINT16_MAX + 1ULL )
-        return "split cache slide info has an invalid page size";
-    if ( header.page_starts_count > (slideInfoSize - sizeof(header)) / sizeof(uint16_t) )
-        return "split cache slide info page_starts exceed the slide info";
-    if ( header.page_starts_count > mappingSize / pageSize )
-        return "split cache slide info covers more pages than its mapping";
-    const uint8_t* pageStarts = slideInfo + offsetof(dyld_cache_slide_info5, page_starts);
+    if ( const char* error = dyld_split_validate_v5(mappingSize, slideInfo, slideInfoSize, &header) )
+        return error;
     for (uint32_t page = 0; page != header.page_starts_count; ++page) {
-        uint16_t start;
-        memcpy(&start, pageStarts + page * sizeof(uint16_t), sizeof(start));
-        if ( start == DYLD_CACHE_SLIDE_V5_PAGE_ATTR_NO_REBASE )
-            continue;
-        if ( (start & 7) != 0 )
-            return "split cache slide info chain start is misaligned";
-        if ( start > pageSize - sizeof(uint64_t) )
-            return "split cache slide info chain starts outside its page";
-        uint8_t* pageContent = mappingContent + (uint64_t)page * pageSize;
-        uint64_t offset = start;
-        for (;;) {
-            uint64_t raw;
-            memcpy(&raw, pageContent + offset, sizeof(raw));
-            dyld_cache_slide_pointer5 pointer;
-            pointer.raw = raw;
-            if ( pointer.auth.auth && signer == nullptr ) {
-                ++stats->authLeftAlone;
-            }
-            else if ( pointer.auth.auth ) {
-                uint64_t target;
-                const char* error = nullptr;
-                if ( !dyld_split_slide_target(header, pointer.auth.runtimeOffset, regionStart, regionSize, &target, &error) )
-                    return error;
-                if ( (error = signer->sign(signer->context, target, pageContent + offset, pointer.auth.addrDiv != 0,
-                                           (uint16_t)pointer.auth.diversity, pointer.auth.keyIsData ? 2 : 0, &raw)) != nullptr )
-                    return error;
-                memcpy(pageContent + offset, &raw, sizeof(raw));
-                ++stats->authSigned;
-            }
-            else {
-                uint64_t target;
-                const char* error = nullptr;
-                if ( !dyld_split_slide_target(header, pointer.regular.runtimeOffset, regionStart, regionSize, &target, &error) )
-                    return error;
-                raw = target | ((uint64_t)pointer.regular.high8 << 56);
-                memcpy(pageContent + offset, &raw, sizeof(raw));
-                ++stats->plainRebased;
-            }
-            const uint64_t strides = pointer.regular.next;
-            if ( strides == 0 )
-                break;
-            if ( strides * sizeof(uint64_t) > (pageSize - sizeof(uint64_t)) - offset )
-                return "split cache slide info chain leaves its page";
-            offset += strides * sizeof(uint64_t);
-        }
-        ++stats->pagesWithChains;
+        if ( const char* error = dyld_split_rebase_v5_page(mappingContent, header, page, regionStart, regionSize, slideInfo,
+                                                           signer, nullptr, nullptr, stats) )
+            return error;
     }
     return nullptr;
 }
