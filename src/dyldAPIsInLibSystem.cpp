@@ -2038,9 +2038,10 @@ dyld_process_t dyld_process_create_for_current_task(void)
 
 dyld_process_t dyld_process_create_for_task(mach_port_t task, kern_return_t* kr)
 {
+    // KERN_FAILURE is what a Mac answers for a task it cannot read (probe X71: MACH_PORT_NULL and a bogus port)
     if ( task != mach_task_self() ) {
         if ( kr != nullptr )
-            *kr = KERN_NOT_SUPPORTED;
+            *kr = KERN_FAILURE;
         return nullptr;
     }
     dyld_process_t process = dyld_process_create_for_current_task();
