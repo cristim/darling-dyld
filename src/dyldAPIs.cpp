@@ -2460,6 +2460,7 @@ uint32_t _dyld_objc_class_count(void)
 	return (classes != nullptr) ? classes->classCount() : 0;
 }
 
+#if !__ppc__
 struct _dyld_section_info_result _dyld_lookup_section_info(const struct mach_header* mh,
 														   _dyld_section_location_info_t locationHandle,
 														   enum _dyld_section_location_kind kind)
@@ -2469,6 +2470,7 @@ struct _dyld_section_info_result _dyld_lookup_section_info(const struct mach_hea
 	(void)locationHandle;
 	return lookupObjCSectionInfo(mh, kind);
 }
+#endif
 
 // libobjc asks for every implementation of a class or protocol name. The cache's version-16 tables hold
 // each implementation's offset from the cache base and the index of the image that defines it; the
