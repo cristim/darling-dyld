@@ -222,4 +222,146 @@ static inline const char* dyld_split_rebase_v5(uint8_t* mappingContent, uint64_t
     return nullptr;
 }
 
+// ---- page ranges, image headers, ownership and closure helpers for processing a split cache lazily
+
+// The slide-info pages [*first, *end) that the segment [segAddress, +segSize) covers in the mapping
+// [mapAddress, +mapSize); a segment of size 0 covers none (*first == *end).
+static inline const char* dyld_split_segment_pages(uint64_t segAddress, uint64_t segSize, uint64_t mapAddress,
+                                                   uint64_t mapSize, uint64_t pageSize, uint64_t* first, uint64_t* end)
+{
+    if ( pageSize == 0 || !dyld_cache_range_contains(mapAddress, mapSize, segAddress, segSize) )
+        return "split cache segment lies outside its mapping";
+    const uint64_t offset = segAddress - mapAddress;
+    *first = offset / pageSize;
+    *end = (segSize == 0) ? *first : (offset + segSize - 1) / pageSize + 1;
+    return nullptr;
+}
+
+// segname is the 16-byte field of the command and not necessarily NUL-terminated.
+typedef void (*dyld_split_segment_fn)(void* context, const char* segname, uint64_t vmAddress, uint64_t vmSize,
+                                      uint32_t maxprot, uint32_t initprot);
+
+// Calls onSegment for each LC_SEGMENT_64 of the 64-bit Mach-O header at header, of which readable bytes may be read.
+// The whole header is validated first, so onSegment is never called for a header that returns an error.
+static inline const char* dyld_split_for_each_segment(const uint8_t* header, uint64_t readable, dyld_split_segment_fn onSegment, void* context)
+{
+    static const uint32_t kMagic64 = 0xFEEDFACF, kSegment64 = 0x19;
+    static const uint64_t kHeaderSize = 32, kSegmentSize = 72;
+    uint32_t magic, sizeofcmds;
+    if ( readable < kHeaderSize )
+        return "split cache image header is truncated";
+    memcpy(&magic, header, sizeof(magic));
+    memcpy(&sizeofcmds, header + 20, sizeof(sizeofcmds));
+    if ( magic != kMagic64 )
+        return "split cache image header has a bad magic";
+    if ( sizeofcmds > readable - kHeaderSize )
+        return "split cache image load commands exceed the readable bytes";
+    for (int emit = 0; emit != 2; ++emit) {
+        for (uint64_t offset = 0; offset != sizeofcmds; ) {
+            uint32_t cmd, cmdsize;
+            if ( sizeofcmds - offset < 8 )
+                return "split cache image load command is truncated";
+            const uint8_t* c = header + kHeaderSize + offset;
+            memcpy(&cmd, c, sizeof(cmd));
+            memcpy(&cmdsize, c + 4, sizeof(cmdsize));
+            if ( cmdsize < 8 || (cmdsize & 7) != 0 || cmdsize > sizeofcmds - offset )
+                return "split cache image load command has an invalid size";
+            if ( cmd == kSegment64 ) {
+                uint64_t vmAddress, vmSize;
+                uint32_t maxprot, initprot;
+                if ( cmdsize < kSegmentSize )
+                    return "split cache image segment command is too small";
+                memcpy(&vmAddress, c + 24, sizeof(vmAddress));
+                memcpy(&vmSize, c + 32, sizeof(vmSize));
+                memcpy(&maxprot, c + 56, sizeof(maxprot));
+                memcpy(&initprot, c + 60, sizeof(initprot));
+                if ( vmSize > UINT64_MAX - vmAddress )
+                    return "split cache image segment overflows";
+                if ( emit )
+                    onSegment(context, (const char*)c + 8, vmAddress, vmSize, maxprot, initprot);
+            }
+            offset += cmdsize;
+        }
+    }
+    return nullptr;
+}
+
+// A bit set over caller-provided words; bits >= bitCount are refused.
+static inline bool dyld_split_bit_set(uint64_t* words, uint64_t bitCount, uint64_t bit)
+{
+    if ( bit >= bitCount )
+        return false;
+    words[bit / 64] |= 1ULL << (bit % 64);
+    return true;
+}
+static inline bool dyld_split_bit_test(const uint64_t* words, uint64_t bitCount, uint64_t bit)
+{
+    return bit < bitCount && (words[bit / 64] >> (bit % 64) & 1) != 0;
+}
+
+// The cache range [start, end) of one image, in a table sorted by start with no overlaps.
+struct dyld_split_image_range {
+    uint64_t    start;
+    uint64_t    end;
+    uint32_t    image;
+};
+
+static inline bool dyld_split_find_owner(const dyld_split_image_range* ranges, uint64_t count, uint64_t target, uint32_t* image)
+{
+    uint64_t lo = 0, hi = count;                        // the last range with start <= target
+    while ( lo < hi ) {
+        const uint64_t mid = lo + (hi - lo) / 2;
+        if ( ranges[mid].start <= target )
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    if ( lo == 0 || target >= ranges[lo - 1].end )
+        return false;
+    *image = ranges[lo - 1].image;
+    return true;
+}
+
+typedef void (*dyld_split_edge_fn)(void* edgeContext, uint32_t toImage);
+// Processes the unprocessed pages of image and reports through edge the target image of every slot it processes,
+// whichever image owns the slot (pages can be shared). Returns an error string or null.
+typedef const char* (*dyld_split_process_fn)(void* context, uint32_t image, dyld_split_edge_fn edge, void* edgeContext);
+
+struct dyld_split_walk {
+    uint32_t*   stack;
+    uint32_t    depth;
+    uint64_t*   visited;
+    uint32_t    imageCount;
+    bool        bad;
+};
+
+static inline void dyld_split_walk_edge(void* edgeContext, uint32_t to)
+{
+    dyld_split_walk* w = (dyld_split_walk*)edgeContext;
+    if ( to >= w->imageCount ) {
+        w->bad = true;
+        return;
+    }
+    if ( dyld_split_bit_test(w->visited, w->imageCount, to) )
+        return;
+    dyld_split_bit_set(w->visited, w->imageCount, to);
+    w->stack[w->depth++] = to;
+}
+
+// Processes start and every image reachable from it that visited does not have yet, once each. A visited bit means
+// "enqueued". An error leaves the lazy state unrecoverable (pages already processed never report their edges again),
+// so the caller must halt. imageCount bits in visited; stack must hold imageCount entries.
+static inline const char* dyld_split_visit_closure(uint32_t start, uint32_t imageCount, uint64_t* visited, uint32_t* stack,
+                                                   dyld_split_process_fn process, void* context)
+{
+    dyld_split_walk w = { stack, 0, visited, imageCount, false };
+    dyld_split_walk_edge(&w, start);
+    while ( w.depth != 0 && !w.bad ) {
+        const uint32_t image = w.stack[--w.depth];
+        if ( const char* error = process(context, image, dyld_split_walk_edge, &w) )
+            return error;
+    }
+    return w.bad ? "split cache image reference is out of range" : nullptr;
+}
+
 #endif // __DYLD_CACHE_SPLIT__
