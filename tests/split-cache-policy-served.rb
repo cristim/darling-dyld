@@ -61,6 +61,7 @@ Dir.mktmpdir('shared-cache-precedence-wiring-') do |dir|
     struct mach_header { uint32_t magic; };
     typedef struct mach_header macho_header;
     struct dyld_cache_image_info { uint64_t address,modTime,inode; uint32_t pathFileOffset,pad; };
+    struct dyld_cache_mapping_info { uint64_t address,size,fileOffset; uint32_t maxProt,initProt; };
     namespace dyld3 {
       namespace closure {
         const unsigned kFormatVersion = 1;
@@ -71,7 +72,7 @@ Dir.mktmpdir('shared-cache-precedence-wiring-') do |dir|
       enum Platform { kPlatformMacOS = 1 };
       struct MachOFile { bool loadableIntoProcess(Platform, const char*) const { return true; } static const char* platformName(Platform) { return "macOS"; } };
       struct DyldSharedCache {
-        struct Header { unsigned formatVersion=2,mappingOffset=0x200,imagesOffset=0,imagesCount=0; uint64_t dylibsImageArrayAddr=0,dylibsTrieAddr=1,dylibsTrieSize=1; bool dylibsExpectedOnDisk=false; } header;
+        struct Header { unsigned formatVersion=2,mappingCount=0,mappingOffset=0x200,imagesOffset=0,imagesCount=0; uint64_t dylibsImageArrayAddr=0,dylibsTrieAddr=1,dylibsTrieSize=1; bool dylibsExpectedOnDisk=false; } header;
         bool split = true;
         bool isSplitCache() const { return split; }
         const dyld_cache_image_info* imageTable(uint32_t& count) const { count = header.imagesCount; return (const dyld_cache_image_info*)((const char*)this + header.imagesOffset); }
