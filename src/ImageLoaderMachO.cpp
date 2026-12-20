@@ -65,6 +65,7 @@ extern "C" void __simple_kprintf(const char* format, ...);
 #endif
 #include "Tracing.h"
 #include "dyld2.h"
+#include "MissingSymbolTrace.h"
 
 // <rdar://problem/8718137> use stack guard random value to add padding between dylibs
 extern "C" long __stack_chk_guard;
@@ -426,18 +427,20 @@ void ImageLoaderMachO::sniffLoadCommands(const macho_header* mh, const char* pat
 	if  ( dynSymbTabCmd == NULL )
 		throw "malformed mach-o image: missing LC_DYSYMTAB";
 
-	uint32_t  linkeditFileOffsetStart = (uint32_t)linkeditSegCmd->fileoff;
-	uint32_t  linkeditFileOffsetEnd = (uint32_t)linkeditSegCmd->fileoff + (uint32_t)linkeditSegCmd->filesize;
+	uint64_t linkeditFileOffsetStart = linkeditSegCmd->fileoff;
+	if ( linkeditSegCmd->filesize > UINT64_MAX - linkeditFileOffsetStart )
+		throw "malformed mach-o image: __LINKEDIT file size wraps";
+	uint64_t linkeditFileOffsetEnd = linkeditFileOffsetStart + linkeditSegCmd->filesize;
 
 	if ( !inCache && (dyldInfoCmd != NULL) && context.strictMachORequired ) {
 		// validate all LC_DYLD_INFO chunks fit in LINKEDIT and don't overlap
-		uint32_t offset = linkeditFileOffsetStart;
+		uint64_t offset = linkeditFileOffsetStart;
 		if ( dyldInfoCmd->rebase_size != 0 ) {
 			if ( dyldInfoCmd->rebase_size & 0x80000000 )
 				throw "malformed mach-o image: dyld rebase info size overflow";
 			if ( dyldInfoCmd->rebase_off < offset )
 				throw "malformed mach-o image: dyld rebase info underruns __LINKEDIT";
-			offset = dyldInfoCmd->rebase_off + dyldInfoCmd->rebase_size;
+			offset = (uint64_t)dyldInfoCmd->rebase_off + dyldInfoCmd->rebase_size;
 			if ( offset > linkeditFileOffsetEnd )
 				throw "malformed mach-o image: dyld rebase info overruns __LINKEDIT";
 		}
@@ -446,7 +449,7 @@ void ImageLoaderMachO::sniffLoadCommands(const macho_header* mh, const char* pat
 				throw "malformed mach-o image: dyld bind info size overflow";
 			if ( dyldInfoCmd->bind_off < offset )
 				throw "malformed mach-o image: dyld bind info overlaps rebase info";
-			offset = dyldInfoCmd->bind_off + dyldInfoCmd->bind_size;
+			offset = (uint64_t)dyldInfoCmd->bind_off + dyldInfoCmd->bind_size;
 			if ( offset > linkeditFileOffsetEnd )
 				throw "malformed mach-o image: dyld bind info overruns __LINKEDIT";
 		}
@@ -455,7 +458,7 @@ void ImageLoaderMachO::sniffLoadCommands(const macho_header* mh, const char* pat
 				throw "malformed mach-o image: dyld weak bind info size overflow";
 			if ( dyldInfoCmd->weak_bind_off < offset )
 				throw "malformed mach-o image: dyld weak bind info overlaps bind info";
-			offset = dyldInfoCmd->weak_bind_off + dyldInfoCmd->weak_bind_size;
+			offset = (uint64_t)dyldInfoCmd->weak_bind_off + dyldInfoCmd->weak_bind_size;
 			if ( offset > linkeditFileOffsetEnd )
 				throw "malformed mach-o image: dyld weak bind info overruns __LINKEDIT";
 		}
@@ -464,7 +467,7 @@ void ImageLoaderMachO::sniffLoadCommands(const macho_header* mh, const char* pat
 				throw "malformed mach-o image: dyld lazy bind info size overflow";
 			if ( dyldInfoCmd->lazy_bind_off < offset )
 				throw "malformed mach-o image: dyld lazy bind info overlaps weak bind info";
-			offset = dyldInfoCmd->lazy_bind_off + dyldInfoCmd->lazy_bind_size;
+			offset = (uint64_t)dyldInfoCmd->lazy_bind_off + dyldInfoCmd->lazy_bind_size;
 			if ( offset > linkeditFileOffsetEnd )
 				throw "malformed mach-o image: dyld lazy bind info overruns __LINKEDIT";
 		}
@@ -473,7 +476,7 @@ void ImageLoaderMachO::sniffLoadCommands(const macho_header* mh, const char* pat
 				throw "malformed mach-o image: dyld export info size overflow";
 			if ( dyldInfoCmd->export_off < offset )
 				throw "malformed mach-o image: dyld export info overlaps lazy bind info";
-			offset = dyldInfoCmd->export_off + dyldInfoCmd->export_size;
+			offset = (uint64_t)dyldInfoCmd->export_off + dyldInfoCmd->export_size;
 			if ( offset > linkeditFileOffsetEnd )
 				throw "malformed mach-o image: dyld export info overruns __LINKEDIT";
 		}
@@ -483,7 +486,7 @@ void ImageLoaderMachO::sniffLoadCommands(const macho_header* mh, const char* pat
 		// validate all LC_DYLD_CHAINED_FIXUPS chunks fit in LINKEDIT and don't overlap
 		if ( chainedFixupsCmd->dataoff < linkeditFileOffsetStart )
 			throw "malformed mach-o image: dyld chained fixups info underruns __LINKEDIT";
-		if ( (chainedFixupsCmd->dataoff + chainedFixupsCmd->datasize) > linkeditFileOffsetEnd )
+		if ( ((uint64_t)chainedFixupsCmd->dataoff + chainedFixupsCmd->datasize) > linkeditFileOffsetEnd )
 			throw "malformed mach-o image: dyld chained fixups info overruns __LINKEDIT";
 	}
 
@@ -491,7 +494,7 @@ void ImageLoaderMachO::sniffLoadCommands(const macho_header* mh, const char* pat
 		// validate all LC_DYLD_EXPORTS_TRIE chunks fit in LINKEDIT and don't overlap
 		if ( exportsTrieCmd->dataoff < linkeditFileOffsetStart )
 			throw "malformed mach-o image: dyld chained fixups info underruns __LINKEDIT";
-		if ( (exportsTrieCmd->dataoff + exportsTrieCmd->datasize) > linkeditFileOffsetEnd )
+		if ( ((uint64_t)exportsTrieCmd->dataoff + exportsTrieCmd->datasize) > linkeditFileOffsetEnd )
 			throw "malformed mach-o image: dyld chained fixups info overruns __LINKEDIT";
 	}
 
@@ -1686,12 +1689,14 @@ static const unsigned kMaxReExportDepth = 16;
 
 const ImageLoader::Symbol* ImageLoaderMachO::findExportedSymbol(const char* name, bool searchReExports, const char* thisPath, const ImageLoader** foundIn, const ExportLookup* parent) const
 {
+	if ( mst::gScanActive && mst::scanLookupSeen(this, name, searchReExports) )
+		return NULL;
 	// Track this lookup's ancestry, not global/thread ownership. Include the
 	// symbol name because re-export trie entries may rename the requested symbol.
 	unsigned depth = 0;
 	for (const ExportLookup* p = parent; p != nullptr; p = p->parent) {
 		if ( p->image == this && p->searchReExports == searchReExports
-		  && strcmp(p->name, name) == 0 )
+		  && !mst::gScanActive && strcmp(p->name, name) == 0 )
 			return NULL;
 		++depth;
 	}
@@ -1705,6 +1710,8 @@ const ImageLoader::Symbol* ImageLoaderMachO::findExportedSymbol(const char* name
 	
 	if ( searchReExports ) {
 		for(unsigned int i=0; i < libraryCount(); ++i){
+			if ( mst::gScanActive )
+				mst::noteScanVisit();
 			if ( libReExported(i) ) {
 				ImageLoader* image = libImage(i);
 				if ( image != NULL ) {

@@ -23,6 +23,8 @@
 namespace mst {
 
 bool gEnabled = false;
+bool gScanActive = false;
+bool gScanBudgetHit = false;
 
 static const char kDefaultLogSubdir[] = "Library/Logs/Darling/MissingSymbols";
 
@@ -34,6 +36,13 @@ static const size_t MST_MAX_LOG     = 16 * 1024 * 1024;
 static const size_t MST_MAX_RECORD  = 6 * (MST_MAX_NAME + MST_MAX_PATH + MST_MAX_PATH) + 64;
 static const size_t MST_MAX_EXE     = 64;
 static const unsigned MST_NAME_RETRIES = 16;
+
+// Candidate iterations and memo probes share the signed traversal budget.
+static const uint64_t MST_MAX_VISITS = 1000000;
+static const uint64_t MST_MAX_IMPORTS = 1000000;
+static const size_t MST_LOOKUP_SLOTS = 4096;
+// Cleaned per scan; a collision drops one name (documented, not a security boundary).
+static const size_t MST_DEDUPE_SLOTS = 4096;
 
 #if __arm64e__
 static const char kArch[] = "arm64e";
@@ -49,6 +58,10 @@ static const char kArch[] = "i386";
 
 static const char kFraming[] = "{\"v\":1,\"kind\":\"missing\",\"sym\":\"\",\"lib\":\"\",\"from\":\"\",\"arch\":\"\"}\n";
 static const char kFinal[] = "{\"v\":1,\"kind\":\"truncated\"}\n";
+static const char kScanSkipped[] = "{\"v\":1,\"kind\":\"scan_skipped\"}\n";
+static const char kScanBudget[] = "{\"v\":1,\"kind\":\"truncated\",\"reason\":\"scan_budget\"}\n";
+static const size_t MST_TERMINAL_RESERVE = sizeof(kScanSkipped) + sizeof(kFinal) - 2;
+static_assert(MST_TERMINAL_RESERVE >= sizeof(kScanBudget) - 1, "terminal reserve must fit the budget marker");
 static_assert(6 * ((MST_MAX_NAME - 1) + 2 * (MST_MAX_PATH - 1)) + (sizeof(kFraming) - 1) + (sizeof(kArch) - 1) <= MST_MAX_RECORD,
               "record buffer too small for the longest escaped record");
 
@@ -59,6 +72,21 @@ static bool   sStopped;
 static size_t sLogBytes;
 static size_t sRecords;
 static char   sRecord[MST_MAX_RECORD];
+
+static bool   sScanned;         // the first-miss image scan already ran
+static uint64_t sScanVisits;
+struct ScanLookupSlot {
+	const ImageLoader* image;
+	const char* name;
+	uint32_t generation;
+	bool searchReExports;
+};
+static ScanLookupSlot sScanLookups[MST_LOOKUP_SLOTS];
+static uint32_t sScanLookupGeneration;
+static uint64_t sScanImports;
+static bool sScanUnsupported;
+struct DedupeSlot { uint64_t hash; bool used; };
+static DedupeSlot sDedupe[MST_DEDUPE_SLOTS];
 
 // Darling's stat reports every file as owned by the emulated uid, so owner checks
 // read the Linux owner with statx and compare it with the Linux euid.
@@ -376,25 +404,280 @@ static size_t formatRecord(const char* symbol, const char* referencedFrom, const
 	return p - sRecord;
 }
 
-void recordMissing(const char* symbol, const char* referencedFrom, const char* expectedIn)
+// Writes one "missing" record. The caller holds the global dyld lock.
+static void writeMissingRecord(const char* symbol, const char* referencedFrom, const char* expectedIn)
 {
-	GlobalDyldLock lock;
 	if ( sStopped )
 		return;
 	if ( sLogFd < 0 && !createLogFile() )
 		return;
-	if ( sRecords == MST_MAX_RECORDS ) {
+	if ( sRecords >= MST_MAX_RECORDS ) {
 		writeFinal();
 		return;
 	}
 	size_t len = formatRecord(symbol, referencedFrom, expectedIn);
 	// Keep room for the final record so the file never passes MST_MAX_LOG.
-	if ( sLogBytes + len > MST_MAX_LOG - (sizeof(kFinal) - 1) ) {
+	if ( sLogBytes + len > MST_MAX_LOG - MST_TERMINAL_RESERVE ) {
 		writeFinal();
 		return;
 	}
 	writeLine(sRecord, len);
 	++sRecords;
+}
+
+void recordMissing(const char* symbol, const char* referencedFrom, const char* expectedIn)
+{
+	GlobalDyldLock lock;
+	writeMissingRecord(symbol, referencedFrom, expectedIn);
+}
+
+// Writes one fixed "closed kind" record (scan_skipped, scan_budget). The caller holds the lock.
+static void writeClosedRecord(const char* line, size_t len, bool stopAfter)
+{
+	if ( sStopped )
+		return;
+	if ( sLogFd < 0 && !createLogFile() )
+		return;
+	if ( !stopAfter && sRecords >= MST_MAX_RECORDS ) {
+		writeFinal();
+		return;
+	}
+	if ( sLogBytes + len > MST_MAX_LOG ) {
+		sStopped = true;
+		return;
+	}
+	writeLine(line, len);
+	++sRecords;
+	if ( stopAfter )
+		sStopped = true;
+}
+
+static uint64_t fnv1a(const char* a, const char* b)
+{
+	uint64_t h = 1469598103934665603ULL;
+	for ( const unsigned char* p = (const unsigned char*)a; *p != '\0'; ++p ) {
+		noteScanVisit();
+		h ^= *p;
+		h *= 1099511628211ULL;
+	}
+	h ^= 0;
+	h *= 1099511628211ULL;
+	for ( const unsigned char* p = (const unsigned char*)b; *p != '\0'; ++p ) {
+		noteScanVisit();
+		h ^= *p;
+		h *= 1099511628211ULL;
+	}
+	return h;
+}
+
+// Adds name\0lib to the per-scan dedupe table; returns true when it was already present.
+static bool dedupeSeenAdd(const char* name, const char* lib)
+{
+	if ( lib == NULL )
+		lib = "";
+	if ( !fits(name, MST_MAX_NAME) || !fits(lib, MST_MAX_PATH) )
+		return false;
+	uint64_t h = fnv1a(name, lib);
+	size_t i = (size_t)h & (MST_DEDUPE_SLOTS - 1);
+	for ( size_t probes = 0; probes < MST_DEDUPE_SLOTS; ++probes ) {
+		noteScanVisit();
+		if ( !sDedupe[i].used ) {
+			sDedupe[i].used = true;
+			sDedupe[i].hash = h;
+			return false;
+		}
+		if ( sDedupe[i].hash == h )
+			return true;
+		i = (i + 1) & (MST_DEDUPE_SLOTS - 1);
+	}
+	return false;
+}
+
+// An over-cap initial trigger is written as a truncated record but never enters the dedupe table,
+// so the scan would rediscover and write it again. ctx is the borrowed {symbol, expectedIn} of the
+// trigger; only those two fields are compared, never referencedFrom.
+static bool sameBytes(const char* a, const char* b)
+{
+	for ( ; ; ++a, ++b ) {
+		noteScanVisit();
+		if ( *a != *b )
+			return false;
+		if ( *a == '\0' )
+			return true;
+	}
+}
+
+static bool isInitialTrigger(const void* ctx, const char* name, const char* lib)
+{
+	if ( ctx == NULL )
+		return false;
+	const char* const* trigger = (const char* const*)ctx;
+	return sameBytes(trigger[0], name) && sameBytes(trigger[1], lib);
+}
+
+static void reportImport(void* ctx, const char* symbolName, const char* expectedIn, const char* referencedFrom)
+{
+	if ( sStopped )
+		return;
+	if ( isInitialTrigger(ctx, symbolName, expectedIn) )
+		return;
+	if ( dedupeSeenAdd(symbolName, expectedIn) )
+		return;
+	writeMissingRecord(symbolName, referencedFrom, expectedIn);
+}
+
+static void scanBudgetExceeded()
+{
+	gScanBudgetHit = true;
+	throw "missing-symbol trace: scan budget exceeded";
+}
+
+void noteScanVisit()
+{
+	if ( gScanActive && ++sScanVisits > MST_MAX_VISITS )
+		scanBudgetExceeded();
+}
+
+bool scanNameInPool(const char* name, size_t available)
+{
+	for ( size_t i = 0; i < available; ++i ) {
+		noteScanVisit();
+		if ( name[i] == '\0' )
+			return true;
+	}
+	return false;
+}
+
+void beginScanImport()
+{
+	if ( ++sScanImports > MST_MAX_IMPORTS )
+		scanBudgetExceeded();
+	++sScanLookupGeneration;
+}
+
+bool scanControlFailure()
+{
+	return gScanActive && (gScanBudgetHit || sScanUnsupported);
+}
+
+bool scanLookupSeen(const ImageLoader* image, const char* name, bool searchReExports)
+{
+	noteScanVisit();
+	uint64_t hash = (uintptr_t)image ^ (searchReExports ? 1 : 0);
+	size_t length = 0;
+	for ( ; ; ++length ) {
+		noteScanVisit();
+		if ( name[length] == '\0' )
+			break;
+		hash = (hash ^ (unsigned char)name[length]) * 1099511628211ULL;
+	}
+	size_t index = (size_t)hash & (MST_LOOKUP_SLOTS - 1);
+	for ( size_t probe = 0; probe < MST_LOOKUP_SLOTS; ++probe ) {
+		noteScanVisit();
+		ScanLookupSlot& slot = sScanLookups[index];
+		if ( slot.generation != sScanLookupGeneration ) {
+			slot = { image, name, sScanLookupGeneration, searchReExports };
+			return false;
+		}
+		if ( slot.image == image && slot.searchReExports == searchReExports ) {
+			size_t i = 0;
+			for ( ; i <= length; ++i ) {
+				noteScanVisit();
+				if ( slot.name[i] != name[i] )
+					break;
+			}
+			if ( i > length )
+				return true;
+		}
+		index = (index + 1) & (MST_LOOKUP_SLOTS - 1);
+	}
+	scanBudgetExceeded();
+	return false;
+}
+
+void unsupportedScan()
+{
+	sScanUnsupported = true;
+	throw "missing-symbol trace: accelerated cache scan unsupported";
+}
+
+class ActiveScan {
+public:
+	ActiveScan()
+	{
+		memset(sScanLookups, 0, sizeof(sScanLookups));
+		sScanLookupGeneration = 0;
+		sScanVisits = 0;
+		sScanImports = 0;
+		gScanBudgetHit = false;
+		sScanUnsupported = false;
+		gScanActive = true;
+	}
+	~ActiveScan()
+	{
+		gScanActive = false;
+		sScanLookupGeneration = 0;
+	}
+};
+
+// The first-miss scan (PLAN 2.4). The caller holds the global dyld lock; it is released when
+// recordAndScan returns, before the caller's throwSymbolNotFound.
+static void runScan(const char* triggerSym, const char* triggerLib)
+{
+	if ( !dyld::gLinkContext.strictMachORequired ) {
+		dyld::log("dyld: missing-symbol trace: image scan skipped, the main executable does not require strict Mach-O loading (built for an SDK before macOS 10.15)\n");
+		writeClosedRecord(kScanSkipped, sizeof(kScanSkipped) - 1, false);
+		return;
+	}
+	bool skipped = false;
+	{
+		ActiveScan active;
+		try {
+			const char* const trigger[2] = { triggerSym, triggerLib };
+			memset(sDedupe, 0, sizeof(sDedupe));
+			dedupeSeenAdd(triggerSym, triggerLib);
+			uint32_t count = dyld::getImageCount();
+			for ( uint32_t i = 0; i < count && !sStopped; ++i ) {
+				noteScanVisit();
+				ImageLoader* image = dyld::getIndexedImage(i);
+				if ( image == NULL )
+					continue;
+				if ( image->getState() < dyld_image_state_rebased )
+					continue;
+				try {
+					if ( !image->mstScanImports(dyld::gLinkContext, &reportImport, (void*)trigger) )
+						skipped = true;
+				}
+				catch ( const char* message ) {
+					if ( gScanBudgetHit || sScanUnsupported )
+						throw;
+					free((void*)message);
+					skipped = true;
+				}
+			}
+		}
+		catch ( const char* ) {
+			skipped = true;
+		}
+	}
+	if ( gScanBudgetHit ) {
+		dyld::log("dyld: missing-symbol trace: scan work budget exhausted, the trace is incomplete\n");
+		writeClosedRecord(kScanBudget, sizeof(kScanBudget) - 1, true);
+	}
+	else if ( skipped ) {
+		dyld::log("dyld: missing-symbol trace: unsupported or malformed image scan skipped, the trace is incomplete\n");
+		writeClosedRecord(kScanSkipped, sizeof(kScanSkipped) - 1, false);
+	}
+}
+
+void recordAndScan(const char* symbol, const char* referencedFrom, const char* expectedIn)
+{
+	GlobalDyldLock lock;
+	writeMissingRecord(symbol, referencedFrom, expectedIn);
+	if ( !sScanned && !sStopped ) {
+		sScanned = true;
+		runScan(symbol, expectedIn);
+	}
 }
 
 } // namespace mst

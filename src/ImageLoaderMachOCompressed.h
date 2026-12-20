@@ -83,6 +83,7 @@ protected:
 	virtual uint32_t*					segmentCommandOffsets() const;
 	virtual	void						rebase(const LinkContext& context, uintptr_t slide);
 	virtual const ImageLoader::Symbol*	findShallowExportedSymbol(const char* name, const ImageLoader** foundIn, const ExportLookup* parent = nullptr) const;
+	virtual bool						mstScanImports(const LinkContext& context, MstImportReporter report, void* ctx);
 	virtual bool						containsSymbol(const void* addr) const;
 	virtual uintptr_t					exportedSymbolAddress(const LinkContext& context, const Symbol* symbol, const ImageLoader* requestor, bool runResolver) const;
 	virtual bool						exportedSymbolIsWeakDefintion(const Symbol* symbol) const;
@@ -110,6 +111,10 @@ private:
 
 	void								eachLazyBind(const LinkContext& context, bind_handler);
 	void								eachBind(const LinkContext& context, bind_handler);
+
+	static void							mstDecideImport(const ImageLoaderMachOCompressed* self, const LinkContext& context,
+														const char* symbolName, int libOrdinal, bool weakImport,
+														MstImportReporter report, void* ctx);
 
 
 										ImageLoaderMachOCompressed(const macho_header* mh, const char* path, unsigned int segCount,

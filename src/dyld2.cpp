@@ -4607,6 +4607,8 @@ static bool findExportedSymbol(const char* name, bool onlyInCoalesced, const Ima
 	const ImageLoader::Symbol* firstNonWeakSym = NULL;
 	const size_t imageCount = sAllImages.size();
 	for(size_t i=0; i < imageCount; ++i) {
+		if ( mst::gScanActive )
+			mst::noteScanVisit();
 		ImageLoader* anImage = sAllImages[i];
 		// the use of inserted libraries alters search order
 		// so that inserted libraries are found before the main executable

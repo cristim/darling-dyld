@@ -474,6 +474,12 @@ public:
 	virtual const Symbol*				findExportedSymbol(const char* name, bool searchReExports, const ImageLoader** foundIn) const {
 											return findExportedSymbol(name, searchReExports, this->getPath(), foundIn);
 										}
+
+									// Missing-symbol tracing: the first-miss scan calls this to enumerate
+									// the image's imports and report each one that cannot be resolved.
+	typedef void						(*MstImportReporter)(void* ctx, const char* symbolName, const char* expectedIn, const char* referencedFrom);
+	virtual bool						mstScanImports(const LinkContext& context, MstImportReporter report, void* ctx) { return false; }
+
 	
 										// gets address of implementation (code) of the specified exported symbol
 	virtual uintptr_t					getExportedSymbolAddress(const Symbol* sym, const LinkContext& context, 

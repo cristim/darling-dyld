@@ -897,6 +897,8 @@ const struct macho_nlist* ImageLoaderMachOClassic::binarySearch(const char* key,
 
 const ImageLoader::Symbol* ImageLoaderMachOClassic::findShallowExportedSymbol(const char* name, const ImageLoader** foundIn, const ExportLookup* parent) const
 {
+	if ( mst::gScanActive )
+		mst::unsupportedScan();
 	const struct macho_nlist* sym = NULL;
 	if ( fDynamicInfo->tocoff == 0 )
 		sym = binarySearch(name, fStrings, &fSymbolTable[fDynamicInfo->iextdefsym], fDynamicInfo->nextdefsym);

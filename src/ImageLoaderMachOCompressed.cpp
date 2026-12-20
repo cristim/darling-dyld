@@ -494,6 +494,8 @@ const ImageLoader::Symbol* ImageLoaderMachOCompressed::findShallowExportedSymbol
 			// re-export from another dylib, lookup there
 			const uintptr_t ordinal = read_uleb128(p, end);
 			const char* importedName = (char*)p;
+			if ( mst::gScanActive && !mst::scanNameInPool(importedName, end - p) )
+				throw "malformed export trie re-export name";
 			while ( (p < end) && (*p != '\0') )
 				++p;
 			if ( p == end )
@@ -650,7 +652,7 @@ uintptr_t ImageLoaderMachOCompressed::resolveFlat(const LinkContext& context, co
 		// definition can't be found anywhere, ok because it is weak, just return 0
 		return 0;
 	}
-	mst::onMissing(symbolName, this->getPath(), "flat namespace");
+	mst::onCompressedMissing(symbolName, this->getPath(), "flat namespace");
 	throwSymbolNotFound(context, symbolName, this->getPath(), "", "flat namespace");
 }
 
@@ -749,7 +751,7 @@ uintptr_t ImageLoaderMachOCompressed::resolveWeak(const LinkContext& context, co
 		// definition can't be found anywhere, ok because it is weak, just return 0
 		return 0;
 	}
-	mst::onMissing(symbolName, this->getPath(), "weak");
+	mst::onCompressedMissing(symbolName, this->getPath(), "weak");
 	throwSymbolNotFound(context, symbolName, this->getPath(), "", "weak");
 }
 
@@ -785,7 +787,7 @@ uintptr_t ImageLoaderMachOCompressed::resolveTwolevel(const LinkContext& context
 		strcpy(versMismatch, msg);
 		::free((void*)msg);
 	}
-	mst::onMissing(symbolName, this->getPath(), definedInImage->getPath());
+	mst::onCompressedMissing(symbolName, this->getPath(), definedInImage->getPath());
 	throwSymbolNotFound(context, symbolName, this->getPath(), versMismatch, definedInImage->getPath());
 }
 
@@ -1075,6 +1077,97 @@ void ImageLoaderMachOCompressed::doApplyFixups(const LinkContext& context, const
 		throw strdup(diag.errorMessage());
 }
 
+// One imported symbol of the scan: report it when it cannot be found, checking existence only
+// and never taking an address, so no guest resolver or interposing code runs (PLAN 2.4).
+void ImageLoaderMachOCompressed::mstDecideImport(const ImageLoaderMachOCompressed* self, const LinkContext& context,
+												 const char* symbolName, int libOrdinal, bool weakImport,
+												 MstImportReporter report, void* ctx)
+{
+	mst::beginScanImport();
+	if ( symbolName == NULL || symbolName[0] == '\0' )
+		return;
+	if ( weakImport )
+		return;
+	const char* from = self->getPath();
+	const ImageLoader::Symbol* sym = nullptr;
+	const ImageLoader* foundIn = nullptr;
+	const char* lib = NULL;
+	bool resolved = false;
+	if ( context.bindFlat || (libOrdinal == BIND_SPECIAL_DYLIB_FLAT_LOOKUP) ) {
+		resolved = context.flatExportFinder(symbolName, &sym, &foundIn);
+		if ( !resolved && self->isBundle() && self->hasHiddenExports() ) {
+			const ImageLoader* selfFoundIn = nullptr;
+			if ( !mst::scanLookupSeen(self, symbolName, false) )
+				resolved = (self->findShallowExportedSymbol(symbolName, &selfFoundIn) != nullptr);
+		}
+		lib = "flat namespace";
+	}
+	else if ( libOrdinal == BIND_SPECIAL_DYLIB_WEAK_LOOKUP ) {
+		resolved = context.coalescedExportFinder(symbolName, &sym, &foundIn, nullptr);
+		if ( !resolved && self->isBundle() && self->hasHiddenExports() ) {
+			const ImageLoader* selfFoundIn = nullptr;
+			if ( !mst::scanLookupSeen(self, symbolName, false) )
+				resolved = (self->findShallowExportedSymbol(symbolName, &selfFoundIn) != nullptr);
+		}
+		lib = "weak";
+	}
+	else if ( libOrdinal == BIND_SPECIAL_DYLIB_MAIN_EXECUTABLE ) {
+		if ( context.mainExecutable == NULL )
+			return;
+		resolved = (context.mainExecutable->findExportedSymbol(symbolName, true, &foundIn) != nullptr);
+		lib = context.mainExecutable->getPath();
+	}
+	else if ( libOrdinal == BIND_SPECIAL_DYLIB_SELF ) {
+		resolved = (self->findExportedSymbol(symbolName, true, from, &foundIn) != nullptr);
+		lib = from;
+	}
+	else if ( libOrdinal > 0 && (unsigned)libOrdinal <= self->libraryCount() ) {
+		const ImageLoader* target = self->libImage((unsigned)libOrdinal - 1);
+		if ( target == NULL )
+			return;  // dependent dylib not loaded yet (PLAN Q3)
+		resolved = (target->findExportedSymbol(symbolName, true, &foundIn) != nullptr);
+		lib = target->getPath();
+	}
+	else {
+		return;  // unknown special ordinal; nothing to report
+	}
+	if ( !resolved )
+		report(ctx, symbolName, lib, from);
+}
+
+bool ImageLoaderMachOCompressed::mstScanImports(const LinkContext& context, MstImportReporter report, void* ctx)
+{
+	// Encodings the scan cannot walk safely (PLAN 2.4): old-arm64e chains live in __DATA, and
+	// threaded binds (arm64e only) are not the opcode stream eachBind expects.
+	if ( fChainedFixups != NULL && fDyldInfo != NULL )
+		return false;
+	if ( fDyldInfo != NULL && ((machHeader()->cpusubtype & ~CPU_SUBTYPE_MASK) == CPU_SUBTYPE_ARM64E) )
+		return false;
+
+	if ( fChainedFixups != NULL ) {
+		__block Diagnostics diag;
+		const dyld3::MachOAnalyzer* ma = (dyld3::MachOAnalyzer*)machHeader();
+		ma->forEachChainedFixupTarget(diag, ^(int libOrdinal, const char* symbolName, uint64_t addend, bool weakImport, bool& stop) {
+			mstDecideImport(this, context, symbolName, libOrdinal, weakImport, report, ctx);
+		});
+		return !diag.hasError();
+	}
+
+	if ( fDyldInfo != NULL ) {
+		bind_handler handler = ^uintptr_t(const LinkContext& ctx2, ImageLoaderMachOCompressed* image, uintptr_t addr, uint8_t type,
+										  const char* symbolName, uint8_t symbolFlags, intptr_t addend, long libraryOrdinal,
+										  ExtraBindData* extraBindData, const char* msg, LastLookup* last, bool runResolver) {
+			mstDecideImport(image, ctx2, symbolName, (int)libraryOrdinal, (symbolFlags & BIND_SYMBOL_FLAGS_WEAK_IMPORT) != 0, report, ctx);
+			return 0;
+		};
+		eachBind(context, handler);
+		eachLazyBind(context, handler);
+		return true;
+	}
+
+	return false;
+}
+
 void ImageLoaderMachOCompressed::registerInterposing(const LinkContext& context)
 {
 	// mach-o files advertise interposing by having a __DATA __interpose section
@@ -1269,6 +1362,8 @@ void ImageLoaderMachOCompressed::eachBind(const LinkContext& context, bind_handl
 		const uint8_t* p = start;
 		bool done = false;
 		while ( !done && (p < end) ) {
+			if ( mst::gScanActive )
+				mst::noteScanVisit();
 			uint8_t immediate = *p & BIND_IMMEDIATE_MASK;
 			uint8_t opcode = *p & BIND_OPCODE_MASK;
 			++p;
@@ -1297,6 +1392,8 @@ void ImageLoaderMachOCompressed::eachBind(const LinkContext& context, bind_handl
 				case BIND_OPCODE_SET_SYMBOL_TRAILING_FLAGS_IMM:
 					symbolName = (char*)p;
 					symboFlags = immediate;
+					if ( mst::gScanActive && !mst::scanNameInPool(symbolName, end - p) )
+						throw "malformed binding symbol name";
 					while ( (p < end) && (*p != '\0') )
 						++p;
 					if ( p == end )
@@ -1391,6 +1488,8 @@ void ImageLoaderMachOCompressed::eachBind(const LinkContext& context, bind_handl
 					}
                     break;
                 case BIND_OPCODE_THREADED:
+					if ( mst::gScanActive )
+						mst::unsupportedScan();
                     if (sizeof(intptr_t) != 8) {
                         dyld::throwf("BIND_OPCODE_THREADED require 64-bit");
                         return;
@@ -1455,11 +1554,15 @@ void ImageLoaderMachOCompressed::eachBind(const LinkContext& context, bind_handl
                     }
                     break;
 				default:
+					if ( mst::gScanActive )
+						throw "malformed binding opcode";
 					dyld::throwf("bad bind opcode %d in bind info", *p);
 			}
 		}
 	}
 	catch (const char* msg) {
+		if ( mst::scanControlFailure() )
+			throw;
 		const char* newMsg = dyld::mkstringf("%s in %s", msg, this->getPath());
 		free((void*)msg);
 		throw newMsg;
@@ -1484,6 +1587,8 @@ void ImageLoaderMachOCompressed::eachLazyBind(const LinkContext& context, bind_h
 		const uint8_t* p = start;
 		bool done = false;
 		while ( !done && (p < end) ) {
+			if ( mst::gScanActive )
+				mst::noteScanVisit();
 			uint8_t immediate = *p & BIND_IMMEDIATE_MASK;
 			uint8_t opcode = *p & BIND_OPCODE_MASK;
 			++p;
@@ -1509,6 +1614,8 @@ void ImageLoaderMachOCompressed::eachLazyBind(const LinkContext& context, bind_h
 				case BIND_OPCODE_SET_SYMBOL_TRAILING_FLAGS_IMM:
 					symbolName = (char*)p;
 					symboFlags = immediate;
+					if ( mst::gScanActive && !mst::scanNameInPool(symbolName, end - p) )
+						throw "malformed lazy binding symbol name";
 					while ( (p < end) && (*p != '\0') )
 						++p;
 					if ( p == end )
@@ -1553,12 +1660,16 @@ void ImageLoaderMachOCompressed::eachLazyBind(const LinkContext& context, bind_h
 				case BIND_OPCODE_DO_BIND_ADD_ADDR_IMM_SCALED:
 				case BIND_OPCODE_DO_BIND_ULEB_TIMES_SKIPPING_ULEB:
 				default:
+					if ( mst::gScanActive )
+						throw "malformed lazy binding opcode";
 					dyld::throwf("bad lazy bind opcode %d", *p);
 			}
 		}
 	}  
 
 	catch (const char* msg) {
+		if ( mst::scanControlFailure() )
+			throw;
 		const char* newMsg = dyld::mkstringf("%s in %s", msg, this->getPath());
 		free((void*)msg);
 		throw newMsg;
