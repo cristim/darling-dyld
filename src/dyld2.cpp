@@ -335,6 +335,7 @@ bool								gLogAPIs = false;
 bool								gLogObjCNotifications = false;
 bool								gObjCPtrauthDisabled = false;
 bool								gLogCachePolicy = false;
+bool								gDiagNoPlainPatch = false; // scratch diagnostic: DARLING_DYLD_NO_PLAIN_PATCH=1
 bool								gObjCRuntimeIsSharedCache = false;
 #if SUPPORT_ACCELERATE_TABLES
 bool								gLogAppAPIs = false;
@@ -1920,7 +1921,7 @@ static void overrideSplitCacheGotSlots()
 		if ( clientActions.size() <= index )
 			clientActions.resize(index + 1, DyldSharedCache::kPlainClientIgnore);
 		const bool seen = (index < sCacheImagesSeen.size()) && sCacheImagesSeen[index];
-		clientActions[index] = seen ? DyldSharedCache::kPlainClientRunning : DyldSharedCache::kPlainClientPatch;
+		clientActions[index] = gDiagNoPlainPatch ? DyldSharedCache::kPlainClientIgnore : (seen ? DyldSharedCache::kPlainClientRunning : DyldSharedCache::kPlainClientPatch);
 		anyNewClient |= !seen;
 	}
 	const uint8_t* actions = clientActions.data();
@@ -2925,6 +2926,9 @@ static void checkEnvironmentVariables(const char* envp[])
 		else if ( (strncmp(keyEqualsValue, "DARLING_DYLD_COLLECT_MISSING=", 29) == 0) && gLinkContext.allowEnvVarsPrint && !issetugid() ) {
 			dyld3::darling::collectMissingEnable(&keyEqualsValue[29]);
 			sEnv.DYLD_BIND_AT_LAUNCH = dyld3::darling::collectMissingEnabled() || sEnv.DYLD_BIND_AT_LAUNCH;
+		}
+		else if ( strcmp(keyEqualsValue, "DARLING_DYLD_NO_PLAIN_PATCH=1") == 0 ) {
+			gDiagNoPlainPatch = true;
 		}
 		else if ( !ptrauthDisableDecided && (strcmp(keyEqualsValue, "DARLING_DISABLE_PTRAUTH=1") == 0) ) {
 			ptrauthDisableDecided = true;

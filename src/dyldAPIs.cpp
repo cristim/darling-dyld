@@ -1599,8 +1599,14 @@ bool static callerIsNonOSApp(void* callerAddress, const char** shortName)
 
 void* dlopen_internal(const char* path, int mode, void* callerAddress)
 {
-	if ( dyld::gLogAPIs )
+	if ( dyld::gLogAPIs ) {
 		dyld::log("%s(%s, 0x%08X)\n", __func__, ((path==NULL) ? "NULL" : path), mode);
+		Dl_info ci;
+		if ( dladdr(callerAddress, &ci) != 0 )
+			dyld::log("  caller %p image=%s off=0x%lx\n", callerAddress, ci.dli_fname, (unsigned long)((uintptr_t)callerAddress - (uintptr_t)ci.dli_fbase));
+		else
+			dyld::log("  caller %p (no image)\n", callerAddress);
+	}
 
 #if SUPPORT_ACCELERATE_TABLES
 	if ( dyld::gLogAppAPIs ) {
