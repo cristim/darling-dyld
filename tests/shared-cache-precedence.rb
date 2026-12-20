@@ -24,10 +24,11 @@ Dir.mktmpdir('shared-cache-precedence-') do |dir|
     #define TARGET_OS_IPHONE 0
     struct mach_header {};
     struct dyld_cache_image_info { uint64_t address,modTime,inode; uint32_t pathFileOffset,pad; };
+    struct dyld_cache_mapping_info { uint64_t address,size,fileOffset; uint32_t maxProt,initProt; };
     namespace dyld3 {
     namespace closure { const unsigned kFormatVersion=1; struct Image { uintptr_t cacheOffset() const { return 0; } const char *path() const { return ""; } }; struct ImageArray { const Image *imageForNum(uint32_t) const { return nullptr; } }; }
     struct DyldSharedCache {
-      struct Header { unsigned formatVersion=2,mappingOffset=0x200,imagesOffset=0,imagesCount=0; uint64_t dylibsImageArrayAddr=0,dylibsTrieAddr=1,dylibsTrieSize=1; } header;
+      struct Header { unsigned formatVersion=2,mappingCount=0,mappingOffset=0x200,imagesOffset=0,imagesCount=0; uint64_t dylibsImageArrayAddr=0,dylibsTrieAddr=1,dylibsTrieSize=1; } header;
       bool split=true;
       bool isSplitCache() const { return split; }
       const dyld_cache_image_info *imageTable(uint32_t &count) const { count=header.imagesCount; return (const dyld_cache_image_info*)((const char*)this+header.imagesOffset); }

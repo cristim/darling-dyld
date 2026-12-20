@@ -1642,6 +1642,19 @@ bool findInSharedCacheImage(const SharedCacheLoadInfo& loadInfo, const char* dyl
             results->cacheImageIndex = aliasIndex;
             return true;
         }
+        // A valid trie of a single-file cache lists every image path and alias, so its miss is final and the scan below
+        // would only repeat it. A split cache keeps the scan: the table can hold images the trie does not list.
+        // Tests: tests/dyld-shared-cache-trie.cpp (single file), tests/split-cache-find-image.py (split).
+        if ( !loadInfo.loadAddress->isSplitCache()
+          && loadInfo.loadAddress->header.mappingCount > 0
+          && loadInfo.loadAddress->header.mappingOffset >= 0x118
+          && loadInfo.loadAddress->header.mappingOffset <= 0x1000
+          && loadInfo.loadAddress->header.dylibsTrieAddr != 0
+          && loadInfo.loadAddress->header.dylibsTrieSize != 0 ) {
+            const dyld_cache_mapping_info* mappings = (const dyld_cache_mapping_info*)((const char*)loadInfo.loadAddress + loadInfo.loadAddress->header.mappingOffset);
+            if ( mappings[0].fileOffset == 0 )
+                return false;
+        }
         for (const dyld_cache_image_info* p = start; p != end; ++p) {
 #if TARGET_OS_IPHONE
             // on iOS, inode is used to hold hash of path
