@@ -1116,9 +1116,11 @@ struct _dyld_objc_notify_mapped_info {
 typedef void (*_dyld_objc_notify_mapped2)(unsigned count, const struct _dyld_objc_notify_mapped_info infos[]);
 typedef void (*_dyld_objc_notify_init2)(const struct _dyld_objc_notify_mapped_info* info);
 
+#if __BLOCKS__
 typedef void (^_dyld_objc_mark_image_mutable)(uint32_t objcImageIndex);
 typedef void (*_dyld_objc_notify_mapped3)(unsigned count, const struct _dyld_objc_notify_mapped_info infos[],
                                           _dyld_objc_mark_image_mutable callback);
+#endif /* __BLOCKS__ */
 
 struct _dyld_objc_callbacks
 {
@@ -1134,6 +1136,8 @@ struct _dyld_objc_callbacks_v2
     _dyld_objc_notify_patch_class   patches;
 };
 
+// v3 and v4 take a block, so they exist only where the compiler has Blocks (the ppc slices build with GCC)
+#if __BLOCKS__
 struct _dyld_objc_callbacks_v3
 {
     uintptr_t                       version; // == 3
@@ -1151,6 +1155,7 @@ struct _dyld_objc_callbacks_v4
     _dyld_objc_notify_unmapped      unmapped;   // signed IB, "_dyld_objc_notify_unmapped2"
     _dyld_objc_notify_patch_class   patches;    // signed IB, "_dyld_objc_notify_patch_class2"
 };
+#endif /* __BLOCKS__ */
 
 // Exists in Mac OS X 13.0 and later; accepts versions 2 through 4 and halts on any other.
 extern void _dyld_objc_register_callbacks(const struct _dyld_objc_callbacks*);
