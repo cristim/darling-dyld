@@ -151,6 +151,7 @@ PRELUDE = <<~'CPP'
   #include <stdlib.h>
 
   enum { LC_SEGMENT_64 = 0x19 };
+  enum : uint32_t { MH_MAGIC_64 = 0xfeedfacf };
 
   struct mach_header {
     uint32_t magic, cputype, cpusubtype, filetype, ncmds, sizeofcmds, flags;

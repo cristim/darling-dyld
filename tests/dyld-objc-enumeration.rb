@@ -56,6 +56,8 @@ ENUMERATION_CALL = source_span(CALLOUTS, 'typedef void (*ObjCEnumerationInvoke)'
 GATE_START = '// The cache holds objc tables for its own libobjc only'
 gate_from = APIS.index(GATE_START) or abort 'src/dyldAPIs.cpp: the objc runtime gate not found'
 gate_to = APIS.index('struct _dyld_section_info_result _dyld_lookup_section_info', gate_from) or abort 'src/dyldAPIs.cpp: lookup after the gate not found'
+# the dyld executable's lookup sits inside #if !__ppc__ (b70eba8): the span stops before that guard too
+gate_to -= "#if !__ppc__\n".length if APIS[0...gate_to].end_with?("#if !__ppc__\n")
 TABLE_SPIS = APIS[gate_from...gate_to]
 # The registration entry points: the old-shape one and the one that latches the gate.
 REGISTER_START = 'void _dyld_objc_notify_register(_dyld_objc_notify_mapped'
