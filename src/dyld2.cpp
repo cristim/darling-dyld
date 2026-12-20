@@ -5982,7 +5982,7 @@ static bool mapSplitSharedCache(const macho_header* mainExecutableMH)
 		else {
 			memset(&rebased, 0, sizeof(rebased));
 			rebased.dir = sSharedCacheSplitRebasedDir;
-			// 0 means no policy; the contents of a policy file must be hashed in here once one is read on this path
+			// 0: the policy and the per-launch lists act on the private pages after the file is written, never on its bytes
 			rebased.policyHash = 0;
 			// A dyld without LC_UUID leaves the UUID zero, which the mapper refuses loudly
 			((dyld3::MachOFile*)&__dso_handle)->getUuid(rebased.dyldUuid);

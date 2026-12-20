@@ -421,6 +421,12 @@ Dir.mktmpdir('shared-cache-precedence-wiring-') do |dir|
       // the prefixed spelling is itself a cache image (not allow-listed) while the plain spelling, /usr/lib/libz.dylib, is: its own decision
       CHECK(!cannotOverride("/System/iOSSupport/usr/lib/libz.dylib") && cannotOverride(kLibzAlias));
       CHECK(cannotOverride(kLibz) && !cannotOverride(kObjc));
+      // the plain-spelling fallback goes through the per-launch lists too: FROM_DARLING lifts its pin, FROM_CACHE adds one
+      setLists("/usr/lib/libz.1.dylib", nullptr);
+      CHECK(!cannotOverride("/System/iOSSupport/usr/lib/libz.1.dylib"));
+      setLists(nullptr, "/usr/lib/libobjc.A.dylib");
+      CHECK(cannotOverride("/System/iOSSupport/usr/lib/libobjc.A.dylib"));
+      setLists(nullptr, nullptr);
       // not a Catalyst process: the root is stripped like any other (Darling's prefix) and the lookup already pins
       dyld::gLinkContext.iOSonMac = false;
       CHECK(cannotOverride("/System/iOSSupport/usr/lib/libz.1.dylib"));
