@@ -13,6 +13,8 @@ runtime = File.read("#{root}/dyld3/SharedCacheRuntime.cpp")
 runtime_h = File.read("#{root}/dyld3/SharedCacheRuntime.h")
 without_root = dyld2[/^static const char\* pathWithoutRoot\(.*?^\}/m] or abort 'pathWithoutRoot missing'
 pin_fn = dyld2[/^static bool cacheImageIsPinned\(.*?^\}/m] or abort 'cacheImageIsPinned missing'
+ios_root = dyld2[/^static const char\* pathWithoutIOSMacRoot\(.*?^\}/m] or abort 'pathWithoutIOSMacRoot missing'
+spelling = dyld2[/^static bool findInSharedCacheImageBySpelling\(.*?^\}/m] or abort 'findInSharedCacheImageBySpelling missing'
 load5 = dyld2[/^static ImageLoader\* loadPhase5load\(.*?^\}/m] or abort 'loadPhase5load missing'
 relative = dyld2[/^static bool isFileRelativePath\(.*?^\}/m] or abort 'isFileRelativePath missing'
 records = (dyld2[/^static std::vector<DiskOverrideOfCacheImage> sDiskOverridesOfCacheImages;.*?^\}/m] or abort 'override vector missing') + "\n" +
@@ -38,8 +40,10 @@ Dir.mktmpdir('shared-cache-precedence-wiring-') do |dir|
     #include <assert.h>
     #include <stdio.h>
     #include <errno.h>
+    #include <stdlib.h>
     #include <sys/stat.h>
     #include <sys/types.h>
+    #include <limits.h>
     #include <string>
     #include <vector>
     #include <map>
@@ -75,6 +79,7 @@ Dir.mktmpdir('shared-cache-precedence-wiring-') do |dir|
         bool hasImagePath(const char* path, uint32_t& index) const {
           if ( !strcmp(path, "/usr/lib/libz.dylib") || !strcmp(path, "/usr/lib/libz.1.dylib") ) { index = 0; return true; }
           if ( !strcmp(path, "/usr/lib/libobjc.A.dylib") ) { index = 1; return true; }
+          if ( !strcmp(path, "/System/iOSSupport/usr/lib/libcatalyst.dylib") || !strcmp(path, "/System/iOSSupport/usr/lib/libz.dylib") ) { index = 2; return true; }
           return false;
         }
         bool hasNonOverridablePath(const char*) const { return false; }
@@ -89,6 +94,8 @@ Dir.mktmpdir('shared-cache-precedence-wiring-') do |dir|
       static std::map<std::string, int> gDisk;             // path -> inode of the file at that path
       int stat(const char* path, struct ::stat* sb) {
         auto it = gDisk.find(path);
+        char followed[PATH_MAX];   // like the real call, a symlink answers for the file it points to
+        if ( it == gDisk.end() && ::realpath(path, followed) != nullptr ) it = gDisk.find(followed);
         if ( it == gDisk.end() ) { errno = ENOENT; return -1; }   // like the real call, leaves sb untouched
         memset(sb, 0, sizeof(*sb)); sb->st_ino = it->second; sb->st_mtime = 777; return 0;
       }
@@ -96,7 +103,7 @@ Dir.mktmpdir('shared-cache-precedence-wiring-') do |dir|
     using namespace dyld3;
     class ImageLoader {
     public:
-      struct LinkContext { bool allowEnvVarsPath = true; bool verboseLoading = false; const char* const* rootPaths = nullptr; };
+      struct LinkContext { bool allowEnvVarsPath = true; bool verboseLoading = false; bool iOSonMac = false; const char* const* rootPaths = nullptr; };
       int tag = 0;                       // 1 = cache, 2 = disk
       const void* mh = nullptr;
       uint32_t overrides = 0;
@@ -139,6 +146,8 @@ Dir.mktmpdir('shared-cache-precedence-wiring-') do |dir|
       #{records}
       #{in_cache}
       #{without_root}
+      #{ios_root}
+      #{spelling}
       #{load5}
     }
     ImageLoader* ImageLoaderMachO::instantiateFromCache(macho_header*, const char* path, long, const struct stat& sb, ImageLoader::LinkContext&) {
@@ -146,7 +155,7 @@ Dir.mktmpdir('shared-cache-precedence-wiring-') do |dir|
       return newImage(1);
     }
 
-    struct Fixture { DyldSharedCache cache; dyld_cache_image_info images[2]; char libz[32]; char objc[32]; char pad[0x400]; /* the zeroed first mapping that findInSharedCacheImage reads at mappingOffset */ };
+    struct Fixture { DyldSharedCache cache; dyld_cache_image_info images[3]; char libz[32]; char objc[32]; char catalyst[64]; char pad[0x400]; /* the zeroed first mapping that findInSharedCacheImage reads at mappingOffset */ };
     static int failures = 0;
     #define CHECK(cond) do { if (!(cond)) { printf("FAIL line %d: %s\\n", __LINE__, #cond); ++failures; } } while (0)
 
@@ -169,10 +178,12 @@ Dir.mktmpdir('shared-cache-precedence-wiring-') do |dir|
     int main() {
       Fixture f = {};
       strcpy(f.libz, "/usr/lib/libz.1.dylib"); strcpy(f.objc, "/usr/lib/libobjc.A.dylib");
-      f.cache.header.imagesOffset = offsetof(Fixture, images); f.cache.header.imagesCount = 2;
+      strcpy(f.catalyst, "/System/iOSSupport/usr/lib/libcatalyst.dylib");
+      f.cache.header.imagesOffset = offsetof(Fixture, images); f.cache.header.imagesCount = 3;
       f.cache.header.mappingOffset = offsetof(Fixture, pad) + 0x118;   // a zeroed first mapping that no test string can overwrite
       f.images[0].address = 0x100000; f.images[0].pathFileOffset = offsetof(Fixture, libz);
       f.images[1].address = 0x200000; f.images[1].pathFileOffset = offsetof(Fixture, objc);
+      f.images[2].address = 0x300000; f.images[2].pathFileOffset = offsetof(Fixture, catalyst);
       dyld::sSharedCacheLoadInfo = { &f.cache, 0 };
       const char* kLibz = "/usr/lib/libz.1.dylib"; const char* kLibzAlias = "/usr/lib/libz.dylib"; const char* kObjc = "/usr/lib/libobjc.A.dylib";
       ImageLoader* img = nullptr;
@@ -251,6 +262,17 @@ Dir.mktmpdir('shared-cache-precedence-wiring-') do |dir|
       dyld3::gDisk.clear(); dyld3::gDisk[kLibz] = 555;
       CHECK(loadRooted(kLibz, kLibz) == 1 && dyld::seen.cachePath == kLibz);
       dyld::gLinkContext.rootPaths = nullptr;
+      // a Mac Catalyst process (iOSonMac) has root /System/iOSSupport, a real directory the cache indexes by its full path:
+      // the lookup keeps the root. Without iOSonMac the same root is stripped like any other (Darling's prefix, above).
+      static const char* const kIosRoots[] = { "/System/iOSSupport", nullptr };
+      const char* kCatalyst = "/System/iOSSupport/usr/lib/libcatalyst.dylib";
+      dyld::gLinkContext.rootPaths = kIosRoots;
+      dyld3::gDisk.clear();
+      dyld::gLinkContext.iOSonMac = true;
+      CHECK(loadRooted(kCatalyst, kCatalyst) == 1 && dyld::seen.cachePath == kCatalyst);
+      dyld::gLinkContext.iOSonMac = false;
+      CHECK(loadRooted(kCatalyst, kCatalyst) == 0 && dyld::seen.cacheCalls == 0);
+      dyld::gLinkContext.rootPaths = nullptr;
       // no root path: a prefixed-looking path has no cache entry
       dyld3::gDisk.clear(); dyld3::gDisk["/prefix/usr/lib/libz.1.dylib"] = 555;
       CHECK(loadRooted("/prefix/usr/lib/libz.1.dylib", kLibz) == 2 && dyld::seen.cacheCalls == 0);
@@ -319,7 +341,7 @@ Dir.mktmpdir('shared-cache-precedence-wiring-') do |dir|
       // search paths (loadPhase1): FROM_DARLING lifts the pin of an allow-listed image, FROM_CACHE adds one
       {
         auto pinned = [&](const char* path) {
-          #{pinned.gsub('sSharedCacheLoadInfo', 'dyld::sSharedCacheLoadInfo').gsub('cacheImageIsPinned', 'dyld::cacheImageIsPinned')}
+          #{pinned.gsub('sSharedCacheLoadInfo', 'dyld::sSharedCacheLoadInfo').gsub('cacheImageIsPinned', 'dyld::cacheImageIsPinned').gsub('findInSharedCacheImageBySpelling', 'dyld::findInSharedCacheImageBySpelling').gsub('pathWithoutIOSMacRoot', 'dyld::pathWithoutIOSMacRoot')}
           return pathIsInDyldCacheWhichCannotBeOverridden;
         };
         setLists("/usr/lib/libz.1.dylib", nullptr);
@@ -366,7 +388,7 @@ Dir.mktmpdir('shared-cache-precedence-wiring-') do |dir|
 
       // --- loadPhase1: an allow-listed path (any alias) cannot be replaced by a search-path override ---
       auto cannotOverride = [&](const char* path) {
-        #{pinned.gsub('sSharedCacheLoadInfo', 'dyld::sSharedCacheLoadInfo').gsub('cacheImageIsPinned', 'dyld::cacheImageIsPinned')}
+        #{pinned.gsub('sSharedCacheLoadInfo', 'dyld::sSharedCacheLoadInfo').gsub('findInSharedCacheImageBySpelling', 'dyld::findInSharedCacheImageBySpelling').gsub('pathWithoutIOSMacRoot', 'dyld::pathWithoutIOSMacRoot').gsub('cacheImageIsPinned', 'dyld::cacheImageIsPinned')}
         return pathIsInDyldCacheWhichCannotBeOverridden;
       };
       CHECK(cannotOverride(kLibz) && cannotOverride(kLibzAlias));
@@ -374,6 +396,37 @@ Dir.mktmpdir('shared-cache-precedence-wiring-') do |dir|
       f.cache.split = false;
       CHECK(!cannotOverride(kLibz));
       f.cache.split = true;
+      // the path loadPhase0 puts DYLD_ROOT_PATH in front of, and a symlinked spelling of it, are pinned like the cache name
+      {
+        char tmpl[] = "/tmp/pinned-alias-XXXXXX"; char* made = mkdtemp(tmpl); CHECK(made != nullptr);
+        char* realRoot = realpath(made, nullptr); std::string root = realRoot; free(realRoot);
+        system(("mkdir -p '" + root + "/usr/lib' && touch '" + root + "/usr/lib/libz.1.dylib' && ln -s libz.1.dylib '" + root + "/usr/lib/libz-link.dylib' && ln -s libnone.dylib '" + root + "/usr/lib/libdangling.dylib'").c_str());
+        const char* roots[2] = { root.c_str(), nullptr };
+        dyld::gLinkContext.rootPaths = roots;
+        const std::string prefixed = root + kLibz, linked = root + "/usr/lib/libz-link.dylib", dangling = root + "/usr/lib/libdangling.dylib";
+        dyld3::gDisk.clear(); dyld3::gDisk[prefixed] = 1;   // the file the symlink leads to
+        CHECK(cannotOverride(prefixed.c_str()) && cannotOverride(linked.c_str()));
+        CHECK(!cannotOverride(dangling.c_str()));
+        dyld::gLinkContext.rootPaths = nullptr;
+        system(("rm -rf '" + root + "'").c_str());
+      }
+      // a Mac Catalyst process tries /System/iOSSupport + path first (loadPhase0): when the cache has nothing at that spelling,
+      // the attempt is for the macOS image at the plain one and gets its pin
+      dyld::gLinkContext.rootPaths = kIosRoots;
+      dyld::gLinkContext.iOSonMac = true;
+      CHECK(cannotOverride("/System/iOSSupport/usr/lib/libz.1.dylib"));
+      CHECK(!cannotOverride("/System/iOSSupport/usr/lib/libobjc.A.dylib") && !cannotOverride("/System/iOSSupport/usr/lib/libnotincache.dylib"));
+      // a spelling the cache does have decides for itself, whatever the plain one is
+      CHECK(!cannotOverride(kCatalyst));
+      // the prefixed spelling is itself a cache image (not allow-listed) while the plain spelling, /usr/lib/libz.dylib, is: its own decision
+      CHECK(!cannotOverride("/System/iOSSupport/usr/lib/libz.dylib") && cannotOverride(kLibzAlias));
+      CHECK(cannotOverride(kLibz) && !cannotOverride(kObjc));
+      // not a Catalyst process: the root is stripped like any other (Darling's prefix) and the lookup already pins
+      dyld::gLinkContext.iOSonMac = false;
+      CHECK(cannotOverride("/System/iOSSupport/usr/lib/libz.1.dylib"));
+      dyld::gLinkContext.rootPaths = nullptr;
+      // no root at all: a prefixed-looking path is not a cache path
+      CHECK(!cannotOverride("/System/iOSSupport/usr/lib/libz.1.dylib"));
 
       if (failures) { printf("%d failure(s)\\n", failures); return 1; }
       puts("PASS loadPhase5load precedence (split and old caches), stat zeroing, override record, unfiltered lookups, pinned search paths");

@@ -31,7 +31,7 @@ def pins(dyld2)
   errors << 'only a split cache may be overridden' unless
     dyld2.include?('decideImageSource(splitCache ? dyld3::darling::cacheControl() : noOverrides,')
   errors << 'the search-path pin does not go through cacheImageIsPinned' unless
-    dyld2.include?("|| cacheImageIsPinned(path);")
+    dyld2.include?("pathIsACachePath && cacheImageIsPinned(found);")
   errors
 end
 
@@ -259,8 +259,8 @@ PROBES = [
   ['an old cache is overridden too', 'decideImageSource(splitCache ? dyld3::darling::cacheControl() : noOverrides,', 'decideImageSource(dyld3::darling::cacheControl(),', :precedence],
   ['a missing FROM_DARLING file falls back to the cache', "\tif ( source == dyld3::darling::ImageSource::DarlingFileMissing )\n\t\thalt(", "\tif ( false )\n\t\thalt(", :precedence],
   ['the search-path pin ignores the lists', "return dyld3::darling::imageIsPinnedToCache(dyld3::darling::cacheControl(), found.pathInCache, policyPins);", "return policyPins;", :precedence],
-  ['the search-path pin looks at old caches too', "if ( !sSharedCacheLoadInfo.loadAddress->isSplitCache() || !dyld3::findInSharedCacheImage(", "if ( !dyld3::findInSharedCacheImage(", :precedence],
-  ['loadPhase1 ignores the lists', "|| cacheImageIsPinned(path);", "|| dyld3::pathIsPinnedToSharedCache(sSharedCacheLoadInfo, path);", :precedence],
+  ['the search-path pin looks at old caches too', "if ( !sSharedCacheLoadInfo.loadAddress->isSplitCache() || (found.cacheImageIndex == dyld3::kNoCacheImageIndex) )", "if ( found.cacheImageIndex == dyld3::kNoCacheImageIndex )", :precedence],
+  ['loadPhase1 ignores the lists', "pathIsACachePath && cacheImageIsPinned(found);", "pathIsACachePath && dyld3::pathIsPinnedToSharedCache(sSharedCacheLoadInfo, found);", :precedence],
 ].freeze
 
 original = File.read("#{root}/src/dyld2.cpp")
