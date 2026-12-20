@@ -11,12 +11,12 @@ trap 'rm -rf "$tmp"' EXIT
 "$tmp/dylib-arena"
 "$cc" -O1 -Wall -Wextra -I "$root/src" "$here/arm64-subtypes.c" -o "$tmp/arm64-subtypes"
 "$tmp/arm64-subtypes"
+"$cxx" -O2 -std=c++17 -Wall -Wextra -Werror "$root/tests/dyld-image-lookup-index.cpp" -o "$tmp/dyld-image-lookup-index"
+"$tmp/dyld-image-lookup-index"
 "$cxx" -O2 -std=c++17 -Wall -Wextra "$root/tests/dyld-free-pool-lookup.cpp" -o "$tmp/dyld-free-pool-lookup"
 "$tmp/dyld-free-pool-lookup"
 "$cxx" -O2 -std=c++17 -Wall -Wextra -DDYLD_MAX_TRACKED_POOLS=4 "$root/tests/dyld-free-pool-lookup.cpp" -o "$tmp/dyld-free-pool-lookup-overflow"
 "$tmp/dyld-free-pool-lookup-overflow"
-"$cxx" -O2 -std=c++17 -Wall -Wextra -Werror "$root/tests/dyld-image-lookup-index.cpp" -o "$tmp/dyld-image-lookup-index"
-"$tmp/dyld-image-lookup-index"
 if command -v ruby >/dev/null 2>&1; then
 	ruby "$root/tests/dyld-fast-triewalk.rb" "$root"
 fi
