@@ -42,21 +42,31 @@ MAIN = <<~CPP
     poke(other + 0x280 + 40, 8, 5);
     assert(mprotect((void *)other, 4 * 0x4000, PROT_READ) == 0);
     CHECK(permissions(f.gotMapAddr) == "r--p" && permissions(other) == "r--p");
+    // mappings that are not DATA_CONST (the main file's first mapping, the .01 sub-cache's text) must never change
+    const uint64_t plainMaps[] = {0x180000000ull, 0x180000000ull + 0x8000};
+    std::string plainBefore[2];
+    for (int i = 0; i < 2; ++i) plainBefore[i] = permissions(plainMaps[i]);
+    CHECK(plainBefore[1] == "r-xp");
+    auto plainUntouched = [&]() { for (int i = 0; i < 2; ++i) CHECK(permissions(plainMaps[i]) == plainBefore[i]); };
 
     // a writable request: the read-only DATA_CONST mapping of the .03 sub-cache is made writable, the writable-from-the-start one is not touched
     cache->changeDataConstPermissions(mach_task_self(), VM_PROT_READ | VM_PROT_WRITE, quiet);
     CHECK(permissions(f.gotMapAddr) == "rw-p");
     CHECK(permissions(other) == "r--p");
+    plainUntouched();
     cache->changeDataConstPermissions(mach_task_self(), VM_PROT_READ, quiet);
     CHECK(permissions(f.gotMapAddr) == "r--p" && permissions(other) == "r--p");
+    plainUntouched();
 
     // once the second mapping is read-only from the start too, both follow the request
     poke(otherProt, 4, 1);
     assert(mprotect((void *)other, 4 * 0x4000, PROT_READ) == 0);
     cache->changeDataConstPermissions(mach_task_self(), VM_PROT_READ | VM_PROT_WRITE, quiet);
     CHECK(permissions(f.gotMapAddr) == "rw-p" && permissions(other) == "rw-p");
+    plainUntouched();
     cache->changeDataConstPermissions(mach_task_self(), VM_PROT_READ, quiet);
     CHECK(permissions(f.gotMapAddr) == "r--p" && permissions(other) == "r--p");
+    plainUntouched();
     printf(failures ? "RESULT failed (%d)\\n" : "RESULT ok\\n", failures);
     return failures != 0;
   }
