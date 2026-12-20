@@ -60,7 +60,7 @@ int main(int argc, char** argv)
 
     SharedCacheLoadInfo result = {};
     SplitCacheMapStats stats;
-    REQUIRE(mapSplitCachePrivate((dir + "/cache").c_str(), false, &result, &stats, kSplitCacheAuthLeaveAlone));
+    REQUIRE(mapSplitCachePrivate((dir + "/cache").c_str(), false, &result, &stats, kSplitCacheAuthLeaveAlone, nullptr));
     const DyldSharedCache* cache = result.loadAddress;
     REQUIRE((uint64_t)cache == base);
 

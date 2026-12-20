@@ -63,6 +63,7 @@ Dir.mktmpdir('shared-cache-precedence-wiring-') do |dir|
     typedef struct mach_header macho_header;
     struct dyld_cache_image_info { uint64_t address,modTime,inode; uint32_t pathFileOffset,pad; };
     struct dyld_cache_mapping_info { uint64_t address,size,fileOffset; uint32_t maxProt,initProt; };
+    #include "#{root}/dyld3/DarlingCacheControl.cpp"
     namespace dyld3 {
       namespace closure {
         const unsigned kFormatVersion = 1;
@@ -106,7 +107,7 @@ Dir.mktmpdir('shared-cache-precedence-wiring-') do |dir|
     using namespace dyld3;
     class ImageLoader {
     public:
-      struct LinkContext { bool allowEnvVarsPath = true; bool iOSonMac = false; const char* const* rootPaths = nullptr; };
+      struct LinkContext { bool allowEnvVarsPath = true; bool verboseLoading = false; bool iOSonMac = false; const char* const* rootPaths = nullptr; };
       int tag = 0;                       // 1 = cache, 2 = disk
       const void* mh = nullptr;
       uint32_t overrides = 0;
@@ -139,6 +140,8 @@ Dir.mktmpdir('shared-cache-precedence-wiring-') do |dir|
       const char* mkstringf(const char*, ...) { return ""; }
       bool gLogCachePolicy = false;           // DYLD_PRINT_CACHE_POLICY is not exercised here
       void log(const char*, ...) {}
+      // #50's per-launch lists (DarlingCacheControl) sit on the paths extracted here; with no lists set they change nothing
+      __attribute__((noreturn)) void halt(const char* message) { throw std::string(message); }
       __attribute__((noreturn)) void throwf(const char* fmt, ...) { char buf[256]; va_list ap; va_start(ap, fmt); vsnprintf(buf, sizeof buf, fmt, ap); va_end(ap); throw std::string(buf); }
       #{record_struct}
       #{relative}

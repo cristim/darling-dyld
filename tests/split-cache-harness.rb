@@ -27,7 +27,8 @@ module SplitCacheHarness
     split_code = runtime[/^static const uint32_t kDyldSplitMaxFileMappings.*?(?=^#endif \/\/ DARLING$)/m] or abort 'split mapper missing'
     stats_struct = (runtime_h[/enum SplitCacheAuthMode \{.*?^\};/m] or abort 'auth mode enum missing') + "\n" +
                    (runtime_h[/struct SplitCacheMapStats \{.*?^\};/m] or abort 'stats struct missing') + "\n" +
-                   'bool mapSplitCachePrivate(const char*, bool, SharedCacheLoadInfo*, SplitCacheMapStats*, SplitCacheAuthMode);'
+                   (runtime_h[/struct SplitCacheRebasedOptions \{.*?^\};/m] or abort 'rebased options struct missing') + "\n" +
+                   'bool mapSplitCachePrivate(const char*, bool, SharedCacheLoadInfo*, SplitCacheMapStats*, SplitCacheAuthMode, const SplitCacheRebasedOptions* = nullptr);'
     image_funcs = %w[imageTable isSplitCache forEachRegion forEachImage getIndexedImageEntry getIndexedImagePath
                      findMachHeaderImageIndex hasImagePath mappedSize unslidLoadAddress].map do |name|
       cache_src[/^[^\n]*\bDyldSharedCache::#{name}\(.*?^\}/m] or abort "#{name} missing"
@@ -77,8 +78,16 @@ module SplitCacheHarness
       if ( (gFailProtect == 1 && (prot & VM_PROT_WRITE)) || (gFailProtect == 2 && !(prot & VM_PROT_WRITE)) ) return 1;
       return mprotect((void *)address, size, prot & 7) == 0 ? 0 : 1;
     }
+    #include <sys/file.h>
+    #include <sys/resource.h>
+    #include <sys/vfs.h>
+    #include <sys/syscall.h>
+    #include <dirent.h>
     #include "dyld_cache_split.h"
     #include "dyld_cache_ranges.h"
+    #include "dyld_cache_prerebased.h"
+    // the mapper's owner checks call the Darling syscall entry; these tests pass no pre-rebased directory, so the host kernel is enough
+    extern "C" int __linux_syscall(int nr, long a1, long a2, long a3, long a4, long a5, long a6) { long r = ::syscall(nr, a1, a2, a3, a4, a5, a6); return r == -1 ? -errno : (int)r; }
     #if !__GLIBC_PREREQ(2, 38)
     static size_t strlcpy(char *d, const char *s, size_t n) { size_t l=strlen(s); if (n) { size_t c=l<n-1?l:n-1; memcpy(d,s,c); d[c]=0; } return l; }
     #endif

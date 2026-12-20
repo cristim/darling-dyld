@@ -249,7 +249,7 @@ PROBES = [
   ['the start-up check ignores the root', "const char* root = ( gLinkContext.rootPaths != NULL ) ? gLinkContext.rootPaths[0] : \"\";", "const char* root = \"\";", :wiring],
   ['a FROM_DARLING alias is accepted', "(strcmp(found.pathInCache, entry) != 0) )\n\t\t\thalt(mkstringf(\"DARLING_DYLD_FROM_DARLING: '%s' is an alias", "false )\n\t\t\thalt(mkstringf(\"DARLING_DYLD_FROM_DARLING: '%s' is an alias", :wiring],
   ['a FROM_DARLING prefix entry is looked up', "if ( (strchr(entry, '*') != nullptr) || (entry[strlen(entry) - 1] == '/') )\n\t\t\tcontinue;\n\t\t// the cache decides", "if ( (strchr(entry, '*') != nullptr) )\n\t\t\tcontinue;\n\t\t// the cache decides", :wiring],
-  ['the pin looks up the rooted path', "const char* path = pathWithoutRoot(rootedPath);", "const char* path = rootedPath;", :precedence],
+  ['the pin looks up the rooted path', "const char* const asCacheKnowsIt = pathWithoutRoot(path);", "const char* const asCacheKnowsIt = path;", :precedence],
   ['a FROM_DARLING exact name need not exist', "(dyld3::stat(rooted, &statBuf) != 0)", "false", :wiring],
   ['the debug line is always printed', "\tif ( gLinkContext.verboseLoading ) {\n\t\tdyld::log(\"dyld: DARLING_DYLD_SHARED_CACHE=%s", "\tif ( true ) {\n\t\tdyld::log(\"dyld: DARLING_DYLD_SHARED_CACHE=%s", :wiring],
   ['the debug line is never printed', "\tif ( gLinkContext.verboseLoading ) {\n\t\tdyld::log(\"dyld: DARLING_DYLD_SHARED_CACHE=%s", "\tif ( false ) {\n\t\tdyld::log(\"dyld: DARLING_DYLD_SHARED_CACHE=%s", :wiring],
