@@ -135,9 +135,8 @@ int main()
             CHECK(r.cacheImageIndex == kNoCacheImageIndex);
         }
         // an image that is only in the table, not in the trie, is found by the scan, with its position
-        // (main's alias route returns false on a trie miss when the first mapping starts at file offset 0, so the scan is reached
-        // only when that guard does not hold; the guard is switched off here)
-        h.mappingCount = 0;
+        // (a trie miss is final only for a single-file cache: here the first mapping starts at file offset 0, which ends the
+        // search for such a cache, and the split cache still scans)
         {
             gTrie.clear();
             dyld3::SharedCacheFindDylibResults r = fresh();

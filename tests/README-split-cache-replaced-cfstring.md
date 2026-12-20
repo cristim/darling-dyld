@@ -1,5 +1,9 @@
 # split-cache-replaced-cfstring
 
+On the Notes integration tree (int/split-cache-stack-notes-20261220) this test is expected to FAIL: that tree
+keeps the Notes GOT override, which patches only the cache images loaded in the process, not replaced
+cache images that are never loaded, and keeps the cache's class when no stand-in defines it.
+
 Guest test for the plain-patch of replaced cache images. In a split shared cache run, a cache image
 that a Darling stand-in replaces (CoreGraphics, served from disk) still runs for the exports the
 stand-in does not define. Its constant strings (`__cfstring`) have an isa field that points at the
