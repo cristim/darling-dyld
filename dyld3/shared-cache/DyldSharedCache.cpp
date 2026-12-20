@@ -1408,8 +1408,11 @@ static ExportResolution& resolveExportOnce(const PatchTablesV4& t, ExportResolut
     }
     else if ( resolve(symbol, kind == 8, &r.address) )
         r.state = kExportResolved;
-    else
+    else {
         r.state = kExportMissing;
+        if ( logFunc != nullptr )
+            logFunc("dyld: KEPT %s offset=0x%x\n", symbol, t.exports[exportIndex].dylibOffsetOfImpl);
+    }
     return r;
 }
 
