@@ -1371,7 +1371,7 @@ struct PatchWriter {
 // What the override has learned about one export of the exporter: its GOT and its plain locations share one lookup, one log line
 // and one verdict. Kept per export of the exporter's slice, in memory that vm_allocate zero-fills (libdyld has no C++ library).
 namespace {
-enum : uint8_t { kExportUnseen = 0, kExportResolved, kExportNilClass, kExportMissing, kExportKindNotUnderstood };
+enum : uint8_t { kExportUnseen = 0, kExportResolved, kExportMissing, kExportKindNotUnderstood };
 struct ExportResolution { uint64_t address; uint8_t state; };
 struct ExportMemo {
     ExportResolution*   entries = nullptr;
@@ -1392,52 +1392,39 @@ struct ExportMemo {
 };
 }
 
-// The kind bits of the name word follow apple-oss-distributions/dyld common/CachePatching.h (PatchKind: regular 0, cfObj2 1,
-// objcClass 8). CoreFoundation's constant objects (___kCFBooleanTrue/False, ___NSArray0__struct, ___NSDictionary0__struct) are
-// cfObj2 exports; Apple's dyld patches them like regular ones when the root has no eligible __const_cfobj2 object
-// (JustInTimeLoader.cpp, Loader.cpp), so they are overridden here too. Left on the cache's objects, Xcode on Darling aborted with
-// -[__NSArray0 encodeWithCoder:]: unrecognized selector. objcClass exports (the class and metaclass symbols) are patched like
-// regular ones by Apple's dyld when its objc patching does not apply.
-// A class the process's image lacks would stay the cache's class, in an image that is never loaded and whose classes are never
-// registered with objc: the first message aborts with "no class for metaclass" (darlinghq/darling#3437). Those locations become
-// nil (Apple's dyld writes its bad-root marker there instead). A fail-loud stub, which a missing disk import binds to,
-// cannot stand in for a class object, and messaging nil is a no-op. The price is that nil fails silently (isKindOfClass:nil is
-// NO, +alloc returns nil). Only the objc class and metaclass symbols are nilled; other kind 8 exports (Swift metadata,
-// __NSConcrete*Block, __xpc_type_*) the process lacks keep the cache's pointer like a missing regular export.
+// the kind bits of the name word follow apple-oss-distributions/dyld common/CachePatching.h (PatchKind: regular 0, cfObj2 1,
+// objcClass 8). The objc class and class-alias exports (OS_* classes, __xpc_type_*, __NSConcrete*Block) are objcClass exports and are
+// overridden as plain addresses, or cache code compares and messages the cache's classes instead of the substituted library's.
+// CoreFoundation's constant objects (___kCFBooleanTrue/False, ___NSArray0__struct, ___NSDictionary0__struct) are cfObj2 exports;
+// Apple's dyld patches them like regular ones when the root has no eligible __const_cfobj2 object (JustInTimeLoader.cpp, Loader.cpp),
+// so they are overridden here too. Left on the cache's objects, Xcode on Darling aborted with
+// -[__NSArray0 encodeWithCoder:]: unrecognized selector. The other kinds are left alone. The resolver decides whether a class export may be
+// overridden: a plain libsystem_blocks or libxpc substitute leaves the __NSConcrete*Block and __xpc_type_* slots on the cache copy.
 static ExportResolution& resolveExportOnce(const PatchTablesV4& t, ExportResolution* entries, const dyld_cache_image_patches_v4& p, uint32_t exportIndex,
-                                           bool (^resolve)(const char* symbol, uint64_t* address), DyldSharedCache::DataConstLogFunc logFunc,
-                                           DyldSharedCache::PatchOverrideStats* stats)
+                                           bool (^resolve)(const char* symbol, bool classExport, uint64_t* address), DyldSharedCache::DataConstLogFunc logFunc)
 {
-    enum : uint32_t { kPatchKindRegular = 0, kPatchKindCfObj2 = 1, kPatchKindObjcClass = 8 };
     ExportResolution& r = entries[exportIndex - p.exportsStartIndex];
     if ( r.state != kExportUnseen )
         return r;
     const char* symbol = t.names + (t.exports[exportIndex].nameKind & 0x0fffffffu);
+    enum : uint32_t { kPatchKindRegular = 0, kPatchKindCfObj2 = 1, kPatchKindObjCClass = 8 };
     const uint32_t kind = t.exports[exportIndex].nameKind >> 28;
-    if ( (kind != kPatchKindRegular) && (kind != kPatchKindCfObj2) && (kind != kPatchKindObjcClass) ) {
+    if ( (kind != kPatchKindRegular) && (kind != kPatchKindCfObj2) && (kind != kPatchKindObjCClass) ) {
         r.state = kExportKindNotUnderstood;
         if ( logFunc != nullptr )
             logFunc("dyld: locations of '%s' have an export kind (%u) that is not understood, left as the cache's pointers\n", symbol, kind);
     }
-    else if ( resolve(symbol, &r.address) ) {
+    else if ( resolve(symbol, kind == kPatchKindObjCClass, &r.address) )
         r.state = kExportResolved;
-    }
-    else if ( (kind == kPatchKindObjcClass) && ((strncmp(symbol, "_OBJC_CLASS_$_", 14) == 0) || (strncmp(symbol, "_OBJC_METACLASS_$_", 18) == 0)) ) {
-        r.state = kExportNilClass;
-        ++stats->nilClasses;
-        if ( logFunc != nullptr )
-            logFunc("dyld: locations of objc class '%s' are set to nil: the image that stands in for the cache's does not define it\n", symbol);
-    }
-    else {
+    else
         r.state = kExportMissing;
-    }
     return r;
 }
 
 // One location of an exporter's symbol, GOT slot or plain client pointer alike: the symbol's address plus the location's own
 // addend, signed with the location's own key, discriminator and address diversity (an unauthenticated one with its own high7).
 static const char* applyPatchLocation(const PatchMappings& maps, PatchWriter& writer, DyldSharedCache::DataConstLogFunc logFunc, const char* what,
-                                      const DyldSharedCache::PatchLocationV4& loc, uint64_t slotUnslid, uint64_t address, bool nilClass, uint64_t* patched, uint64_t* unexplained)
+                                      const DyldSharedCache::PatchLocationV4& loc, uint64_t slotUnslid, uint64_t address, uint64_t* patched, uint64_t* unexplained)
 {
     if ( !loc.explained ) {
         ++*unexplained;
@@ -1448,17 +1435,14 @@ static const char* applyPatchLocation(const PatchMappings& maps, PatchWriter& wr
     // the signer only has the 48-bit pointer field of an authenticated pointer, and an unauthenticated one keeps its top byte for high7
     if ( (address >> (loc.encoding.authenticated ? 48 : 56)) != 0 )
         return kPatchErrSign;
-    const uint64_t target = nilClass ? 0 : address + loc.encoding.addend;
+    const uint64_t target = address + loc.encoding.addend;
     const PatchMapping* mapping = patchMappingContaining(maps, slotUnslid, sizeof(uint64_t), true);
     if ( (slotUnslid % sizeof(uint64_t) != 0) || (mapping == nullptr)
       || (((mapping->flags & DYLD_CACHE_MAPPING_CONST_DATA) == 0) && ((mapping->initProt & VM_PROT_WRITE) == 0)) )
         return kPatchErrSlot;
     if ( !writer.prepare(mapping) )
         return kPatchErrProtect;
-    if ( nilClass ) {
-        *loc.slot = 0;      // nil is a raw 0 whatever the encoding: there is no target to sign or add an addend to
-    }
-    else if ( loc.encoding.authenticated ) {
+    if ( loc.encoding.authenticated ) {
         // signPointer() numbers the keys IA, IB, DA, DB
         *loc.slot = dyld3::MachOLoaded::ChainedFixupPointerOnDisk::Arm64e::signPointer(target, loc.slot, loc.encoding.usesAddressDiversity,
                         loc.encoding.discriminator, loc.encoding.keyIsData ? 2 : 0);
@@ -1476,17 +1460,28 @@ static uint64_t sPatchedExporters[kMaxPatchableImages / 64];
 static uint64_t sCheckedExporters[kMaxPatchableImages / 64];    // exporters whose tables, plain part included, have been checked once
 static const DyldSharedCache* sPatchedCache;
 
-const char* DyldSharedCache::overridePatchGotSlots(uint32_t imageIndex, bool (^resolve)(const char* symbol, uint64_t* address),
+static void patchedCacheIs(const DyldSharedCache* cache)
+{
+    if ( sPatchedCache != cache ) {
+        memset(sPatchedExporters, 0, sizeof(sPatchedExporters));
+        memset(sCheckedExporters, 0, sizeof(sCheckedExporters));
+        sPatchedCache = cache;
+    }
+}
+
+bool DyldSharedCache::patchOverrideDone(uint32_t imageIndex) const
+{
+    patchedCacheIs(this);
+    return (imageIndex < kMaxPatchableImages) && ((sPatchedExporters[imageIndex / 64] & (1ULL << (imageIndex % 64))) != 0);
+}
+
+const char* DyldSharedCache::overridePatchGotSlots(uint32_t imageIndex, bool (^resolve)(const char* symbol, bool classExport, uint64_t* address),
                                                     int (^clientAction)(uint32_t clientImageIndex), DataConstLogFunc logFunc, PatchOverrideStats* stats) const
 {
     memset(stats, 0, sizeof(*stats));
     if ( imageIndex >= kMaxPatchableImages )
         return kPatchErrImage;
-    if ( sPatchedCache != this ) {
-        memset(sPatchedExporters, 0, sizeof(sPatchedExporters));
-        memset(sCheckedExporters, 0, sizeof(sCheckedExporters));
-        sPatchedCache = this;
-    }
+    patchedCacheIs(this);
     // An exporter that is done has its GOT patched for good; it is entered again only to patch the plain locations of clients that appeared since
     const bool gotDone = (sPatchedExporters[imageIndex / 64] & (1ULL << (imageIndex % 64))) != 0;
     if ( gotDone ) {
@@ -1520,7 +1515,7 @@ const char* DyldSharedCache::overridePatchGotSlots(uint32_t imageIndex, bool (^r
         const dyld_cache_got_client_export_v4& e = t.gotExports[i];
         ++stats->exports;
         stats->slots += e.locationsCount;
-        const ExportResolution& r = resolveExportOnce(t, memo.entries, p, e.imageExportIndex, resolve, logFunc, stats);
+        const ExportResolution& r = resolveExportOnce(t, memo.entries, p, e.imageExportIndex, resolve, logFunc);
         if ( r.state == kExportKindNotUnderstood ) {
             stats->unexplained += e.locationsCount;
             continue;
@@ -1534,7 +1529,7 @@ const char* DyldSharedCache::overridePatchGotSlots(uint32_t imageIndex, bool (^r
             const dyld_cache_patchable_got_location_v4& l = t.gotLocations[k];
             const uint64_t slotUnslid = t.unslidBase + (((uint64_t)l.cacheOffsetHi << 32) | l.cacheOffsetLo);
             const PatchLocationV4 loc = patchLocation(t, e.imageExportIndex, slotUnslid, l.flags);
-            if ( const char* error = applyPatchLocation(maps, writer, logFunc, "GOT slot", loc, slotUnslid, r.address, r.state == kExportNilClass, &stats->patched, &stats->unexplained) )
+            if ( const char* error = applyPatchLocation(maps, writer, logFunc, "GOT slot", loc, slotUnslid, r.address, &stats->patched, &stats->unexplained) )
                 return error;
         }
     }
@@ -1556,7 +1551,7 @@ const char* DyldSharedCache::overridePatchGotSlots(uint32_t imageIndex, bool (^r
         for (uint64_t j = client.exportsStartIndex; j != (uint64_t)client.exportsStartIndex + client.exportsCount; ++j) {
             const dyld_cache_patch_client_export_v4& e = t.clientExports[j];
             stats->plainSlots += e.locationsCount;
-            const ExportResolution& r = resolveExportOnce(t, memo.entries, p, e.imageExportIndex, resolve, logFunc, stats);
+            const ExportResolution& r = resolveExportOnce(t, memo.entries, p, e.imageExportIndex, resolve, logFunc);
             if ( r.state == kExportKindNotUnderstood ) {
                 stats->plainUnexplained += e.locationsCount;
                 continue;
@@ -1568,7 +1563,7 @@ const char* DyldSharedCache::overridePatchGotSlots(uint32_t imageIndex, bool (^r
             for (uint64_t k = e.locationsStartIndex; k != (uint64_t)e.locationsStartIndex + e.locationsCount; ++k) {
                 const uint64_t slotUnslid = clientAddress + t.locations[k].dylibOffsetOfUse;
                 const PatchLocationV4 loc = patchLocation(t, e.imageExportIndex, slotUnslid, t.locations[k].flags);
-                if ( const char* error = applyPatchLocation(maps, writer, logFunc, "plain location", loc, slotUnslid, r.address, r.state == kExportNilClass, &stats->plainPatched, &stats->plainUnexplained) )
+                if ( const char* error = applyPatchLocation(maps, writer, logFunc, "plain location", loc, slotUnslid, r.address, &stats->plainPatched, &stats->plainUnexplained) )
                     return error;
             }
         }
@@ -1577,30 +1572,6 @@ const char* DyldSharedCache::overridePatchGotSlots(uint32_t imageIndex, bool (^r
         return kPatchErrRestore;
     if ( !gotDone )
         sPatchedExporters[imageIndex / 64] |= 1ULL << (imageIndex % 64);
-    return nullptr;
-}
-// Whether the exporter has an export that `covered` does not name: what a disk image standing in for the exporter leaves to the cache's own definition.
-const char* DyldSharedCache::patchExportsNotCovered(uint32_t imageIndex, bool (^covered)(const char* symbol), bool* anyKept) const
-{
-    *anyKept = false;
-    if ( imageIndex >= kMaxPatchableImages )
-        return kPatchErrImage;
-    PatchMappings maps;
-    PatchTablesV4 t;
-    if ( !patchMappings(this, &maps) )
-        return kPatchErrNotMapped;
-    if ( const char* error = openPatchTablesV4(this, maps, &t) )
-        return error;
-    PatchCursors cursors(UINT64_MAX);
-    if ( const char* error = checkPatchExporterV4(t, maps, imageIndex, false, &cursors) )
-        return error;
-    const dyld_cache_image_patches_v4& p = t.patches[imageIndex];
-    for (uint64_t i = p.exportsStartIndex; i != (uint64_t)p.exportsStartIndex + p.exportsCount; ++i) {
-        if ( !covered(t.names + (t.exports[i].nameKind & 0x0fffffffu)) ) {
-            *anyKept = true;
-            break;
-        }
-    }
     return nullptr;
 }
 // ---- end of the patch info reader and override ----
@@ -1742,19 +1713,32 @@ const uint8_t* DyldSharedCache::legacyCacheDataRegionBuffer() const
 
 #if !BUILDING_LIBDSC
 const objc_opt::objc_opt_t* DyldSharedCache::objcOpt() const {
-    // Find the objc image
+    // Find the objc image. A split cache has no dyld3 image array, so libobjc is located through
+    // its image table and the array is never read.
     const dyld3::MachOAnalyzer* objcMA = nullptr;
 
     uint32_t imageIndex;
-    if ( hasImagePath("/usr/lib/libobjc.A.dylib", imageIndex) ) {
+    if ( !hasImagePath("/usr/lib/libobjc.A.dylib", imageIndex) )
+        return nullptr;
+    if ( isSplitCache() ) {
+        // hasImagePath decodes the index from the dylibs trie, which is untrusted cache content
+        uint32_t imagesCount;
+        imageTable(imagesCount);
+        if ( imageIndex >= imagesCount )
+            return nullptr;
+        uint64_t mTime, inode;
+        objcMA = (const dyld3::MachOAnalyzer*)getIndexedImageEntry(imageIndex, mTime, inode);
+    } else {
         const dyld3::closure::ImageArray* images = cachedDylibsImageArray();
         if ( images == nullptr )
-            return nullptr;     // a split cache has no image array: no objc tables yet
+            return nullptr;
         const dyld3::closure::Image* image = images->imageForNum(imageIndex+1);
+        if ( image == nullptr )
+            return nullptr;
         objcMA = (const dyld3::MachOAnalyzer*)((uintptr_t)this + image->cacheOffset());
-    } else {
-        return nullptr;
     }
+    if ( objcMA == nullptr )
+        return nullptr;
 
     // If we found the objc image, then try to find the read-only data inside.
     __block const uint8_t* objcROContent = nullptr;
@@ -1765,6 +1749,11 @@ const objc_opt::objc_opt_t* DyldSharedCache::objcOpt() const {
         if (strcmp(info.sectName, "__objc_opt_ro") != 0)
             return;
         if ( malformedSectionRange ) {
+            stop = true;
+            return;
+        }
+        // the section must hold the whole version-16 objc_opt_t the caller will read
+        if ( info.sectSize < sizeof(objc_opt::objc_opt_t) ) {
             stop = true;
             return;
         }
@@ -1779,19 +1768,32 @@ const objc_opt::objc_opt_t* DyldSharedCache::objcOpt() const {
 }
 
 const void* DyldSharedCache::objcOptPtrs() const {
-    // Find the objc image
+    // Find the objc image. A split cache has no dyld3 image array, so libobjc is located through
+    // its image table and the array is never read.
     const dyld3::MachOAnalyzer* objcMA = nullptr;
 
     uint32_t imageIndex;
-    if ( hasImagePath("/usr/lib/libobjc.A.dylib", imageIndex) ) {
+    if ( !hasImagePath("/usr/lib/libobjc.A.dylib", imageIndex) )
+        return nullptr;
+    if ( isSplitCache() ) {
+        // hasImagePath decodes the index from the dylibs trie, which is untrusted cache content
+        uint32_t imagesCount;
+        imageTable(imagesCount);
+        if ( imageIndex >= imagesCount )
+            return nullptr;
+        uint64_t mTime, inode;
+        objcMA = (const dyld3::MachOAnalyzer*)getIndexedImageEntry(imageIndex, mTime, inode);
+    } else {
         const dyld3::closure::ImageArray* images = cachedDylibsImageArray();
         if ( images == nullptr )
-            return nullptr;     // a split cache has no image array: no objc tables yet
+            return nullptr;
         const dyld3::closure::Image* image = images->imageForNum(imageIndex+1);
+        if ( image == nullptr )
+            return nullptr;
         objcMA = (const dyld3::MachOAnalyzer*)((uintptr_t)this + image->cacheOffset());
-    } else {
-        return nullptr;
     }
+    if ( objcMA == nullptr )
+        return nullptr;
 
     // If we found the objc image, then try to find the read-only data inside.
     __block const void* objcPointersContent = nullptr;

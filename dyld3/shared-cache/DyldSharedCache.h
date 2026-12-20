@@ -483,7 +483,7 @@ public:
     // slots counts every GOT location of the exporter, so patched + unexplained + missingSlots == slots. The plain locations
     // (the clients' own data pointers to the exporter's symbols) are counted apart: plainPatched + plainUnexplained + plainMissing == plainSlots.
     struct PatchOverrideStats {
-        uint64_t    exports, slots, patched, unexplained, missingExports, missingSlots, nilClasses;
+        uint64_t    exports, slots, patched, unexplained, missingExports, missingSlots;
         uint64_t    plainSlots, plainPatched, plainUnexplained, plainMissing;
         uint64_t    plainClientsRunning;    // clients with plain locations of this exporter that the caller called running: left alone
         bool        alreadyApplied;
@@ -513,13 +513,13 @@ public:
     // are named kPlainClientPatch, which is how a client loaded later gets its slots before it runs. Leaves a location alone (and
     // counts it) when resolve() has no address for its symbol (missing), or the encoding or the export kind is not understood
     // (unexplained); resolve() is called once per export per call. Only the DATA_CONST mappings that a location is written into
-    // are made writable, each around its writes. Not thread safe: the caller holds dyld's lock.
-    // An objc class or metaclass symbol that resolve() lacks is written as nil and counted in nilClasses (once per export per call). Returns nullptr or why it stopped.
-    const char* overridePatchGotSlots(uint32_t imageIndex, bool (^resolve)(const char* symbol, uint64_t* address),
+    // are made writable, each around its writes. Not thread safe: the caller holds dyld's lock. Returns nullptr or why it stopped.
+    // classExport is true for a kind 8 export (objc classes, Swift class metadata, block classes, xpc types), which resolve()
+    // refuses for a plain image: an arm64e runtime never realizes its classes. A refusal counts as missing.
+    // True once the GOT of this exporter has been overridden: a new call needs a clientAction only for the clients that appeared since.
+    bool patchOverrideDone(uint32_t imageIndex) const;
+    const char* overridePatchGotSlots(uint32_t imageIndex, bool (^resolve)(const char* symbol, bool classExport, uint64_t* address),
                                       int (^clientAction)(uint32_t clientImageIndex), DataConstLogFunc logFunc, PatchOverrideStats* stats) const;
-    // Sets *anyKept when the exporter has an export that covered(symbol) says no: for a disk image standing in for it, an export it lacks.
-    // Nothing is written. Returns nullptr or why it stopped.
-    const char* patchExportsNotCovered(uint32_t imageIndex, bool (^covered)(const char* symbol), bool* anyKept) const;
 #endif
 
 #if !(BUILDING_LIBDYLD || BUILDING_DYLD)

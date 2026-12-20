@@ -43,6 +43,7 @@
 #include "dlfcn.h"
 
 #include "AllImages.h"
+#include "DarlingObjCCallbacks.h"
 #include "Loading.h"
 #include "Logging.h"
 #include "Diagnostics.h"
@@ -723,6 +724,31 @@ void _dyld_objc_notify_register(_dyld_objc_notify_mapped    mapped,
     gAllImages.setObjCNotifiers(mapped, init, unmapped);
 }
 
+// The block a v3/v4 mapped callback is handed. libobjc calls it when it makes a cache image's data
+// mutable before remapping a class or protocol reference. This loader maps the cache's data writable
+// already, so there is nothing to change; the line is the guest evidence that it was asked.
+static void markImageMutableImpl(void*, uint32_t objcImageIndex)
+{
+    log_apis("darling: objc mark_image_mutable index=%u\n", objcImageIndex);
+}
+
+static void logObjCSkip(const char* format, const char* path)
+{
+    log_apis(format, path);
+}
+
+void _dyld_objc_register_callbacks(const struct _dyld_objc_callbacks* callbacks)
+{
+    log_apis("_dyld_objc_register_callbacks(%p)\n", callbacks);
+
+    darling::ObjCCallbackState& state = darling::objcCallbackState();
+    state.markImageMutableInvoke = markImageMutableImpl;
+    state.logSkip = logObjCSkip;
+    if ( !state.registerCallbacks(callbacks) )
+        halt(state.error);
+    gAllImages.setObjCNotifiers(darling::objcMappedThunk, darling::objcInitThunk, darling::objcUnmappedThunk);
+}
+
 
 const mach_header* dyld_image_header_containing_address(const void* addr)
 {
@@ -902,26 +928,6 @@ void parseDlHandle(void* h, const MachOLoaded** mh, bool* dontContinue)
     *mh           = (const MachOLoaded*)((((uintptr_t)h) & (-2)) << 5);
 }
 
-// The mach header of the image that a dlopen() handle refers to, or NULL when
-// the handle is one of the special RTLD_* handles or refers to no loaded image.
-const mach_header* _dyld_get_dlopen_image_header(void* handle)
-{
-    log_apis("_dyld_get_dlopen_image_header(%p)\n", handle);
-
-    if ( (handle == RTLD_DEFAULT) || (handle == RTLD_MAIN_ONLY) || (handle == RTLD_NEXT) || (handle == RTLD_SELF) )
-        return nullptr;
-
-    const MachOLoaded*  mh;
-    bool                dontContinue;
-    parseDlHandle(handle, &mh, &dontContinue);
-
-    __block bool validHandle = false;
-    gAllImages.infoForImageMappedAt(mh, ^(const LoadedImage& foundImage, uint8_t permissions) {
-        validHandle = true;
-    });
-    return validHandle ? mh : nullptr;
-}
-
 int dlclose(void* handle)
 {
     DYLD_LOAD_LOCK_THIS_BLOCK
@@ -956,6 +962,26 @@ int dlclose(void* handle)
         setErrorString("invalid handle passed to dlclose()");
         return -1;
     }
+}
+
+const mach_header* _dyld_get_dlopen_image_header(void* handle)
+{
+    log_apis("_dyld_get_dlopen_image_header(%p)\n", handle);
+
+    if ( handle == RTLD_MAIN_ONLY )
+        return (const mach_header*)gAllImages.mainExecutable();
+    if ( (handle == RTLD_DEFAULT) || (handle == RTLD_NEXT) || (handle == RTLD_SELF) )
+        return nullptr;
+
+    const MachOLoaded*  mh;
+    bool                dontContinue;
+    parseDlHandle(handle, &mh, &dontContinue);
+
+    __block bool validHandle = false;
+    gAllImages.infoForImageWithLoadAddress(mh, ^(const LoadedImage& foundImage) {
+        validHandle = true;
+    });
+    return validHandle ? (const mach_header*)mh : nullptr;
 }
 
 
@@ -1274,18 +1300,6 @@ bool _dyld_is_preoptimized_objc_image_loaded(uint16_t imageIndex)
     return found;
 }
 
-uint32_t _dyld_objc_class_count()
-{
-    log_apis("_dyld_objc_class_count()\n");
-
-    const DyldSharedCache* sharedCache = (DyldSharedCache*)gAllImages.cacheLoadAddress();
-    if ( sharedCache == nullptr )
-        return 0;
-    const objc_opt::objc_opt_t* objcOpt = sharedCache->objcOpt();
-    const objc_opt::objc_clsopt_t* classes = (objcOpt != nullptr) ? objcOpt->clsopt() : nullptr;
-    return (classes != nullptr) ? classes->occupied : 0;
-}
-
 bool _dyld_shared_cache_is_locally_built()
 {
     const DyldSharedCache* sharedCache = (DyldSharedCache*)gAllImages.cacheLoadAddress();
@@ -1581,22 +1595,45 @@ void _dyld_missing_symbol_abort()
     halt("missing lazy symbol called");
 }
 
+const char* _dyld_get_objc_selector(const char* selName)
+{
+    log_apis("dyld_get_objc_selector()\n");
+    return gAllImages.getObjCSelector(selName);
+}
+
+const void* _dyld_for_objc_header_opt_ro()
+{
+    log_apis("_dyld_for_objc_header_opt_ro()\n");
+    const objc_opt::objc_opt_t* opt = gAllImages.dyldCacheObjCOpt();
+    return (opt != nullptr) ? opt->headeropt_ro() : nullptr;
+}
+
+void* _dyld_for_objc_header_opt_rw()
+{
+    log_apis("_dyld_for_objc_header_opt_rw()\n");
+    const objc_opt::objc_opt_t* opt = gAllImages.dyldCacheObjCOpt();
+    return (opt != nullptr) ? opt->headeropt_rw() : nullptr;
+}
+
+uint32_t _dyld_objc_class_count()
+{
+    log_apis("_dyld_objc_class_count()\n");
+    const objc_opt::objc_opt_t* opt = gAllImages.dyldCacheObjCOpt();
+    if ( opt == nullptr )
+        return 0;
+    const objc::ClassHashTable* classes = opt->classOpt();
+    return (classes != nullptr) ? classes->classCount() : 0;
+}
+
 struct _dyld_section_info_result _dyld_lookup_section_info(const struct mach_header* mh,
                                                            _dyld_section_location_info_t locationHandle,
                                                            enum _dyld_section_location_kind kind)
 {
     log_apis("_dyld_lookup_section_info()\n");
-    // Apple's dyld-1231.3 DyldAPIs.cpp:2991-2995 answers a null handle from the image's own sections, and
-    // falls back to that for a handle it cannot use (:3012-3013). This dyld hands out no section-location
-    // metadata, so every call takes that path.
+    // A null or foreign handle is answered from the image's own section list, the fallback dyld4 takes.
+    // No caller in this dyld hands out section-location metadata yet.
     (void)locationHandle;
     return lookupObjCSectionInfo(mh, kind);
-}
-
-const char* _dyld_get_objc_selector(const char* selName)
-{
-    log_apis("dyld_get_objc_selector()\n");
-    return gAllImages.getObjCSelector(selName);
 }
 
 void _dyld_for_each_objc_class(const char* className,

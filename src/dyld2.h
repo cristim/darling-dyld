@@ -66,6 +66,10 @@ namespace dyld {
 	extern ImageLoader::LinkContext			gLinkContext;
 	extern struct dyld_all_image_infos*		gProcessInfo;
 	extern bool								gLogAPIs;
+	extern bool								gLogObjCNotifications;
+	extern bool								gObjCPtrauthDisabled;
+	extern bool								gLogCachePolicy;
+	extern bool								gObjCRuntimeIsSharedCache;	// latched by _dyld_objc_register_callbacks
 #if SUPPORT_ACCELERATE_TABLES
 	extern bool								gLogAppAPIs;
 #endif
@@ -152,6 +156,7 @@ namespace dyld {
 	bool						dladdrFromCache(const void* address, Dl_info* info);
 	bool						isPathInCache(const char* path);
 	const char*					getPathFromIndex(unsigned cacheIndex);
+	const mach_header*			cacheImageMachHeader(void* handle);
 #endif
 #if defined(__x86_64__)
 	bool 						isTranslated();

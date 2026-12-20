@@ -54,6 +54,7 @@
 #include "dyld_cache_prerebased.h"
 #include "dyld_cache_select.h"
 #include "SharedCacheRuntime.h"
+#include "DarlingTSDIslands.h"
 #include "Loading.h"
 #include "BootArgs.h"
 
@@ -1913,6 +1914,89 @@ const char* splitCacheMainFile(const char* dir, uint32_t cputype, uint32_t cpusu
 }
 #endif // DARLING split cache file selection
 
+#if defined(DARLING) && defined(__arm64__)
+// The sidecar table, its patcher and the /proc/self/mem handle, created by the first translateSplitCacheTSD().
+// Everything here runs under dyld's lock.
+static struct {
+    bool                        ready;
+    darling_tsd::SiteTable      table;
+    darling_tsd::Patcher*       patcher;
+    darling_tsd::ProcSelfMemory* memory;
+} sSplitTSD;
+
+// Reads the whole file into 8-byte aligned memory that is never freed (the table stays in use for the process).
+static const char* readSiteTable(const char* path, void** bytes, size_t* length)
+{
+    const int fd = ::open(path, O_RDONLY | O_CLOEXEC);
+    if ( fd < 0 )
+        return "cannot open the TSD site table <main cache file>.tsdsites; make it with tests/darling-tsd/emit_tsd_sites.py";
+    struct stat st;
+    void* buffer = nullptr;
+    if ( (::fstat(fd, &st) != 0) || (st.st_size <= 0) || (st.st_size > (off_t)(64 << 20)) ) {
+        ::close(fd);
+        return "the TSD site table has no usable size";
+    }
+    *length = (size_t)st.st_size;
+    buffer = ::malloc(*length);
+    const bool ok = (buffer != nullptr) && splitPreadAll(fd, 0, buffer, *length);
+    ::close(fd);
+    if ( !ok ) {
+        ::free(buffer);
+        return "cannot read the TSD site table";
+    }
+    *bytes = buffer;
+    return nullptr;
+}
+
+static const char* openSplitTSDTranslation(const SharedCacheLoadInfo& cache)
+{
+    char path[sizeof(cache.path) + 16];
+    if ( (strlcpy(path, cache.path, sizeof(path)) >= sizeof(path)) || (strlcat(path, ".tsdsites", sizeof(path)) >= sizeof(path)) )
+        return "the TSD site table path is too long";
+    void* bytes = nullptr;
+    size_t length = 0;
+    if ( const char* error = readSiteTable(path, &bytes, &length) )
+        return error;
+    if ( const char* error = sSplitTSD.table.parse(bytes, length) )
+        return error;
+    if ( memcmp(sSplitTSD.table.uuid(), cache.loadAddress->header.uuid, sizeof(cache.loadAddress->header.uuid)) != 0 )
+        return "the TSD site table was made from another cache (UUID differs)";
+    sSplitTSD.patcher = new darling_tsd::Patcher(sSplitTSD.table, (uintptr_t)cache.loadAddress, sys_thread_get_native_tsd_slot_offset());
+    // the cache's executable mappings: the only memory the translation may write
+    static const uint32_t kMaxRanges = 64;
+    darling_tsd::ExecutableRange ranges[kMaxRanges];
+    darling_tsd::ExecutableRange* const rangesOut = ranges;
+    __block uint32_t rangeCount = 0;
+    __block bool tooMany = false;
+    cache.loadAddress->forEachRegion(^(const void*, uint64_t vmAddr, uint64_t size, uint32_t initProt, uint32_t, uint64_t) {
+        if ( (initProt & VM_PROT_EXECUTE) == 0 )
+            return;
+        if ( rangeCount == kMaxRanges )
+            tooMany = true;
+        else
+            rangesOut[rangeCount++] = { (uintptr_t)vmAddr, (uintptr_t)size };
+    });
+    if ( tooMany )
+        return "the cache has more executable mappings than the TSD translation tracks";
+    if ( const char* error = sSplitTSD.patcher->init(ranges, rangeCount) )
+        return error;
+    sSplitTSD.memory = new darling_tsd::ProcSelfMemory();
+    if ( !sSplitTSD.memory->ok() )
+        return "cannot open /proc/self/mem to translate the cache's TSD reads";
+    return nullptr;
+}
+
+const char* translateSplitCacheTSD(const SharedCacheLoadInfo& cache, const mach_header* image, darling_tsd::PatchStats* stats)
+{
+    if ( !sSplitTSD.ready ) {
+        if ( const char* error = openSplitTSDTranslation(cache) )
+            return error;
+        sSplitTSD.ready = true;
+    }
+    return sSplitTSD.patcher->patchImage((uintptr_t)image, sSplitTSD.memory->memory(), stats);
+}
+#endif // DARLING && __arm64__ TSD translation
+
 
 bool loadDyldCache(const SharedCacheOptions& options, SharedCacheLoadInfo* results)
 {
@@ -1963,26 +2047,32 @@ bool findInSharedCacheImage(const SharedCacheLoadInfo& loadInfo, const char* dyl
         const dyld_cache_image_info* const end = &start[imagesCount];
         // The path trie can outlive the dyld3 ImageArray format. Use recorded
         // aliases (including framework Current paths), not guessed versions.
-        if ( loadInfo.loadAddress->header.mappingCount > 0
+        uint32_t aliasIndex = 0;
+        if ( loadInfo.loadAddress->header.mappingOffset >= 0x118
+          && loadInfo.loadAddress->header.dylibsTrieAddr != 0
+          && loadInfo.loadAddress->header.dylibsTrieSize != 0
+          && loadInfo.loadAddress->hasImagePath(dylibPathToFind, aliasIndex)
+          && aliasIndex < imagesCount ) {
+            const dyld_cache_image_info* p = &start[aliasIndex];
+            results->mhInCache = (const mach_header*)(p->address + loadInfo.slide);
+            results->pathInCache = (const char*)loadInfo.loadAddress + p->pathFileOffset;
+            results->slideInCache = loadInfo.slide;
+            results->image = nullptr;
+            results->cacheImageIndex = aliasIndex;
+            return true;
+        }
+        // A valid trie of a single-file cache lists every image path and alias, so its miss is final and the scan below
+        // would only repeat it. A split cache keeps the scan: the table can hold images the trie does not list.
+        // Tests: tests/dyld-shared-cache-trie.cpp (single file), tests/split-cache-find-image.py (split).
+        if ( !loadInfo.loadAddress->isSplitCache()
+          && loadInfo.loadAddress->header.mappingCount > 0
           && loadInfo.loadAddress->header.mappingOffset >= 0x118
           && loadInfo.loadAddress->header.mappingOffset <= 0x1000
           && loadInfo.loadAddress->header.dylibsTrieAddr != 0
           && loadInfo.loadAddress->header.dylibsTrieSize != 0 ) {
             const dyld_cache_mapping_info* mappings = (const dyld_cache_mapping_info*)((const char*)loadInfo.loadAddress + loadInfo.loadAddress->header.mappingOffset);
-            if ( mappings[0].fileOffset == 0 ) {
-                uint32_t aliasIndex = 0;
-                if ( loadInfo.loadAddress->hasImagePath(dylibPathToFind, aliasIndex)
-                  && aliasIndex < imagesCount ) {
-                    const dyld_cache_image_info* p = &start[aliasIndex];
-                    results->mhInCache = (const mach_header*)(p->address + loadInfo.slide);
-                    results->pathInCache = (const char*)loadInfo.loadAddress + p->pathFileOffset;
-                    results->slideInCache = loadInfo.slide;
-                    results->image = nullptr;
-                    results->cacheImageIndex = aliasIndex;
-                    return true;
-                }
+            if ( mappings[0].fileOffset == 0 )
                 return false;
-            }
         }
         for (const dyld_cache_image_info* p = start; p != end; ++p) {
 #if TARGET_OS_IPHONE
