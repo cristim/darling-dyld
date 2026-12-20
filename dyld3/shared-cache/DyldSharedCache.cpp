@@ -889,17 +889,22 @@ void DyldSharedCache::forEachPatchableUseOfExport(uint32_t imageIndex, uint32_t 
 }
 
 #if (BUILDING_LIBDYLD || BUILDING_DYLD)
+static void changeSplitDataConstPermissions(const DyldSharedCache* cache, mach_port_t machTask, uint32_t permissions,
+                                            DyldSharedCache::DataConstLogFunc logFunc);
+
 void DyldSharedCache::changeDataConstPermissions(mach_port_t machTask, uint32_t permissions,
                                                  DataConstLogFunc logFunc) const {
-    // forEachRegion reads the main file's mappings only, and a split cache is mapped read-only and never patched yet
-    if ( isSplitCache() )
+    if ( (permissions & VM_PROT_WRITE) != 0 )
+        permissions |= VM_PROT_COPY;
+
+    // forEachRegion reads the main file's mappings only; a split cache's DATA_CONST is in its sub-caches too
+    if ( isSplitCache() ) {
+        changeSplitDataConstPermissions(this, machTask, permissions, logFunc);
         return;
+    }
 
     const dyld_cache_mapping_info* mappings = (dyld_cache_mapping_info*)((char*)this + header.mappingOffset);
     uintptr_t slide = (uintptr_t)this - (uintptr_t)(mappings[0].address);
-
-    if ( (permissions & VM_PROT_WRITE) != 0 )
-        permissions |= VM_PROT_COPY;
 
     forEachRegion(^(const void *, uint64_t vmAddr, uint64_t size,
                     uint32_t initProt, uint32_t maxProt, uint64_t flags) {
@@ -1029,6 +1034,32 @@ static bool patchMappings(const DyldSharedCache* cache, PatchMappings* maps)
         }
     }
     return true;
+}
+
+// Every DATA_CONST mapping of every file of the split cache. A mapping that is writable from the start is left alone, as
+// PatchWriter::prepare does, so a read-only request cannot take its write access away.
+static void changeSplitDataConstPermissions(const DyldSharedCache* cache, mach_port_t machTask, uint32_t permissions,
+                                            DyldSharedCache::DataConstLogFunc logFunc)
+{
+    PatchMappings maps;
+    if ( !patchMappings(cache, &maps) ) {
+        if ( logFunc != nullptr )
+            logFunc("dyld: cannot read the split shared cache's mappings to change DATA_CONST permissions\n");
+        return;
+    }
+    const uint64_t slide = (uint64_t)(uintptr_t)cache - cache->unslidLoadAddress();
+    for (uint32_t i = 0; i != maps.count; ++i) {
+        const PatchMapping& m = maps.all[i];
+        if ( ((m.flags & DYLD_CACHE_MAPPING_CONST_DATA) == 0) || ((m.initProt & VM_PROT_WRITE) != 0) )
+            continue;
+        if ( logFunc != nullptr ) {
+            logFunc("dyld: marking shared cache range 0x%x permissions: 0x%09lX -> 0x%09lX\n",
+                    permissions, (long)(m.address + slide), (long)(m.address + slide + m.size));
+        }
+        const kern_return_t result = vm_protect(machTask, (vm_address_t)(m.address + slide), (vm_size_t)m.size, false, permissions);
+        if ( (result != KERN_SUCCESS) && (logFunc != nullptr) )
+            logFunc("dyld: failed to mprotect shared cache due to: %d\n", result);
+    }
 }
 
 // [address, address + size) lies inside one mapping; with needSlideInfo, inside one that carries slide info
