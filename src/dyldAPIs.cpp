@@ -60,6 +60,27 @@
 #include <dlfcn.h>
 
 #if __has_feature(ptrauth_calls)
+	#define DARLING_DLSYM_SIGN(p) __builtin_ptrauth_sign_unauthenticated(p, ptrauth_key_asia, 0)
+	#define DARLING_DLSYM_SIGN_FOR_CALLER(p, callerAddress) DARLING_DLSYM_SIGN(p)
+#elif defined(DARLING) && defined(__arm64__) && defined(__LP64__)
+	// DARLING arm64e compat: arm64e code calls dlsym results with BLRAA (IA key, zero discriminator), so sign
+	// them with the same software PAC helper dyld uses for chained fixups.
+	#define DARLING_DLSYM_SIGN(p) ((void*)dyld3::MachOLoaded::ChainedFixupPointerOnDisk::Arm64e::signPointer((uint64_t)(p), nullptr, false, 0, 0))
+
+	// Darling's own libraries are plain arm64 even in an arm64e process, and call a dlsym result with a
+	// plain BLR, which faults on a signed pointer. So only sign for callers in arm64e images; code outside
+	// any Mach-O image (e.g. Darling's ELF side) gets the plain pointer too.
+	static void* darlingDlsymSignForCaller(void* result, void* callerAddress)
+	{
+		const ImageLoader* callerImage = dyld::findImageContainingAddress(callerAddress);
+		if ( (callerImage == NULL) || ((callerImage->machHeader()->cpusubtype & ~CPU_SUBTYPE_MASK) != CPU_SUBTYPE_ARM64E) )
+			return result;
+		return DARLING_DLSYM_SIGN(result);
+	}
+	#define DARLING_DLSYM_SIGN_FOR_CALLER(p, callerAddress) darlingDlsymSignForCaller(p, callerAddress)
+#endif
+
+#if __has_feature(ptrauth_calls)
   #include <ptrauth.h>
 #endif
 
@@ -126,7 +147,12 @@ static int sLastErrorNo;
 #ifdef DARLING
 extern "C" int mach_driver_get_dyld_fd(void);
 extern "C" void* elfcalls_get_pointer(void);
+extern "C" size_t elfcalls_get_size(void);
 extern "C" void mach_driver_set_dyld_fd(int fd);
+#if __arm64__
+// dyld's own (static) copy of libsystem_kernel's TSD lookup; see "__dyld_get_tsd_base" below.
+extern "C" void* sys_thread_get_tsd_base(void);
+#endif
 #endif
 
 // In 10.3.x and earlier all the NSObjectFileImage API's were implemeneted in libSystem.dylib
@@ -262,6 +288,13 @@ static const struct dyld_func dyld_funcs[] = {
 #endif
 #ifdef DARLING
 	{"__dyld_get_elfcalls", (void*)elfcalls_get_pointer },
+	{"__dyld_get_elfcalls_size", (void*)elfcalls_get_size },
+	// On arm64 the Darwin TSD base lives in a table inside libsystem_kernel, and dyld links its own static
+	// copy of that table. dyld registers the main thread there (_pthread_set_self_dyld); libsystem_kernel.dylib
+	// uses this to register the same base in its table.
+#if __arm64__
+	{"__dyld_get_tsd_base", (void*)sys_thread_get_tsd_base },
+#endif
 #endif
 #pragma clang diagnostic pop
 #endif //DEPRECATED_APIS_SUPPORTED
@@ -803,7 +836,7 @@ void* NSAddressOfSymbol(NSSymbol symbol)
 		}
 		const macho_section *sect = symbolImage ? symbolImage->findSection(result) : NULL;
 		if ( sect && ((sect->flags & S_ATTR_PURE_INSTRUCTIONS) || (sect->flags & S_ATTR_SOME_INSTRUCTIONS)) )
-			result = __builtin_ptrauth_sign_unauthenticated(result, ptrauth_key_asia, 0);
+			result = DARLING_DLSYM_SIGN(result);
 	}
 #endif
 	return result;
@@ -1857,7 +1890,7 @@ void* dlsym_internal(void* handle, const char* symbolName, void* callerAddress)
 		if ( dyld::flatFindExportedSymbol(underscoredName, &sym, &image) ) {
 			CRSetCrashLogMessage(NULL);
 			result = (void*)image->getExportedSymbolAddress(sym, dyld::gLinkContext, NULL, false, underscoredName);
-#if __has_feature(ptrauth_calls)
+#if __has_feature(ptrauth_calls) || (defined(DARLING) && defined(__arm64__) && defined(__LP64__))
 			// Sign the pointer if it points to a function
 			// Note we only do this if the main executable is arm64e as otherwise we
 			// may end up calling containsAddress on the accelerator tables.
@@ -1868,7 +1901,7 @@ void* dlsym_internal(void* handle, const char* symbolName, void* callerAddress)
 				}
 				const macho_section *sect = symbolImage ? symbolImage->findSection(result) : NULL;
 				if ( sect && ((sect->flags & S_ATTR_PURE_INSTRUCTIONS) || (sect->flags & S_ATTR_SOME_INSTRUCTIONS)) )
-					result = __builtin_ptrauth_sign_unauthenticated(result, ptrauth_key_asia, 0);
+					result = DARLING_DLSYM_SIGN_FOR_CALLER(result, callerAddress);
 			}
 #endif
 			if ( dyld::gLogAPIs )
@@ -1891,7 +1924,7 @@ void* dlsym_internal(void* handle, const char* symbolName, void* callerAddress)
 		if ( sym != NULL ) {
 			CRSetCrashLogMessage(NULL);
 			result = (void*)image->getExportedSymbolAddress(sym, dyld::gLinkContext, NULL, false, underscoredName);
-#if __has_feature(ptrauth_calls)
+#if __has_feature(ptrauth_calls) || (defined(DARLING) && defined(__arm64__) && defined(__LP64__))
 			// Sign the pointer if it points to a function
 			// Note we only do this if the main executable is arm64e as otherwise we
 			// may end up calling containsAddress on the accelerator tables.
@@ -1902,7 +1935,7 @@ void* dlsym_internal(void* handle, const char* symbolName, void* callerAddress)
 				}
 				const macho_section *sect = symbolImage ? symbolImage->findSection(result) : NULL;
 				if ( sect && ((sect->flags & S_ATTR_PURE_INSTRUCTIONS) || (sect->flags & S_ATTR_SOME_INSTRUCTIONS)) )
-					result = __builtin_ptrauth_sign_unauthenticated(result, ptrauth_key_asia, 0);
+					result = DARLING_DLSYM_SIGN_FOR_CALLER(result, callerAddress);
 			}
 #endif
 			if ( dyld::gLogAPIs )
@@ -1937,7 +1970,7 @@ void* dlsym_internal(void* handle, const char* symbolName, void* callerAddress)
 		if ( sym != NULL ) {
 			CRSetCrashLogMessage(NULL);
 			result = (void*)image->getExportedSymbolAddress(sym, dyld::gLinkContext , callerImage, false, underscoredName);
-#if __has_feature(ptrauth_calls)
+#if __has_feature(ptrauth_calls) || (defined(DARLING) && defined(__arm64__) && defined(__LP64__))
 			// Sign the pointer if it points to a function
 			// Note we only do this if the main executable is arm64e as otherwise we
 			// may end up calling containsAddress on the accelerator tables.
@@ -1948,7 +1981,7 @@ void* dlsym_internal(void* handle, const char* symbolName, void* callerAddress)
 				}
 				const macho_section *sect = symbolImage ? symbolImage->findSection(result) : NULL;
 				if ( sect && ((sect->flags & S_ATTR_PURE_INSTRUCTIONS) || (sect->flags & S_ATTR_SOME_INSTRUCTIONS)) )
-					result = __builtin_ptrauth_sign_unauthenticated(result, ptrauth_key_asia, 0);
+					result = DARLING_DLSYM_SIGN_FOR_CALLER(result, callerAddress);
 			}
 #endif
 			if ( dyld::gLogAPIs )
@@ -1982,7 +2015,7 @@ void* dlsym_internal(void* handle, const char* symbolName, void* callerAddress)
 		if ( sym != NULL ) {
 			CRSetCrashLogMessage(NULL);
 			result = (void*)image->getExportedSymbolAddress(sym, dyld::gLinkContext, callerImage, false, underscoredName);
-#if __has_feature(ptrauth_calls)
+#if __has_feature(ptrauth_calls) || (defined(DARLING) && defined(__arm64__) && defined(__LP64__))
 			// Sign the pointer if it points to a function
 			// Note we only do this if the main executable is arm64e as otherwise we
 			// may end up calling containsAddress on the accelerator tables.
@@ -1993,7 +2026,7 @@ void* dlsym_internal(void* handle, const char* symbolName, void* callerAddress)
 				}
 				const macho_section *sect = symbolImage ? symbolImage->findSection(result) : NULL;
 				if ( sect && ((sect->flags & S_ATTR_PURE_INSTRUCTIONS) || (sect->flags & S_ATTR_SOME_INSTRUCTIONS)) )
-					result = __builtin_ptrauth_sign_unauthenticated(result, ptrauth_key_asia, 0);
+					result = DARLING_DLSYM_SIGN_FOR_CALLER(result, callerAddress);
 			}
 #endif
 			if ( dyld::gLogAPIs )
@@ -2033,7 +2066,7 @@ void* dlsym_internal(void* handle, const char* symbolName, void* callerAddress)
 				callerImage = dyld::findImageContainingAddress(callerAddress);
 			}
 			result = (void*)image->getExportedSymbolAddress(sym, dyld::gLinkContext, callerImage, false, underscoredName);
-#if __has_feature(ptrauth_calls)
+#if __has_feature(ptrauth_calls) || (defined(DARLING) && defined(__arm64__) && defined(__LP64__))
 			// Sign the pointer if it points to a function
 			// Note we only do this if the main executable is arm64e as otherwise we
 			// may end up calling containsAddress on the accelerator tables.
@@ -2044,7 +2077,7 @@ void* dlsym_internal(void* handle, const char* symbolName, void* callerAddress)
 				}
 				const macho_section *sect = symbolImage ? symbolImage->findSection(result) : NULL;
 				if ( sect && ((sect->flags & S_ATTR_PURE_INSTRUCTIONS) || (sect->flags & S_ATTR_SOME_INSTRUCTIONS)) )
-					result = __builtin_ptrauth_sign_unauthenticated(result, ptrauth_key_asia, 0);
+					result = DARLING_DLSYM_SIGN_FOR_CALLER(result, callerAddress);
 			}
 #endif
 			if ( dyld::gLogAPIs )

@@ -40,6 +40,9 @@
 #include "MachOAnalyzer.h"
 #include "CodeSigningTypes.h"
 #include "Array.h"
+#if BUILDING_DYLD
+#include "MissingSymbolTrace.h"
+#endif
 
 // FIXME: We should get this from cctools
 #define DYLD_CACHE_ADJ_V2_FORMAT 0x7F
@@ -2670,6 +2673,26 @@ void MachOAnalyzer::parseOrgArm64eChainedFixups(Diagnostics& diag, void (^target
     }
 }
 
+static bool chainedImportNameInPool(const char* pool, uint32_t poolSize, uint32_t nameOffset)
+{
+    if ( nameOffset >= poolSize )
+        return false;
+#if BUILDING_DYLD
+    if ( mst::gScanActive )
+        return mst::scanNameInPool(pool + nameOffset, poolSize - nameOffset);
+#endif
+    for (uint32_t i = nameOffset; i < poolSize; ++i) {
+        if ( pool[i] == '\0' )
+            return true;
+    }
+    return false;
+}
+
+static bool chainedImportsFit(const dyld_chained_fixups_header* header, uint32_t dataSize, uint64_t entrySize)
+{
+    return (uint64_t)header->imports_offset + entrySize * header->imports_count <= dataSize;
+}
+
 void MachOAnalyzer::forEachChainedFixupTarget(Diagnostics& diag, void (^callback)(int libOrdinal, const char* symbolName, uint64_t addend, bool weakImport, bool& stop)) const
 {
     LinkEditInfo leInfo;
@@ -2690,7 +2713,27 @@ void MachOAnalyzer::forEachChainedFixupTarget(Diagnostics& diag, void (^callback
         }, nullptr);
     }
     else if ( leInfo.chainedFixups != nullptr ) {
-        const dyld_chained_fixups_header*  header = (dyld_chained_fixups_header*)getLinkEditContent(leInfo.layout, leInfo.chainedFixups->dataoff);
+        if ( leInfo.layout.linkeditSegIndex > leInfo.layout.lastSegIndex ) {
+            diag.error("malformed chained fixups LINKEDIT index");
+            return;
+        }
+        const SegmentInfo& linkedit = segmentsInfo[leInfo.layout.linkeditSegIndex];
+        if ( (linkedit.segIndex != leInfo.layout.linkeditSegIndex) || (linkedit.segName == nullptr)
+          || (strcmp(linkedit.segName, "__LINKEDIT") != 0)
+          || greaterThanAddOrOverflow(linkedit.fileOffset, linkedit.fileSize, UINT64_MAX)
+          || (leInfo.chainedFixups->dataoff < linkedit.fileOffset)
+          || greaterThanAddOrOverflow((uint64_t)leInfo.chainedFixups->dataoff, (uint64_t)leInfo.chainedFixups->datasize,
+                                      linkedit.fileOffset + linkedit.fileSize)
+          || (leInfo.chainedFixups->datasize < sizeof(dyld_chained_fixups_header)) ) {
+            diag.error("malformed chained fixups LINKEDIT span");
+            return;
+        }
+        const void* headerBytes = getLinkEditContent(leInfo.layout, leInfo.chainedFixups->dataoff);
+        if ( ((uintptr_t)headerBytes % alignof(dyld_chained_fixups_header)) != 0 ) {
+            diag.error("malformed chained fixups header alignment");
+            return;
+        }
+        const dyld_chained_fixups_header*  header = (const dyld_chained_fixups_header*)headerBytes;
         if ( (header->imports_offset > leInfo.chainedFixups->datasize) || (header->symbols_offset > leInfo.chainedFixups->datasize) ) {
             diag.error("malformed import table");
             return;
@@ -2703,13 +2746,21 @@ void MachOAnalyzer::forEachChainedFixupTarget(Diagnostics& diag, void (^callback
         int                                 libOrdinal;
         switch (header->imports_format) {
             case DYLD_CHAINED_IMPORT:
+                if ( !chainedImportsFit(header, leInfo.chainedFixups->datasize, sizeof(dyld_chained_import)) ) {
+                    diag.error("malformed import table");
+                    return;
+                }
                 imports = (dyld_chained_import*)((uint8_t*)header + header->imports_offset);
+                if ( (header->imports_count != 0) && (((uintptr_t)imports % alignof(dyld_chained_import)) != 0) ) {
+                    diag.error("malformed import table alignment");
+                    return;
+                }
                 for (uint32_t i=0; i < header->imports_count && !stop; ++i) {
-                    const char* symbolName = &symbolsPool[imports[i].name_offset];
-                    if ( imports[i].name_offset > maxSymbolOffset ) {
+                    if ( !chainedImportNameInPool(symbolsPool, maxSymbolOffset, imports[i].name_offset) ) {
                         diag.error("malformed import table, string overflow");
                         return;
                     }
+                    const char* symbolName = &symbolsPool[imports[i].name_offset];
                     uint8_t libVal = imports[i].lib_ordinal;
                     if ( libVal > 0xF0 )
                         libOrdinal = (int8_t)libVal;
@@ -2719,13 +2770,21 @@ void MachOAnalyzer::forEachChainedFixupTarget(Diagnostics& diag, void (^callback
                 }
                 break;
             case DYLD_CHAINED_IMPORT_ADDEND:
+                if ( !chainedImportsFit(header, leInfo.chainedFixups->datasize, sizeof(dyld_chained_import_addend)) ) {
+                    diag.error("malformed import table");
+                    return;
+                }
                 importsA32 = (dyld_chained_import_addend*)((uint8_t*)header + header->imports_offset);
+                if ( (header->imports_count != 0) && (((uintptr_t)importsA32 % alignof(dyld_chained_import_addend)) != 0) ) {
+                    diag.error("malformed import table alignment");
+                    return;
+                }
                 for (uint32_t i=0; i < header->imports_count && !stop; ++i) {
-                    const char* symbolName = &symbolsPool[importsA32[i].name_offset];
-                    if ( importsA32[i].name_offset > maxSymbolOffset ) {
+                    if ( !chainedImportNameInPool(symbolsPool, maxSymbolOffset, importsA32[i].name_offset) ) {
                         diag.error("malformed import table, string overflow");
                         return;
                     }
+                    const char* symbolName = &symbolsPool[importsA32[i].name_offset];
                     uint8_t libVal = importsA32[i].lib_ordinal;
                     if ( libVal > 0xF0 )
                         libOrdinal = (int8_t)libVal;
@@ -2735,13 +2794,21 @@ void MachOAnalyzer::forEachChainedFixupTarget(Diagnostics& diag, void (^callback
                 }
                 break;
             case DYLD_CHAINED_IMPORT_ADDEND64:
+                if ( !chainedImportsFit(header, leInfo.chainedFixups->datasize, sizeof(dyld_chained_import_addend64)) ) {
+                    diag.error("malformed import table");
+                    return;
+                }
                 importsA64 = (dyld_chained_import_addend64*)((uint8_t*)header + header->imports_offset);
+                if ( (header->imports_count != 0) && (((uintptr_t)importsA64 % alignof(dyld_chained_import_addend64)) != 0) ) {
+                    diag.error("malformed import table alignment");
+                    return;
+                }
                 for (uint32_t i=0; i < header->imports_count && !stop; ++i) {
-                    const char* symbolName = &symbolsPool[importsA64[i].name_offset];
-                    if ( importsA64[i].name_offset > maxSymbolOffset ) {
+                    if ( !chainedImportNameInPool(symbolsPool, maxSymbolOffset, importsA64[i].name_offset) ) {
                         diag.error("malformed import table, string overflow");
                         return;
                     }
+                    const char* symbolName = &symbolsPool[importsA64[i].name_offset];
                     uint16_t libVal = importsA64[i].lib_ordinal;
                     if ( libVal > 0xFFF0 )
                         libOrdinal = (int16_t)libVal;

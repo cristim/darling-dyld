@@ -126,6 +126,7 @@ extern "C" int __fork();
 #include "dyldLibSystemInterface.h"
 #include "dyld_cache_format.h"
 #include "dyld_process_info_internal.h"
+#include "MissingSymbolTrace.h"
 
 #if SUPPORT_ACCELERATE_TABLES
 	#include "ImageLoaderMegaDylib.h"
@@ -1299,7 +1300,9 @@ static void notifyBatchPartial(dyld_image_states state, bool orLater, dyld_image
 			if ( (onlyHandler == NULL) && ((state == dyld_image_state_bound) || (orLater && (dyld_image_state_bound > state))) && (sNotifyObjCMapped != NULL) ) {
 				const char* paths[imageCount];
 				const mach_header* mhs[imageCount];
+				ImageLoader* unprotected[imageCount];
 				unsigned objcImageCount = 0;
+				unsigned unprotectedCount = 0;
 				for (int i=0; i < imageCount; ++i) {
 					ImageLoader* image = findImageByMachHeader(infos[i].imageLoadAddress);
 					bool hasObjC = false;
@@ -1322,8 +1325,15 @@ static void notifyBatchPartial(dyld_image_states state, bool orLater, dyld_image
 						paths[objcImageCount] = infos[i].imageFilePath;
 						mhs[objcImageCount]   = infos[i].imageLoadAddress;
 						++objcImageCount;
-						if ( image != NULL )
+						if ( image != NULL ) {
 							image->setObjCMappedNotified();
+							// objc's map_images rewrites selrefs/protorefs/classrefs, which may live in an
+							// SG_READ_ONLY __DATA_CONST that link() already protected
+							if ( image->madeDataReadOnly() ) {
+								image->setReadOnlyDataWritable(true);
+								unprotected[unprotectedCount++] = image;
+							}
+						}
 					}
 				}
 				if ( objcImageCount != 0 ) {
@@ -1333,6 +1343,8 @@ static void notifyBatchPartial(dyld_image_states state, bool orLater, dyld_image
 					uint64_t t1 = mach_absolute_time();
 					ImageLoader::fgTotalObjCSetupTime += (t1-t0);
 				}
+				for (unsigned i=0; i < unprotectedCount; ++i)
+					unprotected[i]->setReadOnlyDataWritable(false);
 			}
 		}
         allImagesUnlock();
@@ -2863,6 +2875,10 @@ static const cpu_subtype_t kARM[kARM_RowCount][9] = {
 	#else
 		// arm64 main binary
 		static const cpu_subtype_t kARM64[] = { CPU_SUBTYPE_ARM64_V8, CPU_SUBTYPE_ARM64_ALL, CPU_SUBTYPE_END_OF_LIST };
+	#if defined(DARLING)
+		// DARLING arm64e compat: arm64e main binary, prefer arm64e slices but accept arm64 ones (Darling's own libraries)
+		static const cpu_subtype_t kARM64eDarling[] = { CPU_SUBTYPE_ARM64E, CPU_SUBTYPE_ARM64_V8, CPU_SUBTYPE_ARM64_ALL, CPU_SUBTYPE_END_OF_LIST };
+	#endif
 	#endif // __arm64e__
 #endif
 
@@ -2902,6 +2918,12 @@ static const cpu_subtype_t* findCPUSubtypeList(cpu_type_t cpu, cpu_subtype_t sub
 		#if __arm64e__
 			return ( sKeysDisabled ? kARM64eKeysOff : kARM64e);
 		#else
+		#if defined(DARLING)
+			// DARLING arm64e compat: this dyld is built for plain arm64 but also runs arm64e programs, which
+			// need the arm64e slice of universal libraries (e.g. the Swift runtime) to authenticate their pointers.
+			if ( (sMainExecutableMachHeader != NULL) && ((sMainExecutableMachHeader->cpusubtype & ~CPU_SUBTYPE_MASK) == CPU_SUBTYPE_ARM64E) )
+				return kARM64eDarling;
+		#endif
 			return kARM64;
 		#endif
 			break;
@@ -3873,6 +3895,18 @@ static ImageLoader* loadPhase3(const char* path, const char* orgPath, const Load
 			if ( image != NULL )
 				return image;
 		}
+
+		// Fallback for system Swift runtime libraries in /usr/lib/swift (macOS 10.14.4+)
+		const char* swiftLeaf = strrchr(trailingPath, '/');
+		swiftLeaf = swiftLeaf ? swiftLeaf + 1 : trailingPath;
+		if ( strncmp(swiftLeaf, "libswift", 8) == 0 ) {
+			char swiftPath[PATH_MAX];
+			strcpy(swiftPath, "/usr/lib/swift/");
+			strlcat(swiftPath, swiftLeaf, sizeof(swiftPath));
+			image = loadPhase4(swiftPath, orgPath, context, cacheIndex, exceptions);
+			if ( image != NULL )
+				return image;
+		}
 		
 		// if this is the "open" pass, don't try to open @rpath/... as a relative path
 		if ( (exceptions != NULL) && (trailingPath != path) )
@@ -4573,6 +4607,8 @@ static bool findExportedSymbol(const char* name, bool onlyInCoalesced, const Ima
 	const ImageLoader::Symbol* firstNonWeakSym = NULL;
 	const size_t imageCount = sAllImages.size();
 	for(size_t i=0; i < imageCount; ++i) {
+		if ( mst::gScanActive )
+			mst::noteScanVisit();
 		ImageLoader* anImage = sAllImages[i];
 		// the use of inserted libraries alters search order
 		// so that inserted libraries are found before the main executable
@@ -6684,8 +6720,11 @@ _main(const macho_header* mainExecutableMH, uintptr_t mainExecutableSlide,
     configureProcessRestrictions(mainExecutableMH, envp);
     DYLD_LOG("dyld: after configureProcessRestrictions\n");
 
+	mst::init(envp);
+
 	// Check if we should force dyld3.  Note we have to do this outside of the regular env parsing due to AMFI
-	if ( dyld3::internalInstall() ) {
+	// Missing-symbol tracing hooks dyld2 only, so it keeps DYLD_USE_CLOSURES from switching to dyld3.
+	if ( dyld3::internalInstall() && !mst::enabled() ) {
 		if (const char* useClosures = _simple_getenv(envp, "DYLD_USE_CLOSURES")) {
 			if ( strcmp(useClosures, "0") == 0 ) {
 				sClosureMode = ClosureMode::Off;

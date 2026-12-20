@@ -65,6 +65,7 @@ extern "C" void __simple_kprintf(const char* format, ...);
 #endif
 #include "Tracing.h"
 #include "dyld2.h"
+#include "MissingSymbolTrace.h"
 
 // <rdar://problem/8718137> use stack guard random value to add padding between dylibs
 extern "C" long __stack_chk_guard;
@@ -426,18 +427,20 @@ void ImageLoaderMachO::sniffLoadCommands(const macho_header* mh, const char* pat
 	if  ( dynSymbTabCmd == NULL )
 		throw "malformed mach-o image: missing LC_DYSYMTAB";
 
-	uint32_t  linkeditFileOffsetStart = (uint32_t)linkeditSegCmd->fileoff;
-	uint32_t  linkeditFileOffsetEnd = (uint32_t)linkeditSegCmd->fileoff + (uint32_t)linkeditSegCmd->filesize;
+	uint64_t linkeditFileOffsetStart = linkeditSegCmd->fileoff;
+	if ( linkeditSegCmd->filesize > UINT64_MAX - linkeditFileOffsetStart )
+		throw "malformed mach-o image: __LINKEDIT file size wraps";
+	uint64_t linkeditFileOffsetEnd = linkeditFileOffsetStart + linkeditSegCmd->filesize;
 
 	if ( !inCache && (dyldInfoCmd != NULL) && context.strictMachORequired ) {
 		// validate all LC_DYLD_INFO chunks fit in LINKEDIT and don't overlap
-		uint32_t offset = linkeditFileOffsetStart;
+		uint64_t offset = linkeditFileOffsetStart;
 		if ( dyldInfoCmd->rebase_size != 0 ) {
 			if ( dyldInfoCmd->rebase_size & 0x80000000 )
 				throw "malformed mach-o image: dyld rebase info size overflow";
 			if ( dyldInfoCmd->rebase_off < offset )
 				throw "malformed mach-o image: dyld rebase info underruns __LINKEDIT";
-			offset = dyldInfoCmd->rebase_off + dyldInfoCmd->rebase_size;
+			offset = (uint64_t)dyldInfoCmd->rebase_off + dyldInfoCmd->rebase_size;
 			if ( offset > linkeditFileOffsetEnd )
 				throw "malformed mach-o image: dyld rebase info overruns __LINKEDIT";
 		}
@@ -446,7 +449,7 @@ void ImageLoaderMachO::sniffLoadCommands(const macho_header* mh, const char* pat
 				throw "malformed mach-o image: dyld bind info size overflow";
 			if ( dyldInfoCmd->bind_off < offset )
 				throw "malformed mach-o image: dyld bind info overlaps rebase info";
-			offset = dyldInfoCmd->bind_off + dyldInfoCmd->bind_size;
+			offset = (uint64_t)dyldInfoCmd->bind_off + dyldInfoCmd->bind_size;
 			if ( offset > linkeditFileOffsetEnd )
 				throw "malformed mach-o image: dyld bind info overruns __LINKEDIT";
 		}
@@ -455,7 +458,7 @@ void ImageLoaderMachO::sniffLoadCommands(const macho_header* mh, const char* pat
 				throw "malformed mach-o image: dyld weak bind info size overflow";
 			if ( dyldInfoCmd->weak_bind_off < offset )
 				throw "malformed mach-o image: dyld weak bind info overlaps bind info";
-			offset = dyldInfoCmd->weak_bind_off + dyldInfoCmd->weak_bind_size;
+			offset = (uint64_t)dyldInfoCmd->weak_bind_off + dyldInfoCmd->weak_bind_size;
 			if ( offset > linkeditFileOffsetEnd )
 				throw "malformed mach-o image: dyld weak bind info overruns __LINKEDIT";
 		}
@@ -464,7 +467,7 @@ void ImageLoaderMachO::sniffLoadCommands(const macho_header* mh, const char* pat
 				throw "malformed mach-o image: dyld lazy bind info size overflow";
 			if ( dyldInfoCmd->lazy_bind_off < offset )
 				throw "malformed mach-o image: dyld lazy bind info overlaps weak bind info";
-			offset = dyldInfoCmd->lazy_bind_off + dyldInfoCmd->lazy_bind_size;
+			offset = (uint64_t)dyldInfoCmd->lazy_bind_off + dyldInfoCmd->lazy_bind_size;
 			if ( offset > linkeditFileOffsetEnd )
 				throw "malformed mach-o image: dyld lazy bind info overruns __LINKEDIT";
 		}
@@ -473,7 +476,7 @@ void ImageLoaderMachO::sniffLoadCommands(const macho_header* mh, const char* pat
 				throw "malformed mach-o image: dyld export info size overflow";
 			if ( dyldInfoCmd->export_off < offset )
 				throw "malformed mach-o image: dyld export info overlaps lazy bind info";
-			offset = dyldInfoCmd->export_off + dyldInfoCmd->export_size;
+			offset = (uint64_t)dyldInfoCmd->export_off + dyldInfoCmd->export_size;
 			if ( offset > linkeditFileOffsetEnd )
 				throw "malformed mach-o image: dyld export info overruns __LINKEDIT";
 		}
@@ -483,7 +486,7 @@ void ImageLoaderMachO::sniffLoadCommands(const macho_header* mh, const char* pat
 		// validate all LC_DYLD_CHAINED_FIXUPS chunks fit in LINKEDIT and don't overlap
 		if ( chainedFixupsCmd->dataoff < linkeditFileOffsetStart )
 			throw "malformed mach-o image: dyld chained fixups info underruns __LINKEDIT";
-		if ( (chainedFixupsCmd->dataoff + chainedFixupsCmd->datasize) > linkeditFileOffsetEnd )
+		if ( ((uint64_t)chainedFixupsCmd->dataoff + chainedFixupsCmd->datasize) > linkeditFileOffsetEnd )
 			throw "malformed mach-o image: dyld chained fixups info overruns __LINKEDIT";
 	}
 
@@ -491,7 +494,7 @@ void ImageLoaderMachO::sniffLoadCommands(const macho_header* mh, const char* pat
 		// validate all LC_DYLD_EXPORTS_TRIE chunks fit in LINKEDIT and don't overlap
 		if ( exportsTrieCmd->dataoff < linkeditFileOffsetStart )
 			throw "malformed mach-o image: dyld chained fixups info underruns __LINKEDIT";
-		if ( (exportsTrieCmd->dataoff + exportsTrieCmd->datasize) > linkeditFileOffsetEnd )
+		if ( ((uint64_t)exportsTrieCmd->dataoff + exportsTrieCmd->datasize) > linkeditFileOffsetEnd )
 			throw "malformed mach-o image: dyld chained fixups info overruns __LINKEDIT";
 	}
 
@@ -1681,20 +1684,39 @@ void ImageLoaderMachO::makeTextSegmentWritable(const LinkContext& context, bool 
 }
 #endif
 
-const ImageLoader::Symbol* ImageLoaderMachO::findExportedSymbol(const char* name, bool searchReExports, const char* thisPath, const ImageLoader** foundIn) const
+// Deepest chain of re-exports followed for one lookup; real images stay far below it.
+static const unsigned kMaxReExportDepth = 16;
+
+const ImageLoader::Symbol* ImageLoaderMachO::findExportedSymbol(const char* name, bool searchReExports, const char* thisPath, const ImageLoader** foundIn, const ExportLookup* parent) const
 {
+	if ( mst::gScanActive && mst::scanLookupSeen(this, name, searchReExports) )
+		return NULL;
+	// Track this lookup's ancestry, not global/thread ownership. Include the
+	// symbol name because re-export trie entries may rename the requested symbol.
+	unsigned depth = 0;
+	for (const ExportLookup* p = parent; p != nullptr; p = p->parent) {
+		if ( p->image == this && p->searchReExports == searchReExports
+		  && !mst::gScanActive && strcmp(p->name, name) == 0 )
+			return NULL;
+		++depth;
+	}
+	if ( depth >= kMaxReExportDepth )
+		dyld::throwf("malformed mach-o image: re-export chain for %s deeper than %u in %s", name, kMaxReExportDepth, this->getPath());
+	const ExportLookup lookup = { this, name, parent, searchReExports };
 	// look in this image first
-	const ImageLoader::Symbol* result = this->findShallowExportedSymbol(name, foundIn);
+	const ImageLoader::Symbol* result = this->findShallowExportedSymbol(name, foundIn, &lookup);
 	if ( result != NULL )
 		return result;
 	
 	if ( searchReExports ) {
 		for(unsigned int i=0; i < libraryCount(); ++i){
+			if ( mst::gScanActive )
+				mst::noteScanVisit();
 			if ( libReExported(i) ) {
 				ImageLoader* image = libImage(i);
 				if ( image != NULL ) {
 					const char* reExPath = libPath(i);
-					result = image->findExportedSymbol(name, searchReExports, reExPath, foundIn);
+					result = image->findExportedSymbol(name, searchReExports, reExPath, foundIn, &lookup);
 					if ( result != NULL )
 						return result;
 				}
@@ -2604,16 +2626,21 @@ uintptr_t ImageLoaderMachO::reserveAnAddressRange(size_t length, const ImageLoad
 	 * class_initialize. Sequentially hand out low-VA slots so all dylibs
 	 * remain within the addressable range. */
 	static uintptr_t fgDarlingNextDylibAddr = 0x300000000ULL; /* leave 0x100/0x200 ranges for exe + dyld (accessed via __atomic builtins / CAS) */
-	uintptr_t req = __atomic_load_n(&fgDarlingNextDylibAddr, __ATOMIC_RELAXED);
-	addr = req;
-	kern_return_t r = vm_alloc(&addr, size, VM_FLAGS_FIXED | VM_MAKE_TAG(VM_MEMORY_DYLIB));
-	if ( r == KERN_SUCCESS ) {
-		uintptr_t target = addr + size + 0x100000; /* leave a 1 MiB gap */
-		uintptr_t cur = req;
-		while (target > cur && !__atomic_compare_exchange_n(&fgDarlingNextDylibAddr, &cur, target, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
-			// retry CAS
-		}
-		return addr;
+	/* Claim the range by bumping the cursor BEFORE mapping. Reading the cursor, mapping,
+	 * and only then bumping lets two concurrent loads pick the same address; whether that
+	 * is caught depends on vm_allocate rejecting an occupied fixed range, which it does
+	 * not do today. Reserving first makes the allocator correct on its own. */
+	const uintptr_t stride = size + 0x100000; /* leave a 1 MiB gap */
+	for ( unsigned attempt = 0; attempt < 64; ++attempt ) {
+		uintptr_t claimed = __atomic_fetch_add(&fgDarlingNextDylibAddr, stride, __ATOMIC_RELAXED);
+		if ( claimed + stride >= 0x800000000000ULL )   /* 2^47: past here libobjc truncates pointers */
+			break;
+		addr = claimed;
+		kern_return_t r = vm_alloc(&addr, size, VM_FLAGS_FIXED | VM_MAKE_TAG(VM_MEMORY_DYLIB));
+		if ( r == KERN_SUCCESS )
+			return addr;
+		/* Occupied by something outside our arena (the ELF loader also maps here).
+		 * The cursor has already advanced, so the next attempt tries fresh space. */
 	}
 	/* fall back to ANYWHERE — at least the system might still be usable */
 	addr = 0;
@@ -2974,8 +3001,10 @@ bool ImageLoaderMachO::getLazyBindingInfo(uint32_t& lazyBindingInfoOffset, const
 				break;
 			case BIND_OPCODE_SET_SYMBOL_TRAILING_FLAGS_IMM:
 				*symbolName = (char*)p;
-				while (*p != '\0')
+				while ( (p < lazyInfoEnd) && (*p != '\0') )
 					++p;
+				if ( p == lazyInfoEnd )
+					return false;
 				++p;
 				break;
 			case BIND_OPCODE_SET_TYPE_IMM:
@@ -3047,4 +3076,3 @@ uintptr_t ImageLoaderMachO::imageBaseAddress() const {
     }
     return 0;
 }
-

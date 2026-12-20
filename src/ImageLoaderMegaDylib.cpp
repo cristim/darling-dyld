@@ -47,6 +47,7 @@
 #include "dyldLibSystemInterface.h"
 #include "Tracing.h"
 #include "dyld2.h"
+#include "MissingSymbolTrace.h"
 
 // from dyld_gdb.cpp 
 extern void addImagesToAllImages(uint32_t infoCount, const dyld_image_info info[]);
@@ -580,8 +581,10 @@ unsigned int ImageLoaderMegaDylib::updateDepth(unsigned int maxDepth)
 }
 
 
-const ImageLoader::Symbol* ImageLoaderMegaDylib::findExportedSymbol(const char* name, bool searchReExports, const char* thisPath, const ImageLoader** foundIn) const
+const ImageLoader::Symbol* ImageLoaderMegaDylib::findExportedSymbol(const char* name, bool searchReExports, const char* thisPath, const ImageLoader** foundIn, const ExportLookup* parent) const
 {
+	if ( mst::gScanActive )
+		mst::unsupportedScan();
 	unsigned index;
 	if ( !hasDylib(thisPath, &index) )
 		return NULL;
@@ -789,6 +792,8 @@ bool ImageLoaderMegaDylib::findInChainedTriesAndDependents(const LinkContext& co
 
 bool ImageLoaderMegaDylib::flatFindSymbol(const char* name, bool onlyInCoalesced, const ImageLoader::Symbol** sym, const ImageLoader** image, ImageLoader::CoalesceNotifier notifier)
 {
+	if ( mst::gScanActive )
+		mst::unsupportedScan();
 	bool found = false;
 	// check export trie of all in-use images
 	for (unsigned i=0; i < _imageCount ; ++i) {
@@ -1194,6 +1199,5 @@ uintptr_t ImageLoaderMegaDylib::bindLazy(uintptr_t lazyBindingInfoOffset, const 
 
 
 #endif // SUPPORT_ACCELERATE_TABLES
-
 
 

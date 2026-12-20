@@ -43,6 +43,7 @@
 #include "Tracing.h"
 
 #include "ImageLoader.h"
+#include "MissingSymbolTrace.h"
 
 #ifdef DARLING_DEBUG
 extern "C" void __simple_kprintf(const char* format, ...);
@@ -940,7 +941,7 @@ void ImageLoader::recursiveMakeDataReadOnly(const LinkContext& context)
 			}
 
 			// if this image has __DATA_CONST, make that segment read-only
-			makeDataReadOnly();
+			setReadOnlyDataWritable(false);
 		}
 		catch (const char* msg) {
 			fMadeReadOnly = false;
@@ -1843,6 +1844,11 @@ const uint8_t* ImageLoader::trieWalk(const uint8_t* start, const uint8_t* end, c
 	++fgSymbolTrieSearchs;
 	const uint8_t* p = start;
 	while ( p != NULL ) {
+		if ( mst::gScanActive ) {
+			mst::noteScanVisit();
+			if ( p >= end )
+				throw "malformed export trie node";
+		}
 		uintptr_t terminalSize = *p++;
 		if ( terminalSize > 127 ) {
 			// except for re-export-with-rename, all terminal sizes fit in one byte
@@ -1853,39 +1859,54 @@ const uint8_t* ImageLoader::trieWalk(const uint8_t* start, const uint8_t* end, c
 			//dyld::log("trieWalk(%p) returning %p\n", start, p);
 			return p;
 		}
-		const uint8_t* children = p + terminalSize;
-		if ( children > end ) {
+		if ( terminalSize >= (uintptr_t)(end - p) ) {
+			if ( mst::gScanActive )
+				throw "malformed export trie terminal";
 			dyld::log("trieWalk() malformed trie node, terminalSize=0x%lx extends past end of trie\n", terminalSize);
 			return NULL;
 		}
+		const uint8_t* children = p + terminalSize;
 		//dyld::log("trieWalk(%p) sym=%s, terminalSize=%lu, children=%p\n", start, s, terminalSize, children);
 		uint8_t childrenRemaining = *children++;
 		p = children;
 		uintptr_t nodeOffset = 0;
 		for (; childrenRemaining > 0; --childrenRemaining) {
+			if ( mst::gScanActive )
+				mst::noteScanVisit();
 			const char* ss = s;
 			//dyld::log("trieWalk(%p) child str=%s\n", start, (char*)p);
 			bool wrongEdge = false;
 			// scan whole edge to get to next edge
 			// if edge is longer than target symbol name, don't read past end of symbol name
-			char c = *p;
-			while ( c != '\0' ) {
+			while ( (p < end) && (*p != '\0') ) {
+				if ( mst::gScanActive )
+					mst::noteScanVisit();
 				if ( !wrongEdge ) {
-					if ( c != *ss )
+					if ( (char)*p != *ss )
 						wrongEdge = true;
 					++ss;
 				}
 				++p;
-				c = *p;
+			}
+			if ( p == end ) {
+				if ( mst::gScanActive )
+					throw "malformed export trie edge";
+				dyld::log("trieWalk() malformed trie node, child node extends past end of trie\n");
+				return NULL;
 			}
 			if ( wrongEdge ) {
 				// advance to next child
 				++p; // skip over zero terminator
 				// skip over uleb128 until last byte is found
-				while ( (*p & 0x80) != 0 )
+				while ( (p < end) && ((*p & 0x80) != 0) ) {
+					if ( mst::gScanActive )
+						mst::noteScanVisit();
 					++p;
+				}
 				++p; // skip over last byte of uleb128
 				if ( p > end ) {
+					if ( mst::gScanActive )
+						throw "malformed export trie offset";
 					dyld::log("trieWalk() malformed trie node, child node extends past end of trie\n");
 					return NULL;
 				}
@@ -1895,7 +1916,9 @@ const uint8_t* ImageLoader::trieWalk(const uint8_t* start, const uint8_t* end, c
 				// so advance to the child's node
 				++p;
 				nodeOffset = read_uleb128(p, end);
-				if ( (nodeOffset == 0) || ( &start[nodeOffset] > end) ) {
+				if ( (nodeOffset == 0) || (nodeOffset >= (uintptr_t)(end - start)) ) {
+					if ( mst::gScanActive )
+						throw "malformed export trie child";
 					dyld::log("trieWalk() malformed trie child, nodeOffset=0x%lx out of range\n", nodeOffset);
 					return NULL;
 				}
@@ -1920,6 +1943,8 @@ uintptr_t ImageLoader::read_uleb128(const uint8_t*& p, const uint8_t* end)
 	uint64_t result = 0;
 	int		 bit = 0;
 	do {
+		if ( mst::gScanActive )
+			mst::noteScanVisit();
 		if (p == end)
 			dyld::throwf("malformed uleb128");
 
@@ -1942,10 +1967,25 @@ intptr_t ImageLoader::read_sleb128(const uint8_t*& p, const uint8_t* end)
 	int bit = 0;
 	uint8_t byte;
 	do {
+		if ( mst::gScanActive ) {
+			mst::noteScanVisit();
+			if ( bit >= 64 )
+				throw "malformed sleb128";
+		}
 		if (p == end)
 			throw "malformed sleb128";
 		byte = *p++;
-		result |= (((int64_t)(byte & 0x7f)) << bit);
+		if ( mst::gScanActive ) {
+			if ( bit == 63 ) {
+				if ( byte != 0 && byte != 0x7f )
+					throw "malformed sleb128";
+				return (intptr_t)((uint64_t)result | ((uint64_t)(byte & 1) << 63));
+			}
+			result = (int64_t)((uint64_t)result | ((uint64_t)(byte & 0x7f) << bit));
+		}
+		else {
+			result |= (((int64_t)(byte & 0x7f)) << bit);
+		}
 		bit += 7;
 	} while (byte & 0x80);
 	// sign extend negative numbers

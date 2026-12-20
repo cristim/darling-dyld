@@ -103,21 +103,18 @@
 
 
 // <rdar://problem/13590567> optimize away dyld's initializers
-#define VECTOR_NEVER_DESTRUCTED(type) \
-	namespace std { \
-		template <> \
-		__vector_base<type, std::allocator<type> >::~__vector_base() { } \
-	}
-#define VECTOR_NEVER_DESTRUCTED_EXTERN(type) \
-       namespace std { \
-               template <> \
-               __vector_base<type, std::allocator<type> >::~__vector_base(); \
-       }
-#define VECTOR_NEVER_DESTRUCTED_IMPL(type) \
-       namespace std { \
-               template <> \
-               __vector_base<type, std::allocator<type> >::~__vector_base() { } \
-       }
+//
+// DARLING: Apple's original macros patched the destructor of libcxx's
+// internal `std::__vector_base` class to be a no-op, avoiding destructor
+// registration work for dyld globals. Newer libcxx refactored that
+// implementation and the `__vector_base` class is gone, so the macro no
+// longer compiles. Expand to nothing rather than specialize private libc++
+// implementation classes. Normal vector destructor code is generated again;
+// the loader's glue.c still discards __cxa_atexit registrations. Linked-loader
+// behavior and startup costs must be evaluated separately.
+#define VECTOR_NEVER_DESTRUCTED(type)
+#define VECTOR_NEVER_DESTRUCTED_EXTERN(type)
+#define VECTOR_NEVER_DESTRUCTED_IMPL(type)
 
 // utilities
 namespace dyld {
@@ -465,12 +462,24 @@ public:
 																bool runResolver, const ImageLoader** foundIn, uintptr_t* address) const;
 
 										// search symbol table of definitions in this image for requested name
-	virtual const Symbol*				findExportedSymbol(const char* name, bool searchReExports, const char* thisPath, const ImageLoader** foundIn) const = 0;
+	struct ExportLookup {
+		const ImageLoader* image;
+		const char* name;
+		const ExportLookup* parent;
+		bool searchReExports;
+	};
+	virtual const Symbol*				findExportedSymbol(const char* name, bool searchReExports, const char* thisPath, const ImageLoader** foundIn, const ExportLookup* parent = nullptr) const = 0;
 	
 										// search symbol table of definitions in this image for requested name
 	virtual const Symbol*				findExportedSymbol(const char* name, bool searchReExports, const ImageLoader** foundIn) const {
 											return findExportedSymbol(name, searchReExports, this->getPath(), foundIn);
 										}
+
+									// Missing-symbol tracing: the first-miss scan calls this to enumerate
+									// the image's imports and report each one that cannot be resolved.
+	typedef void						(*MstImportReporter)(void* ctx, const char* symbolName, const char* expectedIn, const char* referencedFrom);
+	virtual bool						mstScanImports(const LinkContext& context, MstImportReporter report, void* ctx) { return false; }
+
 	
 										// gets address of implementation (code) of the specified exported symbol
 	virtual uintptr_t					getExportedSymbolAddress(const Symbol* sym, const LinkContext& context, 
@@ -614,7 +623,7 @@ public:
 
 	virtual bool						usesChainedFixups() const { return false; }
 
-	virtual void						makeDataReadOnly() const {}
+	virtual void						setReadOnlyDataWritable(bool) const {}
 	
 										// when resolving symbols look in subImage if symbol can't be found
 	void								reExport(ImageLoader* subImage);
@@ -699,6 +708,7 @@ public:
 	
 			void						setObjCMappedNotified() { fObjCMappedNotified = true; }
 			bool						objCMappedNotified() const { return fObjCMappedNotified; }
+			bool						madeDataReadOnly() const { return fMadeReadOnly; }
 
 	struct InterposeTuple { 
 		uintptr_t										replacement;
@@ -916,4 +926,3 @@ VECTOR_NEVER_DESTRUCTED_EXTERN(ImageLoader::InterposeTuple);
 
 
 #endif
-
