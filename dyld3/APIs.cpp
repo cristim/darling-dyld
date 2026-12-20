@@ -51,7 +51,6 @@
 #include "ObjCSectionInfo.h"
 #include "dyld_objc_queries.h"
 #include "objc-shared-cache.h"
-#include "ObjCSectionInfo.h"
 #include "PathOverrides.h"
 #include "APIs.h"
 #include "Closure.h"
@@ -1594,18 +1593,6 @@ void _dyld_missing_symbol_abort()
     allImageInfos->errorSymbol              = "<unknown>";
 
     halt("missing lazy symbol called");
-}
-
-struct _dyld_section_info_result _dyld_lookup_section_info(const struct mach_header* mh,
-                                                           _dyld_section_location_info_t locationHandle,
-                                                           enum _dyld_section_location_kind kind)
-{
-    log_apis("_dyld_lookup_section_info()\n");
-    // Apple's dyld-1231.3 DyldAPIs.cpp:2991-2995 answers a null handle from the image's own sections, and
-    // falls back to that for a handle it cannot use (:3012-3013). This dyld hands out no section-location
-    // metadata, so every call takes that path.
-    (void)locationHandle;
-    return lookupObjCSectionInfo(mh, kind);
 }
 
 const char* _dyld_get_objc_selector(const char* selName)
