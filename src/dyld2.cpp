@@ -115,6 +115,8 @@ extern "C" int __fork();
 #include <array>
 #include <algorithm>
 #include <vector>
+#include <unordered_map>
+#include <unordered_set>
 
 
 #include "dyld2.h"
@@ -1794,6 +1796,19 @@ static void addImage(ImageLoader* image)
 	
 }
 
+// What the GOT override decided for a stand-in's exports, kept across passes: a pass that brings a new cache client re-enters the exporter,
+// and the cache asks again for every export that client's locations name, each ask walking the export tries of the stand-in and its siblings.
+// Verdicts stay right while the siblings are the same (the exports of the stand-in and of its siblings are fixed, and the first sibling
+// that defines a symbol keeps winning) and no image is unloaded (removeImage clears them: a hit names an address in a loaded image).
+// An objc class name is never kept: its answer depends on the other stand-ins and on whether
+// objc has registered. The final address is kept, so the verbose per-symbol lines appear on the first ask only.
+struct GotOverrideVerdicts {
+	std::vector<const ImageLoader*> siblings;
+	std::unordered_map<const char*, uint64_t> hits;		// keys point into the cache's string table, which stays mapped
+	std::unordered_set<const char*> misses;
+};
+static std::unordered_map<const ImageLoader*, GotOverrideVerdicts> sGotOverrideVerdicts;
+
 static std::vector<DiskOverrideOfCacheImage> sDiskOverridesOfCacheImages;
 
 const std::vector<DiskOverrideOfCacheImage>& diskOverridesOfCacheImages()
@@ -1888,6 +1903,8 @@ void removeImage(ImageLoader* image)
 			break;
 		}
 	}
+
+	sGotOverrideVerdicts.clear();	// a verdict may name an address inside this image
 
 	// a record of a cache image that this image stood in for must not outlive it
 	sDiskOverridesOfCacheImages.erase(std::remove_if(sDiskOverridesOfCacheImages.begin(), sDiskOverridesOfCacheImages.end(),
@@ -2025,8 +2042,9 @@ static std::vector<bool> sCacheImagesSeen;
 // its own reallocf while malloc, realloc and free are Darling's, and reallocf is handed pointers its allocator never made.
 // The same rule as the override in ImageLoaderMachOCompressed::doBind (<rdar://problem/59196856>). Only siblings: the
 // stand-in's dependencies would let a symbol that Darling's libz lacks resolve to any libSystem function of that name.
-static bool findInReExportSiblings(const ImageLoader* standIn, const char* symbol, const ImageLoader** foundIn, uintptr_t* address)
+static std::vector<const ImageLoader*> collectReExportSiblings(const ImageLoader* standIn)
 {
+	std::vector<const ImageLoader*> result;
 	for (const ImageLoader* umbrella : sAllImages) {
 		if ( umbrella->inSharedCache() )
 			continue;
@@ -2035,15 +2053,20 @@ static bool findInReExportSiblings(const ImageLoader* standIn, const char* symbo
 		umbrella->forEachReExportDependent(^(const ImageLoader* dependent, bool&) {
 			if ( dependent == standIn )
 				reExportsStandIn = true;
-			else
+			else if ( !dependent->inSharedCache() )
 				siblings.push_back(dependent);
 		});
-		if ( !reExportsStandIn )
-			continue;
-		for (const ImageLoader* sibling : siblings) {
-			if ( !sibling->inSharedCache() && sibling->findExportedSymbolAddress(gLinkContext, symbol, nullptr, -1, true, foundIn, address) )
-				return true;
-		}
+		if ( reExportsStandIn )
+			result.insert(result.end(), siblings.begin(), siblings.end());
+	}
+	return result;
+}
+
+static bool findInReExportSiblings(const std::vector<const ImageLoader*>& siblings, const char* symbol, const ImageLoader** foundIn, uintptr_t* address)
+{
+	for (const ImageLoader* sibling : siblings) {
+		if ( sibling->findExportedSymbolAddress(gLinkContext, symbol, nullptr, -1, true, foundIn, address) )
+			return true;
 	}
 	return false;
 }
@@ -2160,11 +2183,36 @@ static void overrideSplitCacheGotSlots()
 		// a real cache leaves thousands of symbols to the cache (an empty libswiftCore stand-in: 3843): one line per exporter, not per symbol
 		struct { uint64_t count; const char* first[3]; } initialUndefined = { 0, { nullptr, nullptr, nullptr } };	// names point into the cache's string table, which stays mapped
 		__block decltype(initialUndefined) undefined = initialUndefined;
+		GotOverrideVerdicts* verdicts = &sGotOverrideVerdicts[image];
+		__block bool siblingsChecked = false;
 		const char* error = cache->overridePatchGotSlots(record.cacheImageIndex, ^(const char* symbol, bool classExport, uint64_t* address) {
+			if ( !siblingsChecked ) {
+				std::vector<const ImageLoader*> siblings = collectReExportSiblings(image);
+				if ( siblings != verdicts->siblings ) {
+					verdicts->hits.clear();
+					verdicts->misses.clear();
+					verdicts->siblings = std::move(siblings);
+				}
+				siblingsChecked = true;
+			}
+			const bool objcClassName = classExport && ((strncmp(symbol, "_OBJC_CLASS_$_", 14) == 0) || (strncmp(symbol, "_OBJC_METACLASS_$_", 18) == 0));
+			if ( !objcClassName ) {
+				auto hit = verdicts->hits.find(symbol);
+				if ( hit != verdicts->hits.end() ) {
+					*address = hit->second;
+					return true;
+				}
+				if ( verdicts->misses.count(symbol) != 0 ) {
+					if ( undefined.count < 3 )
+						undefined.first[undefined.count] = symbol;
+					++undefined.count;
+					return false;
+				}
+			}
 			const ImageLoader* foundIn;
 			uintptr_t found;
-			bool resolved = image->findExportedSymbolAddress(gLinkContext, symbol, nullptr, -1, true, &foundIn, &found) || findInReExportSiblings(image, symbol, &foundIn, &found);
-			if ( !resolved && classExport && ((strncmp(symbol, "_OBJC_CLASS_$_", 14) == 0) || (strncmp(symbol, "_OBJC_METACLASS_$_", 18) == 0)) ) {
+			bool resolved = image->findExportedSymbolAddress(gLinkContext, symbol, nullptr, -1, true, &foundIn, &found) || findInReExportSiblings(verdicts->siblings, symbol, &foundIn, &found);
+			if ( !resolved && objcClassName ) {
 				// Only until objc has registered: later the target class may be realized already, and a cache image's uses must not move under it
 				if ( findClassInOtherStandIns(image, symbol, &foundIn, &found) ) {
 					if ( sNotifyObjCMapped == nullptr ) {
@@ -2189,6 +2237,8 @@ static void overrideSplitCacheGotSlots()
 				// the importer is a cache image, which is arm64e; a callback-taking export of a plain image gets a thunk. found is
 				// the exporter's own definition, so unlike a resolved bind it can never be an interposer's address
 				*address = dyld3::darling::adaptedTarget(symbol, found, foundInIsArm64e);
+				if ( !objcClassName )
+					verdicts->hits[symbol] = *address;
 				if ( verbose )
 					dyld::log("dyld: patched %s %s -> %s\n", installPath, symbol, foundIn->getPath());
 				return true;
@@ -2196,6 +2246,8 @@ static void overrideSplitCacheGotSlots()
 			if ( undefined.count < 3 )
 				undefined.first[undefined.count] = symbol;
 			++undefined.count;
+			if ( !objcClassName )
+				verdicts->misses.insert(symbol);
 			if ( verbose )
 				dyld::log("dyld: split cache GOT override: neither %s nor a library re-exported with it defines %s, the cache's own definition stays\n", installPath, symbol);
 			return false;

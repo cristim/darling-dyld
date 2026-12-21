@@ -16,6 +16,7 @@ dyld2_h = File.read("#{root}/src/dyld2.h")
 runtime = File.read("#{root}/dyld3/SharedCacheRuntime.cpp")
 runtime_h = File.read("#{root}/dyld3/SharedCacheRuntime.h")
 override_fn = dyld2[/^static struct \{[^}]*\} sSplitCachePatchTotals;.*?^static void overrideSplitCacheGotSlots\(\).*?^\}/m] or abort 'overrideSplitCacheGotSlots missing'
+verdicts = dyld2[/^struct GotOverrideVerdicts \{.*?^static std::unordered_map<const ImageLoader\*, GotOverrideVerdicts> sGotOverrideVerdicts;/m] or abort 'GotOverrideVerdicts missing'
 record_struct = dyld2_h[/^\tstruct DiskOverrideOfCacheImage \{.*?^\t\};/m] or abort 'DiskOverrideOfCacheImage missing'
 allow_list = runtime[/^static const char\* const kSharedCacheServedOverDisk\[\].*?^bool sharedCachePathIsAllowListed\(.*?^\}/m] or abort 'allow-list code missing'
 allow_decl = runtime_h[/^struct SharedCacheAllowList \{.*?^\};/m] or abort 'SharedCacheAllowList missing'
@@ -62,6 +63,8 @@ Dir.mktmpdir('patch-info-v4-wiring-') do |dir|
     #include <stdlib.h>
     #include <string>
     #include <vector>
+    #include <unordered_map>
+    #include <unordered_set>
     #include <map>
     #include <set>
     #include <stdexcept>
@@ -111,8 +114,9 @@ Dir.mktmpdir('patch-info-v4-wiring-') do |dir|
         if (index == 5) { if (!wasApplied) { s->exports = 1; s->slots = 1; s->patched = 1; } s->plainSlots = 2 * patchClients; s->plainPatched = patchClients; s->plainUnexplained = patchClients; return nullptr; }
         if (index == 4) { if (!wasApplied) { s->exports = 1; s->slots = 2; s->unexplained = 2; } s->plainSlots = patchClients; s->plainUnexplained = patchClients; return nullptr; }
         std::vector<std::string> names = {"_open", "_close", "_nosuchsymbol"}; names.insert(names.end(), moreNames.begin(), moreNames.end());
+        static std::set<std::string> stringTable;   // the real names live in the cache's mapped string table: one stable pointer per name
         for (const std::string &nameString : names) {
-          const char *name = nameString.c_str();
+          const char *name = stringTable.insert(nameString).first->c_str();
           uint64_t address = 0;
           if (wasApplied && patchClients == 0) break;
           const bool found = resolve(name, classNames.count(name) != 0, &address);
@@ -128,7 +132,7 @@ Dir.mktmpdir('patch-info-v4-wiring-') do |dir|
       struct LinkContext { bool verboseMapping = false; bool linkingMainExecutable = false; };
       std::string install, path; bool inCache = false, notified = false; bool neverUnload = false; mach_header header = {1}; std::map<std::string, uintptr_t> exports; std::map<std::string, const ImageLoader*> reexportedFrom; std::vector<const ImageLoader*> reExports;
       void setNeverUnload() { neverUnload = true; }
-      bool bound = true; std::map<std::string, std::pair<uintptr_t, uintptr_t>> resolvers; mutable unsigned resolverRuns = 0, resolverFaults = 0, stubLookups = 0;   // stub-and-resolver exports: {stub, resolver's result}
+      bool bound = true; std::map<std::string, std::pair<uintptr_t, uintptr_t>> resolvers; mutable unsigned resolverRuns = 0, resolverFaults = 0, stubLookups = 0, lookups = 0;   // stub-and-resolver exports: {stub, resolver's result}
       const char *getInstallPath() const { return install.c_str(); }
       const char *getPath() const { return path.c_str(); }
       bool inSharedCache() const { return inCache; }
@@ -137,6 +141,7 @@ Dir.mktmpdir('patch-info-v4-wiring-') do |dir|
       // the real lookup is ImageLoader::findExportedSymbolAddress (searchReExports, resolvers run for a GOT pointer)
       bool findExportedSymbolAddress(const LinkContext &, const char *name, const ImageLoader *requestor, int ordinal, bool runResolver, const ImageLoader **foundIn, uintptr_t *address) const {
         if (requestor != nullptr || ordinal != -1) return false;
+        ++lookups;
         auto res = resolvers.find(name);
         if (res != resolvers.end()) {
           // like exportedSymbolAddress: with runResolver the resolver's answer, which needs the image's own bound slots (a native shim reads _elfcalls through its
@@ -154,6 +159,7 @@ Dir.mktmpdir('patch-info-v4-wiring-') do |dir|
     };
     namespace dyld {
       #{record_struct}
+      #{verdicts}
       ImageLoader::LinkContext gLinkContext; bool gLogCachePolicy = false; bool gObjCPtrauthDisabled = false;
       dyld3::SharedCacheLoadInfo sSharedCacheLoadInfo = {nullptr};
       void *sNotifyObjCMapped = nullptr;                     // objc's mapped notifier: null until the runtime registers
@@ -189,7 +195,7 @@ Dir.mktmpdir('patch-info-v4-wiring-') do |dir|
     }
     // a disk image standing in for cache image `index`, as loadPhase5 records it
     static void shadow(const char *install, uint32_t index) { ImageLoader *i = image(install); sAllImages.push_back(i); sDiskOverridesOfCacheImages.push_back({i, index}); }
-    static void reset(DyldSharedCache &cache) { sAllImages.clear(); sDiskOverridesOfCacheImages.clear(); cache.calls.clear(); cache.applied.clear(); sCacheImagesSeen.clear(); cache.lastAddress.clear(); cache.byIndex.clear(); sNotifyObjCMapped = nullptr; sClassRedirectLateReported = false; sClassConflictsCount = 0; cache.logOn.clear(); cache.actionNull.clear(); cache.patchedClients.clear(); cache.thunk.clear(); sCacheImagesSeen.clear(); cache.classNames.clear(); cache.moreNames.clear(); cache.error = nullptr; cache.patchInfo = true; logged.clear(); }
+    static void reset(DyldSharedCache &cache) { sAllImages.clear(); sDiskOverridesOfCacheImages.clear(); cache.calls.clear(); cache.applied.clear(); sGotOverrideVerdicts.clear(); sCacheImagesSeen.clear(); cache.lastAddress.clear(); cache.byIndex.clear(); sNotifyObjCMapped = nullptr; sClassRedirectLateReported = false; sClassConflictsCount = 0; cache.logOn.clear(); cache.actionNull.clear(); cache.patchedClients.clear(); cache.thunk.clear(); sCacheImagesSeen.clear(); cache.classNames.clear(); cache.moreNames.clear(); cache.error = nullptr; cache.patchInfo = true; logged.clear(); }
     static unsigned summaries() { unsigned n = 0; for (const std::string &l : logged) n += l.find("split cache GOT override: patched=") != std::string::npos; return n; }
 
     int main() {
@@ -284,12 +290,12 @@ Dir.mktmpdir('patch-info-v4-wiring-') do |dir|
       sAllImages.push_back(kernel); sDiskOverridesOfCacheImages.push_back({kernel, 1});
       overrideSplitCacheGotSlots();
       CHECK(logged.empty() && cache.calls.size() == 1);
-      cache.applied.clear(); sCacheImagesSeen.clear(); gLinkContext.verboseMapping = true;
+      cache.applied.clear(); sGotOverrideVerdicts.clear(); sCacheImagesSeen.clear(); gLinkContext.verboseMapping = true;
       overrideSplitCacheGotSlots();
       unsigned patchedLines = 0; bool sawOpen = false;
       for (const std::string &l : logged) { patchedLines += l.rfind("dyld: patched ", 0) == 0; sawOpen |= l == "dyld: patched /usr/lib/system/libsystem_kernel.dylib _open -> /prefix/usr/lib/system/libsystem_kernel.dylib\\n"; }
       CHECK(patchedLines == 3 && sawOpen && summaries() == 1 && logged.size() == 4);
-      logged.clear(); cache.applied.clear(); sCacheImagesSeen.clear(); kernel->exports.erase("_nosuchsymbol");
+      logged.clear(); cache.applied.clear(); sGotOverrideVerdicts.clear(); sCacheImagesSeen.clear(); kernel->exports.erase("_nosuchsymbol");
       overrideSplitCacheGotSlots();
       bool sawMissing = false; patchedLines = 0;
       for (const std::string &l : logged) { sawMissing |= l.find("_nosuchsymbol") != std::string::npos && l.find("defines _nosuchsymbol") != std::string::npos; patchedLines += l.rfind("dyld: patched ", 0) == 0; }
@@ -324,7 +330,7 @@ Dir.mktmpdir('patch-info-v4-wiring-') do |dir|
       CHECK(cache.lastAddress.size() == 2 && cache.lastAddress["_open"] == 0x1000 && cache.lastAddress["_close"] == 0x2000);
       classCase(image("/usr/lib/system/libsystem_kernel.dylib"));          // a plain image's classes are not
       CHECK(cache.lastAddress.empty() && logged.empty());                  // the cache keeps its own, silently without the cache policy option
-      gLogCachePolicy = true; cache.applied.clear(); sCacheImagesSeen.clear(); logged.clear();
+      gLogCachePolicy = true; cache.applied.clear(); sGotOverrideVerdicts.clear(); sCacheImagesSeen.clear(); logged.clear();
       overrideSplitCacheGotSlots();
       CHECK(logged.size() == 3 && logged[0].find("class export of a non-arm64e image") != std::string::npos && logged[1].find("class export of a non-arm64e image") != std::string::npos);   // one line per held back class and one for the symbol nobody defines, no summary line
       gLogCachePolicy = false;
@@ -336,7 +342,7 @@ Dir.mktmpdir('patch-info-v4-wiring-') do |dir|
       ImageLoader *plainFacade = image("/usr/lib/system/libsystem_kernel.dylib"); plainFacade->reexportedFrom["_close"] = armDefiner;
       classCase(plainFacade);                                              // a plain substitute re-exporting an arm64e image's class: allowed (the definer counts)
       CHECK(cache.lastAddress.size() == 1 && cache.lastAddress["_close"] == 0x2000);
-      cache.classNames.clear(); cache.applied.clear(); sCacheImagesSeen.clear();                     // a non-class export of a plain image is still overridden
+      cache.classNames.clear(); cache.applied.clear(); sGotOverrideVerdicts.clear(); sCacheImagesSeen.clear();                     // a non-class export of a plain image is still overridden
       overrideSplitCacheGotSlots();
       CHECK(cache.lastAddress.size() == 2 && cache.lastAddress["_open"] == (0x1000 | dyld3::darling::kThunkBit));
 
@@ -366,18 +372,18 @@ Dir.mktmpdir('patch-info-v4-wiring-') do |dir|
       gLinkContext.verboseMapping = false;
       // the stand-in's own definition wins over a sibling's
       { ImageLoader *c = sibling("/usr/lib/system/libsystem_c.dylib", 0x5000); familyCase(nullptr, false, c, image("/usr/lib/system/libsystem_info.dylib"));
-        sAllImages.back()->exports["_close"] = 0x2222; cache.applied.clear(); sCacheImagesSeen.clear(); cache.lastAddress.clear(); overrideSplitCacheGotSlots();
+        sAllImages.back()->exports["_close"] = 0x2222; cache.applied.clear(); sGotOverrideVerdicts.clear(); sCacheImagesSeen.clear(); cache.lastAddress.clear(); overrideSplitCacheGotSlots();
         CHECK(cache.lastAddress["_close"] == (0x2222 | dyld3::darling::kThunkBit)); }
       // two siblings define the symbol: the first in the umbrella's re-export order wins, as in dyld's own override
       { familyCase(nullptr, false, sibling("/usr/lib/system/libsystem_c.dylib", 0x5000), image("/usr/lib/system/libsystem_info.dylib"));
         ImageLoader *umbrella = nullptr, *first = nullptr; for (ImageLoader *i : sAllImages) { if (i->install == "/usr/lib/libSystem.B.dylib") umbrella = i; if (i->install == "/usr/lib/system/libsystem_info.dylib") first = i; }
-        first->exports["_close"] = 0x6000; cache.applied.clear(); sCacheImagesSeen.clear(); cache.lastAddress.clear(); overrideSplitCacheGotSlots();
+        first->exports["_close"] = 0x6000; cache.applied.clear(); sGotOverrideVerdicts.clear(); sCacheImagesSeen.clear(); cache.lastAddress.clear(); overrideSplitCacheGotSlots();
         CHECK(cache.lastAddress["_close"] == (0x6000 | dyld3::darling::kThunkBit));              // libsystem_info is listed before libsystem_c
-        std::swap(umbrella->reExports[0], umbrella->reExports[2]); cache.applied.clear(); sCacheImagesSeen.clear(); cache.lastAddress.clear(); overrideSplitCacheGotSlots();
+        std::swap(umbrella->reExports[0], umbrella->reExports[2]); cache.applied.clear(); sGotOverrideVerdicts.clear(); sCacheImagesSeen.clear(); cache.lastAddress.clear(); overrideSplitCacheGotSlots();
         CHECK(cache.lastAddress["_close"] == (0x5000 | dyld3::darling::kThunkBit)); }
       // only an umbrella that re-exports the stand-in counts: with the umbrella no longer re-exporting it, nothing is borrowed
       familyCase(nullptr, false, sibling("/usr/lib/system/libsystem_c.dylib", 0x5000), image("/usr/lib/system/libsystem_info.dylib"));
-      cache.applied.clear(); sCacheImagesSeen.clear(); cache.lastAddress.clear();
+      cache.applied.clear(); sGotOverrideVerdicts.clear(); sCacheImagesSeen.clear(); cache.lastAddress.clear();
       for (ImageLoader *i : sAllImages) if (i->install == "/usr/lib/libSystem.B.dylib") i->reExports.erase(i->reExports.begin() + 1);
       overrideSplitCacheGotSlots();
       CHECK(cache.lastAddress.size() == 1 && cache.lastAddress.count("_close") == 0);         // the cache keeps its pointer
@@ -389,20 +395,20 @@ Dir.mktmpdir('patch-info-v4-wiring-') do |dir|
       // a symbol that no Darling image defines keeps the cache's pointer and says so with the cache policy option alone
       familyCase(nullptr, false, sibling("/usr/lib/system/libsystem_c.dylib", 0x5000), image("/usr/lib/system/libsystem_info.dylib"));
       CHECK(cache.lastAddress.count("_nosuchsymbol") == 0 && logged.empty());                  // the three symbols of the stub: _nosuchsymbol is undefined everywhere
-      gLogCachePolicy = true; cache.applied.clear(); sCacheImagesSeen.clear(); logged.clear();
+      gLogCachePolicy = true; cache.applied.clear(); sGotOverrideVerdicts.clear(); sCacheImagesSeen.clear(); logged.clear();
       overrideSplitCacheGotSlots();
       CHECK(logged.size() == 1 && logged[0].find("/usr/lib/system/libsystem_malloc.dylib: 1 export(s) that no Darling image defines keep the cache's definition (first: _nosuchsymbol)") != std::string::npos);   // one line per exporter, under the policy option
-      gLogCachePolicy = false; cache.applied.clear(); sCacheImagesSeen.clear(); logged.clear(); gLinkContext.verboseMapping = true;
+      gLogCachePolicy = false; cache.applied.clear(); sGotOverrideVerdicts.clear(); sCacheImagesSeen.clear(); logged.clear(); gLinkContext.verboseMapping = true;
       overrideSplitCacheGotSlots();
       { unsigned perSymbol = 0, perExporter = 0; for (const std::string &l : logged) { perSymbol += l.find("defines _nosuchsymbol") != std::string::npos; perExporter += l.find("1 export(s) that no Darling image defines") != std::string::npos; } CHECK(perSymbol == 1 && perExporter == 1); }   // the per-symbol line is for the verbose mapping option
       gLinkContext.verboseMapping = false;
       // thousands of misses (a real cache has 3843 for an empty libswiftCore stand-in) stay one bounded line under the policy option, and none without an option
       familyCase(nullptr, false, sibling("/usr/lib/system/libsystem_c.dylib", 0x5000), image("/usr/lib/system/libsystem_info.dylib"));
       for (int i = 0; i < 4000; ++i) cache.moreNames.push_back("_missing" + std::to_string(i));
-      cache.applied.clear(); sCacheImagesSeen.clear(); logged.clear();
+      cache.applied.clear(); sGotOverrideVerdicts.clear(); sCacheImagesSeen.clear(); logged.clear();
       overrideSplitCacheGotSlots();
       CHECK(logged.empty());
-      gLogCachePolicy = true; cache.applied.clear(); sCacheImagesSeen.clear(); logged.clear();
+      gLogCachePolicy = true; cache.applied.clear(); sGotOverrideVerdicts.clear(); sCacheImagesSeen.clear(); logged.clear();
       overrideSplitCacheGotSlots();
       CHECK(logged.size() == 1 && logged[0].find(": 4001 export(s) that no Darling image defines keep the cache's definition (first: _nosuchsymbol, _missing0, _missing1, ...)") != std::string::npos && logged[0].size() < 400);
       gLogCachePolicy = false; cache.moreNames.clear();
@@ -452,7 +458,7 @@ Dir.mktmpdir('patch-info-v4-wiring-') do |dir|
       reset(cache); sAllImages.push_back(image("/usr/lib/libz.1.dylib", true)); shadow("/usr/lib/libSystem.B.dylib", 0);
       overrideSplitCacheGotSlots();
       CHECK((cache.logOn == std::vector<bool>{false}));
-      cache.applied.clear(); sCacheImagesSeen.clear(); cache.logOn.clear(); gLogCachePolicy = true;
+      cache.applied.clear(); sGotOverrideVerdicts.clear(); sCacheImagesSeen.clear(); cache.logOn.clear(); gLogCachePolicy = true;
       overrideSplitCacheGotSlots();
       CHECK((cache.logOn == std::vector<bool>{true}));
       gLogCachePolicy = false;
@@ -481,6 +487,9 @@ Dir.mktmpdir('patch-info-v4-wiring-') do |dir|
         gLogCachePolicy = true;
         run({{"/usr/lib/system/libsystem_c.dylib", 2, true, false, A}});
         CHECK(redirected() == A);                                                    // another stand-in's definition
+        sNotifyObjCMapped = (void *)1; cache.byIndex.clear(); sAllImages.push_back(image("/usr/lib/system/libsystem_malloc.dylib", true));
+        overrideSplitCacheGotSlots();
+        CHECK(redirected() == 0);                                                    // a later pass for a new client, once objc has registered: the redirect of the earlier pass is not reused
         CHECK(lines("dyld: objc class _OBJC_CLASS_$_Kept of /usr/lib/system/libsystem_kernel.dylib is defined by /prefix/usr/lib/system/libsystem_c.dylib, not by its stand-in") == 1);
         K = "_OBJC_METACLASS_$_Kept"; run({{"/usr/lib/system/libsystem_c.dylib", 2, true, false, A}});
         CHECK(redirected() == A);                                                    // the metaclass export goes with its class
@@ -501,7 +510,7 @@ Dir.mktmpdir('patch-info-v4-wiring-') do |dir|
         CHECK(redirected() == A && lines("is defined by") == 1 && lines("and by") == 0);   // a plain first match does not shadow a later arm64e definer
         run({{"/usr/lib/system/libsystem_c.dylib", 2, true, false, A}, {"/usr/lib/system/libsystem_info.dylib", 2, true, false, B}});
         CHECK(redirected() == A && lines("is defined by /prefix/usr/lib/system/libsystem_c.dylib and by /prefix/usr/lib/system/libsystem_info.dylib, the first in load order is used") == 1);
-        cache.applied.clear(); sCacheImagesSeen.clear(); logged.clear(); overrideSplitCacheGotSlots();
+        cache.applied.clear(); sGotOverrideVerdicts.clear(); sCacheImagesSeen.clear(); logged.clear(); overrideSplitCacheGotSlots();
         CHECK(lines("and by") == 0);                                                   // once, not per pass
         run({{"/usr/lib/system/libsystem_info.dylib", 2, true, false, B}, {"/usr/lib/system/libsystem_c.dylib", 2, true, false, A}});
         CHECK(redirected() == B);                                                     // the order of loading decides, nothing else
@@ -509,7 +518,7 @@ Dir.mktmpdir('patch-info-v4-wiring-') do |dir|
         gLogCachePolicy = false;
         run({{"/usr/lib/system/libsystem_c.dylib", 2, true, false, A}}, false, true, true);
         CHECK(redirected() == 0 && lines("keeps the cache's class: another stand-in defines it") == 1);
-        cache.applied.clear(); sCacheImagesSeen.clear(); logged.clear(); overrideSplitCacheGotSlots();
+        cache.applied.clear(); sGotOverrideVerdicts.clear(); sCacheImagesSeen.clear(); logged.clear(); overrideSplitCacheGotSlots();
         CHECK(lines("keeps the cache's class") == 0);
         // a class that no other stand-in defines says nothing, before or after
         reset(cache); sNotifyObjCMapped = (void *)1; cache.moreNames = {"_OBJC_CLASS_$_Nowhere"}; cache.classNames = {"_OBJC_CLASS_$_Nowhere"};
@@ -538,6 +547,28 @@ Dir.mktmpdir('patch-info-v4-wiring-') do |dir|
       bool threw = false;
       try { overrideSplitCacheGotSlots(); } catch (const std::runtime_error &e) { threw = true; CHECK(strstr(e.what(), "libsystem_c.dylib") && strstr(e.what(), "patch info is damaged")); }
       CHECK(threw);
+      // --- the verdicts are kept across passes: a pass for a new cache client asks for the same exports, and the stand-in is not searched again ---
+      reset(cache); gLinkContext.verboseMapping = false; gLogCachePolicy = false; sNotifyObjCMapped = nullptr;
+      sAllImages.push_back(image("/usr/lib/libz.1.dylib", true));
+      {
+        ImageLoader *standIn = image("/usr/lib/system/libsystem_kernel.dylib"); sAllImages.push_back(standIn); sDiskOverridesOfCacheImages.push_back({standIn, 1});
+        overrideSplitCacheGotSlots();
+        const unsigned first = standIn->lookups;
+        CHECK(first == 3 && cache.lastAddress.count("_nosuchsymbol") == 0);          // _open, _close, and _nosuchsymbol, which nothing defines
+        sAllImages.push_back(image("/usr/lib/system/libsystem_c.dylib", true));      // a new client: the exporter is entered again and the cache asks for all three
+        cache.lastAddress.clear();
+        overrideSplitCacheGotSlots();
+        CHECK(cache.calls.size() == 2 && standIn->lookups == first);
+        CHECK(cache.lastAddress.size() == 2 && cache.lastAddress["_open"] == (0x1000 | dyld3::darling::kThunkBit));   // the hits are answered with the same addresses
+        // a sibling that the umbrella re-exports with the stand-in appears: the remembered miss is searched again and finds it
+        ImageLoader *sibling = image("/usr/lib/system/libsystem_info.dylib"); sibling->exports["_nosuchsymbol"] = 0x7000;
+        ImageLoader *umbrella = image("/usr/lib/libSystem.B.dylib"); umbrella->reExports = {standIn, sibling};
+        sAllImages.push_back(sibling); sAllImages.push_back(umbrella);
+        sAllImages.push_back(image("/usr/lib/system/libsystem_malloc.dylib", true));
+        overrideSplitCacheGotSlots();
+        CHECK(cache.lastAddress["_nosuchsymbol"] == (0x7000 | dyld3::darling::kThunkBit));
+      }
+
       printf(failures ? "RESULT failed (%d)\\n" : "RESULT ok\\n", failures);
       return failures != 0;
     }
