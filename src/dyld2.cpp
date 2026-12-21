@@ -514,6 +514,7 @@ bool								gLogAPIs = false;
 // log each message passed to throwf() or throwMessage() before it is thrown, for targets where the exception is never delivered
 static bool						gLogThrownErrors = false;
 bool								gLogObjCNotifications = false;
+bool								gObjCRuntimeIsSharedCache = false;
 #if SUPPORT_ACCELERATE_TABLES
 bool								gLogAppAPIs = false;
 #endif
