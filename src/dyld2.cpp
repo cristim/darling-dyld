@@ -154,11 +154,9 @@ extern "C" int __fork();
 #include "SharedCacheRuntime.h"
 #ifdef DARLING
 #include "DarlingCollectMissing.h"
-#endif
-#include "DarlingCacheControl.h"
-#ifdef DARLING
 #include "DarlingArm64eAdapters.h"
 #endif
+#include "DarlingCacheControl.h"
 #include "StringUtils.h"
 #include "Tracing.h"
 #include "ClosureBuilder.h"
@@ -2139,6 +2137,8 @@ static void overrideSplitCacheGotSlots()
 	if ( !cacheImageLoaded )
 		return;
 	const bool verbose = gLinkContext.verboseMapping;
+	// the importers are the cache's images, so the cache's architecture says whether they sign the pointers they pass
+	const bool cacheIsArm64e = (strcmp(cache->archName(), "arm64e") == 0);
 	uint64_t exporters = 0, newUnexplained = 0, plainWork = 0;
 	// what to do with the plain locations of each cache image of the process: patch the new ones, leave the ones seen before
 	std::vector<uint8_t> clientActions;
@@ -2186,16 +2186,20 @@ static void overrideSplitCacheGotSlots()
 				}
 			}
 			if ( resolved ) {
-				const bool foundInIsArm64e = dyld3::darling::cpusubtypeIsArm64e(foundIn->machHeader()->cpusubtype);
+				// the class gate reads the subtype through its own header local: the adapter line below keeps the one spelling its hooks test replays
+				const auto* foundInHeader = foundIn->machHeader();
+				const bool foundInIsArm64e = dyld3::darling::cpusubtypeIsArm64e(foundInHeader->cpusubtype);
 				// an arm64e runtime never realizes the classes of a plain image, so cache code would get an unsigned class pointer
 				if ( !gObjCPtrauthDisabled && classExport && !foundInIsArm64e ) {
 					if ( verbose || gLogCachePolicy )
 						dyld::log("dyld: split cache GOT override: %s of %s is a class export of a non-arm64e image, the cache's pointer stays\n", symbol, foundIn->getPath());
 					return false;
 				}
-				// the importer is a cache image, which is arm64e; a callback-taking export of a plain image gets a thunk. found is
+				// the importer is a cache image; in an arm64e cache a callback-taking export of a plain image gets a thunk. found is
 				// the exporter's own definition, so unlike a resolved bind it can never be an interposer's address
-				*address = dyld3::darling::adaptedTarget(symbol, found, foundInIsArm64e);
+				*address = found;
+				if ( cacheIsArm64e )
+					*address = dyld3::darling::adaptedTarget(symbol, found, dyld3::darling::cpusubtypeIsArm64e(foundIn->machHeader()->cpusubtype));
 				if ( verbose )
 					dyld::log("dyld: patched %s %s -> %s\n", installPath, symbol, foundIn->getPath());
 				return true;

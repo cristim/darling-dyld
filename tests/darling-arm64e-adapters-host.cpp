@@ -8,13 +8,14 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
+#include <algorithm>
 #include <string>
 
+#include <pthread.h>
 #include <signal.h>
 #include <sys/mman.h>
-#include <sys/resource.h>
-#include <errno.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -61,8 +62,12 @@ static int gFailures, gChecks;
 
 // ---------------------------------------------------------------- independent PAC oracle
 __attribute__((target("arch=armv8.3-a"))) static uint64_t oracleSign(uint64_t p, uint64_t modifier) { asm("pacia %0, %1" : "+r"(p) : "r"(modifier)); return p; }
+__attribute__((target("arch=armv8.3-a"))) static uint64_t oracleSignData(uint64_t p, uint64_t modifier) { asm("pacda %0, %1" : "+r"(p) : "r"(modifier)); return p; }
 __attribute__((target("arch=armv8.3-a"))) static uint64_t oracleAuth(uint64_t p, uint64_t modifier) { asm("autia %0, %1" : "+r"(p) : "r"(modifier)); return p; }
 __attribute__((target("arch=armv8.3-a"))) static uint64_t oracleStrip(uint64_t p) { asm("xpaci %0" : "+r"(p)); return p; }
+__attribute__((target("arch=armv8.3-a"))) static uint64_t oracleStripData(uint64_t p) { asm("xpacd %0" : "+r"(p)); return p; }
+// libclosure's blend(&block->descriptor, 0xC0BB), the modifier of a signed small descriptor pointer
+static uint64_t descriptorModifier(const void* slot) { return ((uint64_t)slot & 0x0000FFFFFFFFFFFFULL) | (0xC0BBULL << 48); }
 
 // ---------------------------------------------------------------- a fake plain callee that records what it got
 static uint64_t gSeen[8];
@@ -83,8 +88,54 @@ typedef uint64_t (*Fn8)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64
 static const uint64_t kSentinel[8] = { 0x1111111111111111, 0x2222222222222222, 0x3333333333333333, 0x4444444444444444,
 									   0x5555555555555555, 0x6666666666666666, 0x7777777777777777, 0x0888888888888888 };
 
-static uint64_t codeWithSignature(uint64_t modifier);
 static uint64_t codeAddress(int n) { return 0x0000000100003000ULL + 0x40 * n; }
+
+// A signature has few bits, so it can be zero (the signed pointer equals the plain one) or equal to the one made with
+// another modifier. Every signed input below is chosen so that neither can happen.
+// The first code address from start whose signature for this modifier is not zero
+static uint64_t signedCodeFrom(uint64_t start, uint64_t modifier)
+{
+	for (uint64_t p = start;; p += 0x40)
+		if ( oracleSign(p, modifier) != p )
+			return p;
+}
+static uint64_t codeWithSignature(uint64_t modifier) { return signedCodeFrom(codeAddress(1), modifier); }
+// A data address whose data-key signatures for two modifiers are neither zero nor equal to each other
+static uint64_t dataSignedApart(uint64_t first, uint64_t second)
+{
+	for (uint64_t p = 0x0000000100008000ULL;; p += 0x20)
+		if ( (oracleSignData(p, first) != p) && (oracleSignData(p, second) != p) && (oracleSignData(p, first) != oracleSignData(p, second)) )
+			return p;
+}
+// A code address whose signatures for two modifiers are neither zero nor equal to each other, so that a pointer re-signed
+// for the second modifier can never equal the one made for the first by luck
+static uint64_t codeSignedApart(uint64_t first, uint64_t second)
+{
+	for (uint64_t p = codeAddress(1);; p += 0x40)
+		if ( (oracleSign(p, first) != p) && (oracleSign(p, second) != p) && (oracleSign(p, first) != oracleSign(p, second)) )
+			return p;
+}
+// A code address whose signature for `modifier` is zero, so that the signed pointer equals the address, and, when `other`
+// is not 0, whose signature for `other` is not; with a PAC of 7 or 8 bits a few hundred tries find one.
+static uint64_t zeroSignatureCode(uint64_t modifier, uint64_t other)
+{
+	for (uint64_t p = codeAddress(1), n = 0; n != (1u << 20); p += 0x40, ++n)
+		if ( (oracleSign(p, modifier) == p) && ((other == 0) || (oracleSign(p, other) != p)) )
+			return p;
+	printf("FAIL no code address with a zero signature in 2^20 tries\n");
+	exit(1);
+}
+
+// A signed pointer with the lowest bit of its signature field flipped, which cannot authenticate even when the signature
+// was zero. A signature of just that bit would flip to an unsigned pointer, which plain code may pass, so the next bit is
+// flipped too.
+static uint64_t corrupted(uint64_t signedPointer)
+{
+	const uint64_t field = 0xFF7F000000000000ULL ^ oracleStrip(0xFF7F000000000000ULL);
+	const uint64_t low = field & -field, next = (field & ~low) & -(field & ~low);
+	const uint64_t once = signedPointer ^ low;
+	return (oracleStrip(once) != once) ? once : (once ^ next);
+}
 
 static std::vector<uint64_t> gThunkAddresses;
 static Fn8 thunkFor(const char* symbol)
@@ -103,8 +154,11 @@ static const Block* gGlobalBlock;
 static void makeGlobalBlock()
 {
 	Block* page = (Block*)mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
-	*page = { nullptr, kGlobal, 0, (void*)oracleSign(codeWithSignature((uint64_t)&page->invoke), (uint64_t)&page->invoke), nullptr };
-	mprotect(page, 4096, PROT_READ);
+	*page = { nullptr, kGlobal, 0, (void*)oracleSign(signedCodeFrom(0x0000000100004000ULL, (uint64_t)&page->invoke), (uint64_t)&page->invoke), nullptr };
+	page->descriptor = (void*)oracleSignData(dataSignedApart((uint64_t)&page->descriptor, 1), (uint64_t)&page->descriptor);
+	// arm64e signs the isa with a data key (libclosure's __ptrauth_objc_isa_pointer)
+	page->isa = (void*)oracleSignData(dataSignedApart((uint64_t)&page->isa, 1), (uint64_t)&page->isa);
+	CHECK(mprotect(page, 4096, PROT_READ) == 0, "the global block's page stays writable");
 	gGlobalBlock = page;
 }
 
@@ -116,26 +170,25 @@ static const Block* gReadOnlyHeapBlock;
 static void makeReadOnlyHeapBlock()
 {
 	Block* page = (Block*)mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
-	*page = { nullptr, kHeap, 0, (void*)oracleSign(codeWithSignature((uint64_t)&page->invoke), (uint64_t)&page->invoke), nullptr };
-	mprotect(page, 4096, PROT_READ);
+	*page = { nullptr, kHeap, 0, (void*)oracleSign(signedCodeFrom(0x0000000100005000ULL, (uint64_t)&page->invoke), (uint64_t)&page->invoke), nullptr };
+	CHECK(mprotect(page, 4096, PROT_READ) == 0, "the read-only heap block's page stays writable");
 	gReadOnlyHeapBlock = page;
 }
 
-static uint64_t gBlockInvokeSeen;
-static void snapshotBlock(const uint64_t* a) { const Block* b = (const Block*)a[1]; if (b) { gBlockInvokeSeen = (uint64_t)b->invoke; } }
+static uint64_t gBlockInvokeSeen, gBlockDescriptorSeen;
+static void snapshotBlock(const uint64_t* a) { const Block* b = (const Block*)a[1]; if (b) { gBlockInvokeSeen = (uint64_t)b->invoke; gBlockDescriptorSeen = (uint64_t)b->descriptor; } }
 
 static void checkPacWorks()
 {
-	// an address whose signatures for modifiers 0 and 1 differ and are not zero: with 7 PAC bits two signatures of one
-	// address are equal about once in 128, and that must not make a check fail
-	uint64_t p = codeAddress(1);
-	while ( (oracleSign(p, 0) == p) || (oracleSign(p, 1) == oracleSign(p, 0)) )
-		p += 0x40;
-	const uint64_t s = oracleSign(p, 0);
+	const uint64_t p = codeWithSignature(0), s = oracleSign(p, 0);
 	CHECK(s != p, "this host does not sign (no pointer authentication): the test cannot say anything");
 	CHECK(oracleStrip(s) == p, "oracle strip");
 	CHECK(oracleAuth(s, 0) == p, "oracle auth");
-	CHECK(oracleAuth(s, 1) != p, "oracle auth with the wrong modifier must not give the pointer back");
+	// signatures are short, so another modifier can give the same one; such a pair authenticates by design
+	uint64_t wrong = 1;
+	while ( oracleSign(p, wrong) == s )
+		++wrong;
+	CHECK(oracleAuth(s, wrong) != p, "oracle auth with the wrong modifier must not give the pointer back");
 }
 
 // "r-xp" for the mapping that holds the address, or "unmapped"
@@ -229,20 +282,6 @@ static void checkTable()
 }
 
 // ---------------------------------------------------------------- helpers for the authentication checks
-// The signature bits of a signed pointer: a copy with one of them flipped cannot authenticate
-static uint64_t corrupted(uint64_t signedPointer)
-{
-	const uint64_t bits = signedPointer ^ oracleStrip(signedPointer);
-	return signedPointer ^ (bits & -bits);
-}
-
-// a code address whose signature for this modifier is not zero, so that the unsigned pointer cannot authenticate by luck
-static uint64_t codeWithSignature(uint64_t modifier)
-{
-	for (uint64_t p = codeAddress(1);; p += 0x40)
-		if ( oracleSign(p, modifier) != p )
-			return p;
-}
 
 static bool gFpac;
 // functions whose address, signed with modifier 0, differs from the address: with the process's random key about one
@@ -293,6 +332,81 @@ static bool childSurvives(void (*body)())
 	int status = 0;
 	waitpid(pid, &status, 0);
 	return WIFEXITED(status) && (WEXITSTATUS(status) == 0);
+}
+
+// in a child: true when the body stopped at a refusal (a trap after the warnings) and the warnings contain `expected`
+static int gWarningsFd = -1;
+static void sendWarningsAndExit(int) { (void)!write(gWarningsFd, gWarnings.data(), gWarnings.size()); _exit(3); }
+static bool childRefusesWith(void (*body)(), const char* expected)
+{
+	int fds[2];
+	if ( pipe(fds) != 0 )
+		return false;
+	fflush(stdout);
+	pid_t pid = fork();
+	if ( pid == 0 ) {
+		close(fds[0]);
+		gWarningsFd = fds[1];
+		gWarnings.clear();
+		signal(SIGTRAP, sendWarningsAndExit);
+		body();
+		_exit(0);
+	}
+	close(fds[1]);
+	std::string out;
+	char buf[512];
+	ssize_t n;
+	while ( (n = read(fds[0], buf, sizeof(buf))) > 0 )
+		out.append(buf, n);
+	close(fds[0]);
+	int status = 0;
+	waitpid(pid, &status, 0);
+	return WIFEXITED(status) && (WEXITSTATUS(status) == 3) && (out.find(expected) != std::string::npos);
+}
+
+// A block with copy and dispose helpers, passed in the block argument of every block row (0 for Block_copy, 1 for dispatch)
+static Fn8 gRefusingThunk;
+static Block gHelperBlock;
+static void passHelperBlock() { gRefusingThunk((uint64_t)&gHelperBlock, (uint64_t)&gHelperBlock, 0, 0, 0, 0, 0, 0); }
+static const int32_t kCopyDispose = 1 << 25;
+// block descriptors with helpers: { reserved, size, copy, dispose }. An arm64e image signs the copy helper, plain code does not.
+static uint64_t gPlainHelpers[4], gSignedHelpers[4];
+static uint8_t* gSmallDescriptorPages;
+static void makeHelperDescriptors()
+{
+	gPlainHelpers[1] = gSignedHelpers[1] = sizeof(Block);
+	gPlainHelpers[2] = codeWithSignature((uint64_t)&gPlainHelpers[2]);
+	gSignedHelpers[2] = oracleSign(codeWithSignature((uint64_t)&gSignedHelpers[2]), (uint64_t)&gSignedHelpers[2]);
+	const size_t page = (size_t)sysconf(_SC_PAGESIZE);
+	gSmallDescriptorPages = (uint8_t*)mmap(nullptr, 2 * page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+	CHECK(gSmallDescriptorPages != MAP_FAILED, "no pages for the small descriptor");
+	CHECK(mprotect(gSmallDescriptorPages + page, page, PROT_NONE) == 0, "the page after the small descriptor stays accessible");
+}
+// a small descriptor { size, signature, layout, copy, dispose } (32-bit fields, relative helpers) that ends where an
+// inaccessible page begins, so reading it as a classic descriptor faults
+static void* smallDescriptor() { return gSmallDescriptorPages + sysconf(_SC_PAGESIZE) - 20; }
+static const int32_t kSmallDescriptor = 1 << 22;
+
+// What marks a block as arm64e-made besides its invoke's signature, each with the refusal's message, before anything is
+// authenticated (so with FPAC too): a signed copy helper behind a zero-signature invoke, a signed descriptor pointer in
+// either layout. A small descriptor that plain code made is not read as a classic one.
+static void checkArm64eBlockMarkers(Fn8 t, const char* name)
+{
+	gRefusingThunk = t;
+	const char* refusal = "was passed a block with copy and dispose helpers by an arm64e image";
+	gHelperBlock = { nullptr, kHeap | kCopyDispose, 0, nullptr, gSignedHelpers };
+	gHelperBlock.invoke = (void*)zeroSignatureCode((uint64_t)&gHelperBlock.invoke, 0);
+	CHECK(childRefusesWith(passHelperBlock, refusal), "%s: an arm64e block with a zero-signature invoke and a signed copy helper was not refused with the message", name);
+	for (int32_t small : { 0, kSmallDescriptor }) {
+		const uint64_t descriptor = small ? (uint64_t)smallDescriptor() : (uint64_t)gPlainHelpers;
+		uint64_t modifier = (uint64_t)&gHelperBlock.descriptor;
+		while ( oracleSignData(descriptor, modifier) == descriptor )
+			modifier += 8;
+		gHelperBlock = { nullptr, kHeap | kCopyDispose | small, 0, (void*)codeWithSignature((uint64_t)&gHelperBlock.invoke), (void*)oracleSignData(descriptor, modifier) };
+		CHECK(childRefusesWith(passHelperBlock, refusal), "%s: a block with a signed descriptor pointer (flags 0x%x) was not refused with the message", name, gHelperBlock.flags);
+	}
+	gHelperBlock = { nullptr, kHeap | kCopyDispose | kSmallDescriptor, 0, (void*)codeWithSignature((uint64_t)&gHelperBlock.invoke), smallDescriptor() };
+	CHECK(childSurvives(passHelperBlock), "%s: a block that plain code made with a small descriptor was refused or read past it", name);
 }
 
 // Runs body in a child with stderr in a pipe. Returns the wait status; out gets what the child wrote to stderr.
@@ -383,7 +497,7 @@ static void checkAuthRows()
 static void checkSignal()
 {
 	Fn8 t = thunkFor("_signal");
-	const uint64_t handlerA = oracleSign(codeWithSignature(0), 0), handlerB = oracleSign(codeWithSignature(0) + 0x400, 0);
+	const uint64_t handlerA = oracleSign(codeWithSignature(0), 0), handlerB = oracleSign(signedCodeFrom(codeWithSignature(0) + 0x400, 0), 0);
 	const uint64_t plainA = oracleStrip(handlerA), plainB = oracleStrip(handlerB), other = codeAddress(20);
 
 	// arm64e code installs A over SIG_DFL: the result 0 stays, A is remembered
@@ -657,12 +771,15 @@ static Block gHeapResult;
 static void checkBlockCopy()
 {
 	Fn8 t = thunkFor("__Block_copy");
-	// an invoke that a signature made for modifier 0 cannot authenticate at the copy's address: a re-sign without address
-	// diversity is then caught on every run, not only when the two PAC fields happen to collide (about once in 128)
-	uint64_t plainTarget = codeWithSignature(0);
-	while ( oracleAuth(oracleSign(plainTarget, 0), (uint64_t)&gHeapResult.invoke) == plainTarget )
-		plainTarget = codeWithSignature(plainTarget + 0x40);
 	Block original = { nullptr, 0, 0, nullptr, nullptr };
+	// the original's signature must be real and differ from the one the copy gets (or the stale-signature check below
+	// says nothing), and a signature made for modifier 0 must not authenticate at the copy's address (or a re-sign without
+	// address diversity is caught only when the two PAC fields collide, about once in 128)
+	uint64_t plainTarget = codeWithSignature(0);
+	while ( (oracleSign(plainTarget, (uint64_t)&original.invoke) == plainTarget)
+		 || (oracleSign(plainTarget, (uint64_t)&original.invoke) == oracleSign(plainTarget, (uint64_t)&gHeapResult.invoke))
+		 || (oracleAuth(oracleSign(plainTarget, 0), (uint64_t)&gHeapResult.invoke) == plainTarget) )
+		plainTarget += 0x40;
 	original.invoke = (void*)oracleSign(plainTarget, (uint64_t)&original.invoke);
 	CHECK(oracleAuth(oracleSign(plainTarget, 0), (uint64_t)&gHeapResult.invoke) != plainTarget,
 	      "the Block_copy target verifies a signature made for modifier 0: the no-diversity mutant would survive");
@@ -678,27 +795,81 @@ static void checkBlockCopy()
 	// (the two signatures differ unless the PAC of the two addresses happens to be equal, about once in 128)
 	CHECK(oracleSign(plainTarget, (uint64_t)&original.invoke) == oracleSign(plainTarget, (uint64_t)&gHeapResult.invoke) || (uint64_t)original.invoke != (uint64_t)gHeapResult.invoke, "Block_copy: the copy kept the stale signature");
 
-	// the original's signature is checked first: a corrupted one is not turned into a valid signature for the copy
-	Block bad = original;
-	// signed for its own address and then corrupted: a signature made for another address would verify by luck about once in 128
-	bad.invoke = (void*)corrupted(oracleSign(codeWithSignature((uint64_t)&bad.invoke), (uint64_t)&bad.invoke));
-	gHeapResult = bad;
-	gHeapResult.flags = kHeap;
-	t((uint64_t)&bad, 0, 0, 0, 0, 0, 0, 0);
-	CHECK(gHeapResult.invoke == bad.invoke, "Block_copy: a corrupted original was re-signed for the copy (0x%llx)", (unsigned long long)(uint64_t)gHeapResult.invoke);
-
-	// so is an invoke that was never signed (a block that plain code made)
+	// the original's signature is checked first: a corrupted one is not turned into a valid signature for the copy. With
+	// FPAC the failed authentication itself stops the process, so these two run without it.
+	if ( !gFpac ) {
+		Block bad = original;
+		bad.invoke = (void*)corrupted(oracleSign(codeSignedApart((uint64_t)&bad.invoke, (uint64_t)&gHeapResult.invoke), (uint64_t)&bad.invoke));
+		gHeapResult = bad;
+		gHeapResult.flags = kHeap;
+		t((uint64_t)&bad, 0, 0, 0, 0, 0, 0, 0);
+		CHECK(gHeapResult.invoke == bad.invoke, "Block_copy: a corrupted original was re-signed for the copy (0x%llx)", (unsigned long long)(uint64_t)gHeapResult.invoke);
+	}
+	// an invoke that was never signed (a block that plain code made) is neither authenticated nor signed, so this runs with FPAC too
 	Block unsignedBlock = { nullptr, 0, 0, nullptr, nullptr };
-	unsignedBlock.invoke = (void*)codeWithSignature((uint64_t)&unsignedBlock.invoke);
+	unsignedBlock.invoke = (void*)codeSignedApart((uint64_t)&unsignedBlock.invoke, (uint64_t)&gHeapResult.invoke);
 	gHeapResult = unsignedBlock;
 	gHeapResult.flags = kHeap;
 	t((uint64_t)&unsignedBlock, 0, 0, 0, 0, 0, 0, 0);
 	CHECK(gHeapResult.invoke == unsignedBlock.invoke, "Block_copy: an unsigned original was signed for the copy");
+	// an arm64e block without helpers whose invoke signature at its own address is zero looks plain; its copy is still
+	// signed for the copy's address
+	Block zeroBlock = { nullptr, 0, 0, nullptr, nullptr };
+	const uint64_t zeroCode = zeroSignatureCode((uint64_t)&zeroBlock.invoke, (uint64_t)&gHeapResult.invoke);
+	zeroBlock.invoke = (void*)zeroCode;
+	gHeapResult = zeroBlock;
+	gHeapResult.flags = kHeap;
+	t((uint64_t)&zeroBlock, 0, 0, 0, 0, 0, 0, 0);
+	CHECK(gHeapResult.invoke == (void*)oracleSign(zeroCode, (uint64_t)&gHeapResult.invoke), "Block_copy: the copy of a zero-signature arm64e block was not signed for its own address (0x%llx)", (unsigned long long)(uint64_t)gHeapResult.invoke);
+
+	// a stack block's signed descriptor pointer reaches the plain Block_copy stripped and comes back afterwards; the copy
+	// gets what the arm64e Block_copy leaves: a classic one as it was, a small one re-signed for the copy's address
+	gHook = [](const uint64_t* a) { gBlockDescriptorSeen = (uint64_t)((const Block*)a[0])->descriptor; gHeapResult = *(const Block*)a[0]; gHeapResult.flags = kHeap; };
+	for (int32_t small : { 0, kSmallDescriptor }) {
+		Block described = { nullptr, small, 0, nullptr, nullptr };
+		described.invoke = (void*)oracleSign(codeWithSignature((uint64_t)&described.invoke), (uint64_t)&described.invoke);
+		const uint64_t descriptor = dataSignedApart(descriptorModifier(&described.descriptor), descriptorModifier(&gHeapResult.descriptor));
+		described.descriptor = (void*)oracleSignData(descriptor, descriptorModifier(&described.descriptor));
+		const void* signedDescriptor = described.descriptor;
+		gFakeResult = (uint64_t)&gHeapResult;
+		t((uint64_t)&described, 0, 0, 0, 0, 0, 0, 0);
+		CHECK(gBlockDescriptorSeen == descriptor, "Block_copy: the plain Block_copy got descriptor 0x%llx (flags 0x%x)", (unsigned long long)gBlockDescriptorSeen, small);
+		CHECK(described.descriptor == signedDescriptor, "Block_copy: the original's descriptor did not come back (flags 0x%x)", small);
+		const uint64_t want = small ? oracleSignData(descriptor, descriptorModifier(&gHeapResult.descriptor)) : (uint64_t)signedDescriptor;
+		CHECK((uint64_t)gHeapResult.descriptor == want, "Block_copy: the copy's descriptor is 0x%llx, not 0x%llx (flags 0x%x)", (unsigned long long)(uint64_t)gHeapResult.descriptor, (unsigned long long)want, small);
+	}
+	gHook = nullptr;
 
 	// the same heap block returned (a retain, no copy): nothing is written, which the read-only page enforces
 	gFakeResult = (uint64_t)gReadOnlyHeapBlock;
 	CHECK(t((uint64_t)gReadOnlyHeapBlock, 0, 0, 0, 0, 0, 0, 0) == (uint64_t)gReadOnlyHeapBlock, "Block_copy: a retained block");
 
+	// a block with copy and dispose helpers stops the process before the plain Block_copy calls its signed helpers; the
+	// same block without them is copied
+	gRefusingThunk = t;
+	gHelperBlock = { nullptr, kCopyDispose, 0, nullptr, nullptr };
+	gHelperBlock.invoke = (void*)oracleSign(codeWithSignature((uint64_t)&gHelperBlock.invoke), (uint64_t)&gHelperBlock.invoke);
+	gFakeResult = (uint64_t)&gHeapResult;
+	CHECK(!childSurvives(passHelperBlock), "Block_copy: a block with copy and dispose helpers was passed on");
+	gHelperBlock.flags = 0;
+	CHECK(childSurvives(passHelperBlock), "Block_copy: the control block without helpers was refused");
+	// a global block keeps its helpers to itself (Block_copy returns it as it is), so it is not refused
+	gHelperBlock.flags = kGlobal | kCopyDispose;
+	gFakeResult = (uint64_t)&gHelperBlock;
+	CHECK(childSurvives(passHelperBlock), "Block_copy: a global block with helpers was refused");
+	// a block that plain code made, on the heap or the stack, has plain helpers and an unsigned invoke: the plain Block_copy
+	// copies it, and nothing is authenticated (so FPAC does not stop it either); with or without a descriptor
+	gHelperBlock.invoke = (void*)codeWithSignature((uint64_t)&gHelperBlock.invoke);
+	gFakeResult = (uint64_t)&gHeapResult;
+	for (void* descriptor : { (void*)gPlainHelpers, (void*)nullptr }) {
+		gHelperBlock.descriptor = descriptor;
+		for (int32_t flags : { kHeap | kCopyDispose, kCopyDispose }) {
+			gHelperBlock.flags = flags;
+			CHECK(childSurvives(passHelperBlock), "Block_copy: a block that plain code made with helpers (flags 0x%x) was refused", flags);
+		}
+	}
+	checkArm64eBlockMarkers(t, "Block_copy");
+	gHelperBlock.descriptor = nullptr;
 	// a block with copy and dispose helpers is refused before the plain Block_copy calls helpers it cannot call
 	{
 		Block withHelpers = original;
@@ -750,6 +921,20 @@ static void checkDispatch()
 		gFakeResult = 0;
 		gHook = snapshotBlock;
 
+		// a block with copy and dispose helpers stops the process before plain code gets it; the same block without them runs
+		gRefusingThunk = t;
+		gHelperBlock = { nullptr, kCopyDispose, 0, (void*)oracleSign(codeWithSignature((uint64_t)&gHelperBlock.invoke), (uint64_t)&gHelperBlock.invoke), nullptr };
+		CHECK(!childSurvives(passHelperBlock), "%s: a block with copy and dispose helpers was passed on", name);
+		gHelperBlock.flags = 0;
+		CHECK(childSurvives(passHelperBlock), "%s: the control block without helpers was refused", name);
+		// a block that plain code made (a Foundation completion handler) runs as it is, helpers and all, with FPAC too
+		const uint64_t plainCode = codeWithSignature((uint64_t)&gHelperBlock.invoke);
+		gHelperBlock = { nullptr, kHeap | kCopyDispose, 0, (void*)plainCode, gPlainHelpers };
+		CHECK(childSurvives(passHelperBlock), "%s: a block that plain code made with helpers was refused", name);
+		t(0x1010, (uint64_t)&gHelperBlock, 0, 0, 0, 0, 0, 0);
+		CHECK(gSeen[1] == (uint64_t)&gHelperBlock && gBlockInvokeSeen == plainCode && gHelperBlock.invoke == (void*)plainCode, "%s: a block that plain code made was changed", name);
+		checkArm64eBlockMarkers(t, name);
+
 		// a stack block: authenticated during the call, its own signature back afterwards
 		Block stack = { nullptr, 0, 0, nullptr, nullptr };
 		const uint64_t target = codeWithSignature((uint64_t)&stack.invoke);
@@ -759,6 +944,16 @@ static void checkDispatch()
 		CHECK(gSeen[0] == 0x1010 && gSeen[1] == (uint64_t)&stack, "%s: the arguments changed", name);
 		CHECK(gBlockInvokeSeen == target, "%s: the callee saw invoke 0x%llx", name, (unsigned long long)gBlockInvokeSeen);
 		CHECK(stack.invoke == original, "%s: the caller's stack block did not get its signature back", name);
+		// its signed descriptor pointer, in either layout, reaches the callee stripped and comes back afterwards
+		for (int32_t small : { 0, kSmallDescriptor }) {
+			Block described = { nullptr, small, 0, nullptr, nullptr };
+			described.invoke = (void*)oracleSign(target, (uint64_t)&described.invoke);
+			const uint64_t descriptor = dataSignedApart(descriptorModifier(&described.descriptor), 1);
+			described.descriptor = (void*)oracleSignData(descriptor, descriptorModifier(&described.descriptor));
+			const void* signedDescriptor = described.descriptor;
+			t(0x1010, (uint64_t)&described, 0, 0, 0, 0, 0, 0);
+			CHECK(gBlockDescriptorSeen == descriptor && described.descriptor == signedDescriptor, "%s: the callee saw descriptor 0x%llx, the caller has 0x%llx back (flags 0x%x)", name, (unsigned long long)gBlockDescriptorSeen, (unsigned long long)(uint64_t)described.descriptor, small);
+		}
 
 		// a stack block with a corrupted signature reaches the callee unusable and is left as it was
 		Block badStack = stack;
@@ -768,6 +963,7 @@ static void checkDispatch()
 			t(0x1010, (uint64_t)&badStack, 0, 0, 0, 0, 0, 0);
 			CHECK(gBlockInvokeSeen != target && gBlockInvokeSeen != oracleStrip(gBlockInvokeSeen), "%s: a corrupted invoke reached the callee usable (0x%llx)", name, (unsigned long long)gBlockInvokeSeen);
 			CHECK(badStack.invoke == badOriginal, "%s: a corrupted stack block was changed", name);
+			CHECK(gBlockInvokeSeen == (uint64_t)badOriginal, "%s: the failed authentication was written into the block for the call (0x%llx)", name, (unsigned long long)gBlockInvokeSeen);
 		}
 
 		// the same stack block twice: the second call finds the signature the first one restored
@@ -780,6 +976,8 @@ static void checkDispatch()
 		CHECK(gSeen[1] != (uint64_t)gGlobalBlock, "%s: a global block was passed on in place", name);
 		const Block* mirror = (const Block*)gSeen[1];
 		CHECK(mirror->flags == kGlobal && (uint64_t)mirror->invoke == oracleStrip((uint64_t)gGlobalBlock->invoke), "%s: mirror", name);
+		CHECK((uint64_t)mirror->descriptor == oracleStripData((uint64_t)gGlobalBlock->descriptor) && mirror->descriptor != gGlobalBlock->descriptor, "%s: the mirror's descriptor pointer is not stripped", name);
+		CHECK((uint64_t)mirror->isa == oracleStripData((uint64_t)gGlobalBlock->isa) && mirror->isa != gGlobalBlock->isa, "%s: the mirror's isa is not stripped", name);
 		CHECK(gGlobalBlock->invoke == globalBefore, "%s: the global literal was written", name);
 		const uint64_t firstMirror = gSeen[1];
 		t(0x1010, (uint64_t)gGlobalBlock, 0, 0, 0, 0, 0, 0);
@@ -792,74 +990,138 @@ static void checkDispatch()
 	}
 }
 
-// A pointer that cannot be read or written never reaches the real call: both structs become (void*)-1, which the kernel
-// answers with EFAULT every time, and nothing is installed. Here the real call is the fake, which sees what it is given.
-static const uint64_t kInvalid = ~0ULL;
-static uint64_t gInstalled;			// what the fake "kernel" installed, read from act when act is a pointer it may read
-static void* gRacePage;
-static void installLikeTheKernel(const uint64_t* a)
+// A global block's mirror is shared: while some threads pass the same block again, others read the mirror as plain code
+// that runs or copies it would, and must never see the signed invoke or descriptor pointer. A repeat pass writes nothing
+// into the published mirror, which the reserved word shows deterministically; the threads show the window it would open.
+static Fn8 gRaceThunk;
+static const Block* volatile gRaceMirror;
+static pthread_barrier_t gRaceStart;
+static volatile int gRaceDispatchers;
+static volatile int gRaceStop;
+static volatile long gRaceSigned;
+static volatile long gRaceReadsInFlight;
+// on a loaded host the readers may get little time while the dispatches run: these keep going until the readers report
+// enough reads, or for at most 30 seconds
+static void* raceDispatcher(void*)
 {
-	if ( a[1] != 0 && a[1] != kInvalid )
-		gInstalled = *(const uint64_t*)a[1];
+	pthread_barrier_wait(&gRaceStart);
+	const time_t deadline = time(nullptr) + 30;
+	for (int i = 0; (i < 20000) || ((__atomic_load_n(&gRaceReadsInFlight, __ATOMIC_RELAXED) < 1000) && (time(nullptr) < deadline)); ++i)
+		gRaceThunk(0x1010, (uint64_t)gGlobalBlock, 0, 0, 0, 0, 0, 0);
+	__sync_fetch_and_sub(&gRaceDispatchers, 1);
+	return nullptr;
 }
-// the second thread: the page becomes readable after the thunk has looked at it
-static void mapAfterTheCheck(const uint64_t* a)
+static void* raceReader(void*)
 {
-	if ( gRacePage ) {
-		mprotect(gRacePage, 4096, PROT_READ | PROT_WRITE);
-		((uint64_t*)gRacePage)[0] = 0x4141414141ULL;	// a forged handler
+	const uint64_t invoke = oracleStrip((uint64_t)gGlobalBlock->invoke), descriptor = oracleStripData((uint64_t)gGlobalBlock->descriptor);
+	pthread_barrier_wait(&gRaceStart);
+	while ( !gRaceStop ) {
+		const volatile Block* mirror = gRaceMirror;
+		if ( ((uint64_t)mirror->invoke != invoke) || ((uint64_t)mirror->descriptor != descriptor) )
+			__sync_fetch_and_add(&gRaceSigned, 1);
+		if ( gRaceDispatchers != 0 )
+			__atomic_fetch_add(&gRaceReadsInFlight, 1, __ATOMIC_RELAXED);
 	}
-	installLikeTheKernel(a);
+	return nullptr;
+}
+static void checkMirrorRace()
+{
+	gRaceThunk = thunkFor("_dispatch_async");
+	gHook = nullptr;
+	gFakeResult = 0;
+	gRaceThunk(0x1010, (uint64_t)gGlobalBlock, 0, 0, 0, 0, 0, 0);
+	Block* mirror = (Block*)gSeen[1];
+	gRaceMirror = mirror;
+	mirror->reserved = 0x5a5a;
+	gRaceThunk(0x1010, (uint64_t)gGlobalBlock, 0, 0, 0, 0, 0, 0);
+	CHECK(gSeen[1] == (uint64_t)mirror && mirror->reserved == 0x5a5a, "a repeat pass rewrote the published mirror of a global block");
+	// all five start together, so that the readers overlap the dispatches instead of running before or after them
+	pthread_barrier_init(&gRaceStart, nullptr, 5);
+	gRaceDispatchers = 3;
+	pthread_t threads[5];
+	for (int i = 0; i != 5; ++i)
+		pthread_create(&threads[i], nullptr, (i < 3) ? raceDispatcher : raceReader, nullptr);
+	for (int i = 0; i != 3; ++i)
+		pthread_join(threads[i], nullptr);
+	gRaceStop = 1;
+	for (int i = 3; i != 5; ++i)
+		pthread_join(threads[i], nullptr);
+	pthread_barrier_destroy(&gRaceStart);
+	CHECK(gRaceSigned == 0, "readers of a global block's mirror saw a signed invoke or descriptor pointer %ld times while the block was passed again", gRaceSigned);
+	CHECK(gRaceReadsInFlight >= 1000, "the readers read the mirror only %ld times while the block was being passed again", gRaceReadsInFlight);
 }
 
-static void checkSigactionFaults()
+// A big app passes more distinct global blocks than the table first holds (every capture-less dispatch_once block is one):
+// each gets a working mirror, and a mirror published before the table grew stays where it is, unchanged.
+static void checkManyGlobalBlocks()
+{
+	Fn8 t = thunkFor("_dispatch_async");
+	gHook = nullptr;
+	gFakeResult = 0;
+	const size_t count = 600, bytes = (count * sizeof(Block) + 4095) & ~(size_t)4095;
+	Block* blocks = (Block*)mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+	for (size_t i = 0; i != count; ++i)
+		blocks[i] = { nullptr, kGlobal, 0, (void*)oracleSign(signedCodeFrom(codeAddress(1), (uint64_t)&blocks[i].invoke), (uint64_t)&blocks[i].invoke), nullptr };
+	CHECK(mprotect(blocks, bytes, PROT_READ) == 0, "the global blocks' pages stay writable");
+	std::vector<uint64_t> mirrors(count);
+	size_t bad = 0, firstBad = 0;
+	for (int round = 0; round != 2; ++round) {
+		for (size_t i = 0; i != count; ++i) {
+			t(0x1010, (uint64_t)&blocks[i], 0, 0, 0, 0, 0, 0);
+			const Block* mirror = (const Block*)gSeen[1];
+			const bool works = (mirror != &blocks[i]) && (mirror->flags == kGlobal) && ((uint64_t)mirror->invoke == oracleStrip((uint64_t)blocks[i].invoke)) && (round == 0 || gSeen[1] == mirrors[i]);
+			if ( !works && (bad++ == 0) )
+				firstBad = i;
+			mirrors[i] = gSeen[1];
+		}
+	}
+	CHECK(bad == 0, "%zu passes of %zu distinct global blocks got no working mirror or a moved one, the first for block %zu", bad, count, firstBad);
+	std::vector<uint64_t> sorted = mirrors;
+	std::sort(sorted.begin(), sorted.end());
+	CHECK(std::adjacent_find(sorted.begin(), sorted.end()) == sorted.end(), "two distinct global blocks share a mirror");
+}
+
+// After an arm64e image is unloaded, another one can put a different global block at the same address: it gets a new
+// mirror, and the old mirror, which a worker may still hold, is left as it was.
+static void checkReusedGlobalAddress()
+{
+	Fn8 t = thunkFor("_dispatch_async");
+	gHook = nullptr;
+	gFakeResult = 0;
+	Block* page = (Block*)mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+	const uint64_t first = signedCodeFrom(codeAddress(1), (uint64_t)&page->invoke);
+	const uint64_t second = signedCodeFrom(first + 0x40, (uint64_t)&page->invoke);
+	*page = { nullptr, kGlobal, 0, (void*)oracleSign(first, (uint64_t)&page->invoke), nullptr };
+	CHECK(mprotect(page, 4096, PROT_READ) == 0, "the reused global block's page stays writable");
+	t(0x1010, (uint64_t)page, 0, 0, 0, 0, 0, 0);
+	const Block* old = (const Block*)gSeen[1];
+	const Block oldContents = *old;
+
+	CHECK(mprotect(page, 4096, PROT_READ | PROT_WRITE) == 0, "the reused global block's page stays read-only");
+	page->invoke = (void*)oracleSign(second, (uint64_t)&page->invoke);
+	CHECK(mprotect(page, 4096, PROT_READ) == 0, "the reused global block's page stays writable");
+	t(0x1010, (uint64_t)page, 0, 0, 0, 0, 0, 0);
+	const Block* fresh = (const Block*)gSeen[1];
+	CHECK(fresh != old && (uint64_t)fresh->invoke == second, "a new global block at a reused address got the old mirror (invoke 0x%llx)", (unsigned long long)(uint64_t)fresh->invoke);
+	CHECK(memcmp(old, &oldContents, sizeof(Block)) == 0, "the old mirror of a reused global block address was rewritten");
+
+	// the same invoke with another descriptor pointer is another block too
+	CHECK(mprotect(page, 4096, PROT_READ | PROT_WRITE) == 0, "the reused global block's page stays read-only");
+	page->descriptor = (void*)oracleSignData(dataSignedApart((uint64_t)&page->descriptor, 1), (uint64_t)&page->descriptor);
+	CHECK(mprotect(page, 4096, PROT_READ) == 0, "the reused global block's page stays writable");
+	t(0x1010, (uint64_t)page, 0, 0, 0, 0, 0, 0);
+	const Block* third = (const Block*)gSeen[1];
+	CHECK(third != fresh && (uint64_t)third->descriptor == oracleStripData((uint64_t)page->descriptor) && fresh->descriptor == nullptr, "a new descriptor pointer at a reused global block address got the old mirror");
+	t(0x1010, (uint64_t)page, 0, 0, 0, 0, 0, 0);
+	CHECK(gSeen[1] == (uint64_t)third, "the new mirror of a reused global block address was not reused");
+}
+
+// A failed call leaves the caller's old action exactly as it was; a successful one hands back what the callee wrote.
+static void checkOldActionWriteBack()
 {
 	Fn8 act = thunkFor("_sigaction");
 	struct Act { uint64_t handler; uint32_t mask; int32_t flags; };
-	const uint64_t handlerA = oracleSign(codeWithSignature(0), 0);
-	Act good = { handlerA, 1, 2 };
-	Act oldGood = { 0, 0, 0 };
-	// a page that cannot be touched, a read-only page and the null page
-	uint64_t* none = (uint64_t*)mmap(nullptr, 4096, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
-	Act* readOnly = (Act*)mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
-	*readOnly = { 0x1111, 2, 3 };
-	mprotect(readOnly, 4096, PROT_READ);
-	const uint64_t bad[] = { (uint64_t)none, 0x10 };
-
-	gHook = installLikeTheKernel;
-	gFakeResult = 0xffffffffULL;	// -1: what the real call answers for EFAULT
-	for (uint64_t b : bad) {
-		gInstalled = 0;
-		// invalid act, good old action: the real call gets -1 for both, and installs nothing
-		uint64_t result = act(5, b, (uint64_t)&oldGood, 0, 0, 0, 0, 0);
-		CHECK(gSeen[1] == kInvalid && gSeen[2] == kInvalid && (int)result == -1, "EFAULT: an unreadable act reached the real call as 0x%llx, old action 0x%llx", (unsigned long long)gSeen[1], (unsigned long long)gSeen[2]);
-		CHECK(gInstalled == 0, "EFAULT: a handler was installed through an unreadable act");
-		// good act, invalid old action: the act is not forwarded either, so nothing can be installed before the old action fails
-		result = act(5, (uint64_t)&good, b, 0, 0, 0, 0, 0);
-		CHECK(gSeen[1] == kInvalid && gSeen[2] == kInvalid && (int)result == -1 && gInstalled == 0, "EFAULT: an unwritable old action let the act through (0x%llx, installed 0x%llx)", (unsigned long long)gSeen[1], (unsigned long long)gInstalled);
-		// both
-		result = act(5, b, b, 0, 0, 0, 0, 0);
-		CHECK(gSeen[1] == kInvalid && gSeen[2] == kInvalid && (int)result == -1, "EFAULT: invalid act and old action");
-		// an unreadable act with no old action stays a query-shaped call with -1
-		act(5, b, 0, 0, 0, 0, 0, 0);
-		CHECK(gSeen[1] == kInvalid && gSeen[2] == 0, "EFAULT: an unreadable act with no old action");
-	}
-	// An old action that can be read but not written is refused the same way, and what it holds is untouched
-	const Act before = *readOnly;
-	gInstalled = 0;
-	act(5, (uint64_t)&good, (uint64_t)readOnly, 0, 0, 0, 0, 0);
-	CHECK(gSeen[1] == kInvalid && gSeen[2] == kInvalid && gInstalled == 0 && memcmp(readOnly, &before, sizeof(Act)) == 0, "EFAULT: a read-only old action");
-
-	// The race: the page becomes readable between the thunk's check and the real call (here, while the real call runs). The
-	// caller's pointer must not have been handed on, so the real call never reads the forged struct.
-	gRacePage = none;
-	gHook = mapAfterTheCheck;
-	gInstalled = 0;
-	act(5, (uint64_t)none, 0, 0, 0, 0, 0, 0);
-	CHECK(gSeen[1] == kInvalid && gInstalled == 0, "race: the caller's page was handed to the real call (0x%llx, installed 0x%llx)", (unsigned long long)gSeen[1], (unsigned long long)gInstalled);
-	gRacePage = nullptr;
-	gHook = nullptr;
-	mprotect(none, 4096, PROT_NONE);
+	Act good = { oracleSign(codeWithSignature(0), 0), 1, 2 };
 
 	// a failed call leaves the caller's old action exactly as it was, whatever the callee wrote into the copy it was given
 	Act untouched = { 0x7777, 0x88, 0x99 };
@@ -874,29 +1136,6 @@ static void checkSigactionFaults()
 	act(5, (uint64_t)&good, (uint64_t)&untouched, 0, 0, 0, 0, 0);
 	CHECK(untouched.handler == 0x5555 && untouched.mask == 0x66 && untouched.flags == 0x77, "a successful sigaction did not hand back the old action");
 	gHook = nullptr;
-}
-
-// no descriptor for the pipe: the call fails closed (both structs -1, so EFAULT), with a warning that says why
-struct PipeAct { uint64_t handler; uint32_t mask; int32_t flags; };
-static Fn8 gPipeThunk;
-static PipeAct* gPipeAct;
-static void withoutDescriptors()
-{
-	struct rlimit none = { 3, 3 };
-	setrlimit(RLIMIT_NOFILE, &none);
-	gFakeResult = 0;
-	gPipeThunk(5, (uint64_t)gPipeAct, 0, 0, 0, 0, 0, 0);
-	_exit(gSeen[1] == ~0ULL ? 0 : 1);
-}
-
-static void checkNoDescriptors()
-{
-	PipeAct act = { oracleSign(codeWithSignature(0), 0), 0, 0 };
-	gPipeThunk = thunkFor("_sigaction");
-	gPipeAct = &act;
-	std::string message;
-	const int status = childOutput(withoutDescriptors, message);
-	CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0 && message.find("could not make a pipe") != std::string::npos, "no descriptors: status 0x%x, '%s'", status, message.c_str());
 }
 
 // The old action is signed like signal()'s result: only when it is the handler that arm64e code installed with a real
@@ -941,7 +1180,21 @@ static void checkOldActionSigning()
 	oldWritten = plainOld;
 	act(17, (uint64_t)&installB, (uint64_t)&old, 0, 0, 0, 0, 0);
 	CHECK(old.handler == plainOld, "old action: a handler that only the ring accepted was signed (0x%llx)", (unsigned long long)old.handler);
+
+	// a query (no act) installs nothing, so it keeps the record: the handler arm64e code installed comes back signed from
+	// the query and from the signal() after it
+	Fn8 sig = thunkFor("_signal");
+	oldWritten = 0;
+	act(16, (uint64_t)&installA, 0, 0, 0, 0, 0, 0);
+	oldWritten = plainA;
+	old.handler = 0;
+	act(16, 0, (uint64_t)&old, 0, 0, 0, 0, 0);
+	CHECK(old.handler != plainA && oracleAuth(old.handler, 0) == plainA, "old action: a query returned the installed handler unsigned (0x%llx)", (unsigned long long)old.handler);
 	gHook = nullptr;
+	gFakeResult = plainA;
+	const uint64_t back = sig(16, handlerB, 0, 0, 0, 0, 0, 0);
+	CHECK(back != plainA && oracleAuth(back, 0) == plainA, "old action: a query cleared the record, signal() returned the handler unsigned (0x%llx)", (unsigned long long)back);
+	gFakeResult = 0;
 }
 
 // arm64e libdispatch calls _pthread_workqueue_init(_dispatch_worker_thread2, 64, 0) with the worker signed; plain libpthread
@@ -988,7 +1241,7 @@ static void checkSigaction()
 	}
 	// a failed sigaction installs nothing
 	gHook = [](const uint64_t* a) { if (a[1]) memcpy(&seen, (const void*)a[1], sizeof(seen)); };
-	Act other = { oracleSign(codeWithSignature(0) + 0x800, 0), 0, 0 };
+	Act other = { oracleSign(signedCodeFrom(codeWithSignature(0) + 0x800, 0), 0), 0, 0 };
 	gFakeResult = 0xffffffffULL;
 	t(27, (uint64_t)&other, 0, 0, 0, 0, 0, 0);
 	gHook = nullptr;
@@ -1083,6 +1336,7 @@ int main(int argc, char** argv)
 	checkPacWorks();
 	detectFpac();
 	makeGlobalBlock();
+	makeHelperDescriptors();
 	makeReadOnlyHeapBlock();
 	gSharedBlock = (Block*)mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANON, -1, 0);
 	checkTable();
@@ -1090,11 +1344,13 @@ int main(int argc, char** argv)
 	checkSignal();
 	checkBlockCopy();
 	checkDispatch();
+	checkMirrorRace();
+	checkManyGlobalBlocks();
+	checkReusedGlobalAddress();
 	checkRefusedBlocks();
 	checkSigaction();
 	checkWorkqueueInit();
-	checkSigactionFaults();
-	checkNoDescriptors();
+	checkOldActionWriteBack();
 	checkOldActionSigning();
 	checkHandlerRoundTrip();
 	checkSignalNumbers();

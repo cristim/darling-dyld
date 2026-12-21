@@ -1,10 +1,10 @@
 // The rows of the arm64e adapter table (DarlingArm64eAdapters.cpp includes this inside the table's initializer).
 // symbol, authMask, blockArg, structArg, return fix, argCount, status, evidence. Argument numbers count from 0.
-// Provenance: the probed rows are the checks of tests/arm64e-link/abi (L2 ABI probe); every other row follows from the
-// public prototype listed by the T0 facts scan of the callback-taking imports of the C++ runtime, ObjC and Foundation
-// closures, plus exports found later by review and by the report mode (tests/darling-arm64e-callback-imports.tsv lists every
-// row but the probed ones and __tlv_atexit, and the test fails if the table and the file differ): a code pointer argument in
-// a register is ShapeOnly, anything the
+// Provenance: the probed rows are the checks of the L2 ABI probe, an arm64e test program run under Darling; every other
+// row follows from the public prototype of a callback-taking import observed in the macOS shared cache's C++ runtime, ObjC
+// and Foundation closures, plus exports found later by review and by the report mode (tests/darling-arm64e-callback-imports.tsv
+// lists every row but the probed ones and __tlv_atexit, and the test fails if the table and the file differ): a code pointer
+// argument in a register is ShapeOnly, anything the
 // probe did not run (blocks beyond dispatch_async and dispatch_once, structs that hold code pointers, callbacks passed on the
 // stack) is Unsupported and warns when an arm64e image imports it.
 //

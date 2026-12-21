@@ -30,7 +30,7 @@ def check(desc, ok, detail = nil)
   end
 end
 
-# What the table must say, written from the Darwin prototypes and the L2 probe (tests/arm64e-link/abi), not from the table:
+# What the table must say, written from the Darwin prototypes and the L2 probe, not from the table:
 # symbol => [auth mask, block arg + 1, struct arg + 1, return fix (0 none, 1 signal handler, 2 re-sign copied block), argc,
 #            status (0 probed, 1 shape only, 2 handled elsewhere, 3 unsupported)]
 HAND = {
@@ -69,7 +69,7 @@ end
 SPEC = HAND.dup
 FIXTURE.each { |sym, (cls, note, present, _source)| SPEC[sym] ||= derived(sym, cls, note) if present == 'OK' }
 SPEC.freeze
-# the symbols the L4 set and the L2 probe import (plan shared-cache-m3-l4.md Q1)
+# the symbols the L4 set and the L2 probe import
 L4_AND_L2 = %w[___cxa_atexit _atexit _pthread_key_create _pthread_create _pthread_once __tlv_atexit _qsort _dispatch_async
                _dispatch_once __dyld_register_func_for_add_image _signal _sigaction __Block_copy].freeze
 
@@ -167,8 +167,8 @@ Dir.mktmpdir('darling-arm64e-adapters-') do |dir|
     'a code pointer of 0, 1 or -1 is authenticated' => [/if \( isSpecialHandler\(pointer\) \)\s+return \{ pointer, false \};/, ''],
     'a block invoke is stripped instead of authenticated' => ['const uint64_t plainInvoke = authenticateIA((uint64_t)block->invoke, (uint64_t)&block->invoke);', 'const uint64_t plainInvoke = stripCode((uint64_t)block->invoke);'],
     'a block invoke is authenticated with discriminator 0 instead of its address' => ['const uint64_t plainInvoke = authenticateIA((uint64_t)block->invoke, (uint64_t)&block->invoke);', 'const uint64_t plainInvoke = authenticateIA((uint64_t)block->invoke, 0);'],
-    'a heap block is rewritten in place instead of refused' => [/if \( block->flags & kBlockNeedsFree \)\s+refuseBlock\(row, "a heap block"\);/, ''],
-    'a block with copy and dispose helpers is passed on' => [/if \( block->flags & kBlockHasCopyDispose \)\s+refuseBlock\(row, "a block with copy and dispose helpers"\);\n\t\t\tif/, 'if'],
+    'a heap block is rewritten in place instead of refused' => [/if \( \(\(block->flags & kBlockIsGlobal\) == 0\) && \(block->flags & kBlockNeedsFree\) \)\s+refuseBlock\(row, "a heap block"\);/, ''],
+    'a block with copy and dispose helpers is passed on' => [/if \( \(\(block->flags & kBlockIsGlobal\) == 0\) && \(block->flags & kBlockHasCopyDispose\) \)\s+refuseBlock\(row, "a block with copy and dispose helpers"\);\n\t\tif/, 'if'],
     'Block_copy takes a block with helpers' => [/if \( \(block->flags & kBlockHasCopyDispose\) && \(\(block->flags & kBlockIsGlobal\) == 0\) \)\s+refuseBlock\(row, "a block with copy and dispose helpers"\);/, ''],
     'a stack block does not get its signature back' => ['*restoreSlot = restoreValue;', '(void)restoreValue;'],
     'a stack block is never restored (slot not recorded)' => ['restoreSlot = &block->invoke;', 'restoreSlot = nullptr;'],
@@ -192,17 +192,13 @@ Dir.mktmpdir('darling-arm64e-adapters-') do |dir|
     'every handler argument counts as genuinely signed' => ['genuine |= (uint8_t)(arg.genuine << i);', 'genuine |= (uint8_t)(1 << i);'],
     'sigaction records a handler that the ring accepted as installed' => ['recordInstalledHandler(sig, structGenuine ? structCopy[0] : 0);', 'recordInstalledHandler(sig, structCopy[0]);'],
     'sigaction gives the callee the caller\'s old-action memory' => ['a[row->structArg] = (uint64_t)oldCopy;', ''],
-    'sigaction does not copy the old action out' => ['const Access access = copyThroughPipe(callerOld, oldCopy, sizeof(oldCopy));', 'const Access access = Access::Ok;'],
+    'sigaction does not copy the old action out' => ['memcpy(callerOld, oldCopy, sizeof(oldCopy));', ''],
     'the handed out ring is one slot too long' => ['% kRingCount;', '% (kRingCount + 1);'],
     'the handed out ring is one slot too short' => ['% kRingCount;', '% (kRingCount - 1);'],
-    'sigaction forwards the caller\'s act when it cannot be read' => [/if \( a\[row->structArg - 1\] != 0 \)\s+a\[row->structArg - 1\] = ~0ULL;/, ''],
-    'sigaction forwards the caller\'s old action when it cannot be written' => [/if \( a\[row->structArg\] != 0 \)\s+a\[row->structArg\] = ~0ULL;/, ''],
-    'sigaction copies the caller\'s act with a plain memcpy' => ['copyThroughPipe(structCopy, (const void*)a[row->structArg - 1], sizeof(structCopy))', '(memcpy(structCopy, (const void*)a[row->structArg - 1], sizeof(structCopy)), Access::Ok)'],
-    'sigaction does not check that the old action can be written' => ['&& (copyThroughPipe(old, current, sizeof(current)) == Access::Ok) )', ') '],
     'sigaction copies the old action out after a failed call' => ['if ( (row->structArg != 0) && ((int)result == 0) ) {', 'if ( row->structArg != 0 ) {'],
     'the old action is signed whatever it is' => ['if ( wasInstalledHere(sig, oldCopy[0]) )', 'if ( true )'],
     'the old action is never signed' => ['if ( wasInstalledHere(sig, oldCopy[0]) )', 'if ( false )'],
-    'a pipe that cannot be made is not reported' => ['return Access::NoResource;', 'return Access::Fault;'],
+    'a sigaction query (no act) clears the installed handler' => ['if ( actCopied )', 'if ( true )'],
     'the handed out ring keeps one entry' => ['__atomic_fetch_add(&ring.next, 1, __ATOMIC_RELAXED) % kRingCount', '0'],
     'the signal number is the whole register' => ['return (int32_t)reg;', 'return (reg >> 32) ? 0 : (int32_t)reg;'],
     'the last signal number is out of range' => ['(sig < kSignalCount)', '(sig <= kSignalCount)'],
@@ -216,7 +212,7 @@ Dir.mktmpdir('darling-arm64e-adapters-') do |dir|
     'a handled-elsewhere row warns or is thunked' => [/if \( row->status == AdapterStatus::HandledElsewhere \)\s+return target;\n/, ''],
     'an arm64e target is thunked' => ['if ( (sMode == AdapterMode::Off) || targetIsArm64e )', 'if ( sMode == AdapterMode::Off )'],
     'the kill switch does nothing' => ['if ( (sMode == AdapterMode::Off) || targetIsArm64e )', 'if ( targetIsArm64e )'],
-    'report mode names a symbol every time' => [/if \( sReported\[i\] == hash \)\s+return;/, ''],
+    'report mode names a symbol every time' => [/if \( sReported\[i\] == hash \)\s+return false;/, ''],
     'report mode is always on' => [/if \( sMode == AdapterMode::Report \)\s+reportMissingRow\(symbol, "an arm64e image"/, 'reportMissingRow(symbol, "an arm64e image"'],
     'the validator accepts a nine-argument row' => ['(r.argCount > 8)', '(r.argCount > 9)'],
     'the validator accepts a duplicate symbol' => ['return "a symbol has two rows";', ''],
@@ -233,6 +229,19 @@ Dir.mktmpdir('darling-arm64e-adapters-') do |dir|
     'a row of the facts (_dispatch_after_f) has the wrong argument' => ['{ "_dispatch_after_f", 0x8,', '{ "_dispatch_after_f", 0x4,', :rows],
     'a block-taking import of the facts (_dispatch_after) is made a shape-only strip' => [/\{ "_dispatch_after", 0x0, 0, 0, ReturnFix::None, 0, AdapterStatus::Unsupported/, '{ "_dispatch_after", 0x4, 0, 0, ReturnFix::None, 3, AdapterStatus::ShapeOnly', :rows],
     'the _Unwind_Resume row is unsupported (it would warn on every C++ program)' => [/\{ "__Unwind_Resume", 0x0, 0, 0, ReturnFix::None, 0, AdapterStatus::HandledElsewhere/, '{ "__Unwind_Resume", 0x0, 0, 0, ReturnFix::None, 0, AdapterStatus::Unsupported', :rows],
+    'Block_copy leaves the copy of a zero-signature block unsigned' => ['else if ( (row->ret == ReturnFix::ResignCopiedBlock) && (a[0] != 0) ) {', 'else if ( false ) {'],
+    'a signed copy helper does not mark a block' => ['return stripCode(copyHelper) != copyHelper;', 'return false;'],
+    'a signed descriptor pointer does not mark a block' => ["if ( stripData(descriptor) != descriptor )\n\t\treturn true;", "if ( false )\n\t\treturn true;"],
+    'a small descriptor is read as a classic one' => [' || (block->flags & kBlockSmallDescriptor) )', ' )'],
+    'every block counts as made by arm64e' => ["static bool blockMadeByArm64e(const BlockLiteral* block)\n{\n", "static bool blockMadeByArm64e(const BlockLiteral* block)\n{\n\treturn true;\n"],
+    'a block row hands plain code a signed descriptor pointer' => ['block->descriptor = (void*)stripData((uint64_t)block->descriptor);', ''],
+    'a global block mirror keeps the signed descriptor pointer' => ['copy->descriptor = (void*)stripData((uint64_t)block->descriptor);', ''],
+    'Block_copy hands the plain Block_copy a signed descriptor pointer' => ['block->descriptor = (void*)stripData(originalDescriptor);', ''],
+    'Block_copy leaves the copy\'s descriptor pointer stripped' => ['copy->descriptor = (void*)descriptorOfCopy(', '(void)descriptorOfCopy('],
+    'Block_copy keeps a small descriptor pointer signed for the original' => ["if ( (original->flags & kBlockSmallDescriptor) == 0 )\n\t\treturn descriptor;", "return descriptor;"],
+    'a repeat pass refreshes the published global block mirror in place' => ['BlockLiteral* published = entry->copy;', "BlockLiteral* published = entry->copy;\n\t\t*published = *block;\n\t\tpublished->invoke = (void*)plainInvoke;\n\t\tpublished->descriptor = (void*)stripData((uint64_t)block->descriptor);"],
+    'a new global block at a reused address gets the old mirror' => ['(entry != nullptr) && (entry->invoke == block->invoke) && ', '(entry != nullptr) && '],
+    'a global block mirror keeps the signed isa' => ['copy->isa = (void*)stripData((uint64_t)block->isa);', ''],
   }
   killed = 0
   mutants.each_with_index do |(desc, (from, to, where)), i|

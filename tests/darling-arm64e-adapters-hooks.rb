@@ -27,15 +27,15 @@ SOURCES = { dyld2: 'src/dyld2.cpp', loader: 'src/ImageLoaderMachOCompressed.cpp'
 # the text of each hook, or nil when it is not where it must be
 def snippets(src)
   {
-    got: [src[:dyld2][/^\t+const bool foundInIsArm64e = dyld3::darling::cpusubtypeIsArm64e\(foundIn[^\n]*;$/],
-          src[:dyld2][/^\t+\*address = dyld3::darling::adaptedTarget\(symbol, found, foundInIsArm64e\);$/]].then { |l| l.all? ? l.join("\n") : nil },
+    got: src[:dyld2][/^\t+\*address = dyld3::darling::adaptedTarget\(symbol, found, [^\n]*;$/],
     fixups: src[:loader][/#ifdef DARLING\n\t+\/\/ arm64e code binding[^\n]*\n(.*?)#endif/m, 1],
     sign_define: src[:api][/^\t#define DARLING_DLSYM_SIGN\(p\) \(\(void\*\)dyld3::MachOLoaded[^\n]*$/],
     sign_function: src[:api][/^\tstatic void\* darlingDlsymSignForCaller\(.*?^\t\}\n/m],
     env: src[:dyld2][/^\telse if \( \(strcmp\(key, "DYLD_DARLING_ARM64E_ADAPTERS"\).*?^\t\}\n/m],
     plain_entry: src[:loader][/^static bool darlingAddressIsPlainFunctionEntry\(.*?^\}\n/m],
     plain_import: src[:loader][/^static uintptr_t darlingPlainImportTarget\(.*?^\}\n/m],
-    bind_at: src[:loader][/#ifdef DARLING\n\t\/\/ a plain image's dyld-info and lazy binds[^\n]*\n(.*?)#endif/m, 1],
+    # other Darling lines may come first in the same block (the collect-missing bind kind)
+    bind_at: src[:loader][/#ifdef DARLING\n(?:\t+[^\/\t\n][^\n]*\n)*\t+\/\/ a plain image's dyld-info and lazy binds[^\n]*\n(.*?)#endif/m, 1],
   }
 end
 
@@ -89,10 +89,7 @@ REPLAY = <<~'CPP'
   // function starts, B plain whose function-starts table lies outside its LINKEDIT, E plain whose load commands do not parse
   enum { kP, kA, kC, kN, kB, kE, kD, kImages };
   static ImageLoader gReal[kImages];
-  // the cache lookup darlingDlsymSignForCaller makes for a caller that is in no image: this replay has no cache
-  struct DyldSharedCache { struct { char magic[16]; } header; uint64_t mappedSize() const { return 0; } };
   namespace dyld {
-    const void* imMemorySharedCacheHeader() { return nullptr; }
     ImageLoader* findImageContainingAddress(const void* a) {
       ImageLoader* all[] = { &gArm64eCaller, &gPlainCaller, &gPlainTarget, &gArm64eTarget,
                              &gReal[kP], &gReal[kA], &gReal[kC], &gReal[kN], &gReal[kB], &gReal[kE] };
@@ -191,7 +188,9 @@ REPLAY = <<~'CPP'
     }
   }
 
-  // hook 3: dlsym
+  // hook 3: dlsym. No shared cache is mapped here, so a caller in no image is a plain caller.
+  struct DyldSharedCache { struct { char magic[16]; } header; uint64_t mappedSize() const { return 0; } };
+  namespace dyld { const void* imMemorySharedCacheHeader() { return nullptr; } }
   @SIGN_DEFINE@
   @SIGN_FUNCTION@
 
@@ -422,7 +421,9 @@ Dir.mktmpdir('darling-arm64e-adapters-hooks-') do |dir|
                                                                   src[:api].scan('DARLING_DLSYM_SIGN_FOR_CALLER(').size == 7, src[:api].scan('DARLING_DLSYM_SIGN_FOR_CALLER(').size
   SOURCES.each_value do |path|
     body = File.read(File.join(root, path))
-    check "#{path} includes the adapter header only for DARLING", body.include?("#ifdef DARLING\n#include \"DarlingArm64eAdapters.h\"\n#endif")
+    # its own block, or one it shares with other Darling headers (DarlingCollectMissing.h)
+    guarded = body.match?(/^#ifdef DARLING\n(?:#include "[^"\n]+"\n)*#include "DarlingArm64eAdapters.h"\n(?:#include "[^"\n]+"\n)*#endif$/)
+    check "#{path} includes the adapter header only for DARLING", guarded && body.scan('#include "DarlingArm64eAdapters.h"').size == 1
   end
 
   driver = File.join(dir, 'replay.cpp')
@@ -443,10 +444,7 @@ Dir.mktmpdir('darling-arm64e-adapters-hooks-') do |dir|
     'the fixups do not look at the target image' => [:loader, '(targetImage != NULL) && ', ''],
     'the fixups thunk an interposed address' => [:loader, ' && targetImage->containsAddress((void*)symbolAddress)', ''],
     'the fixups thunk an arm64e target' => [:loader, 'dyld3::darling::cpusubtypeIsArm64e(targetImage->machHeader()->cpusubtype));', 'false);'],
-    # the caller test is one condition, or an assignment once the cache region's callers are handled too
-    'dlsym thunks for a plain caller' => src[:api].include?('callerIsArm64e = dyld3::darling::cpusubtypeIsArm64e(') ?
-      [:api, 'callerIsArm64e = dyld3::darling::cpusubtypeIsArm64e(callerImage->machHeader()->cpusubtype);', 'callerIsArm64e = true;'] :
-      [:api, '|| !dyld3::darling::cpusubtypeIsArm64e(callerImage->machHeader()->cpusubtype) )', ')'],
+    'dlsym thunks for a plain caller' => [:api, "\t\tif ( !callerIsArm64e )\n\t\t\treturn result;", "\t\tif ( false )\n\t\t\treturn result;"],
     'dlsym never thunks' => [:api, "\t\tif ( resultImage != NULL )\n\t\t\tresult = (void*)dyld3::darling::adaptedTarget(", "\t\tif ( false )\n\t\t\tresult = (void*)dyld3::darling::adaptedTarget("],
     'dlsym thunks an arm64e function' => [:api, 'dyld3::darling::cpusubtypeIsArm64e(resultImage->machHeader()->cpusubtype));', 'false);'],
     'dlsym passes no symbol name' => [:api, 'adaptedTarget(machoName,', 'adaptedTarget("_x",'],

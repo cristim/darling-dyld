@@ -124,8 +124,29 @@ static void checkTable()
 	CHECK(validateReverseRows(noev, 1) != nullptr, "a row without evidence was accepted");
 	ReverseRow unsupportedActs[1] = { { "_a", 1, false, 1, AdapterStatus::Unsupported, "e" } };
 	CHECK(validateReverseRows(unsupportedActs, 1) != nullptr, "an unsupported row with an action was accepted");
+	// the thunks keep only x0-x7 across the helper call: x8 (a struct result) and v0-v7 (floating-point arguments) are not kept
+	ReverseRow x8[1] = { { "_a", 1, false, 1, AdapterStatus::Probed, "e" } };
+	x8[0].indirectResult = true;
+	CHECK(validateReverseRows(x8, 1) != nullptr, "a row that returns a struct through x8 was accepted");
+	ReverseRow fp[1] = { { "_a", 1, false, 1, AdapterStatus::Probed, "e" } };
+	fp[0].fpArgs = true;
+	CHECK(validateReverseRows(fp, 1) != nullptr, "a row that takes floating-point arguments was accepted");
+	ReverseRow plainFp[1] = { { "_a", 0, false, 1, AdapterStatus::Unsupported, "e" } };
+	plainFp[0].fpArgs = true;
+	CHECK(validateReverseRows(plainFp, 1) == nullptr, "an unsupported row (no thunk) that takes floating-point arguments was refused");
+	// a result in v0 or x0:x1 comes back only through the tail-call thunk; the call thunk returns x0 alone
+	ReverseRow callFp[1] = { { "_a", 0, true, 0, AdapterStatus::Probed, "e" } };
+	callFp[0].fpReturn = true;
+	CHECK(validateReverseRows(callFp, 1) != nullptr, "a call-thunk row with a v0 result was accepted");
+	ReverseRow callWide[1] = { { "_a", 0, true, 0, AdapterStatus::Probed, "e" } };
+	callWide[0].wideReturn = true;
+	CHECK(validateReverseRows(callWide, 1) != nullptr, "a call-thunk row with an x0:x1 result was accepted");
+	ReverseRow tailFp[1] = { { "_a", 1, false, 1, AdapterStatus::Probed, "e" } };
+	tailFp[0].fpReturn = true;
+	tailFp[0].wideReturn = true;
+	CHECK(validateReverseRows(tailFp, 1) == nullptr, "a tail-call row with a v0 or x0:x1 result was refused");
 	const AdapterStatus st = AdapterStatus::ShapeOnly;
-	ReverseRow okStruct[1] = { { "_a", 0, false, 1, st, "e", 1, 6, 0x3E } };
+	ReverseRow okStruct[1] = { { "_a", 0, false, 1, st, "e", 1, 6, 0x3E, 0, 2 } };
 	ReverseRow okOut[1] = { { "_a", 0, false, 2, st, "e", 0, 0, 0, 2 } };
 	CHECK(validateReverseRows(okOut, 1) == nullptr, "a valid out-argument row was refused");
 	ReverseRow badOuts[] = {
@@ -143,6 +164,8 @@ static void checkTable()
 		{ "_a", 0, false, 1, st, "e", 1, 6, 0x40 },		// a sign mask outside the words
 		{ "_a", 0, false, 1, st, "e", 1, 6, 0 },		// a struct that signs nothing
 		{ "_a", 1, false, 1, st, "e", 1, 6, 0x3E },		// the struct argument is also masked
+		{ "_a", 0, false, 1, st, "e", 1, 1, 0x1, 0, 2 },	// a versioned struct with no word besides the version
+		{ "_a", 1, false, 1, st, "e", 0, 0, 0, 0, 2 },		// a version for no struct
 		{ "_a", 1, false, 1, st, "e", 0, 6, 0x3E },		// a struct described for no argument
 	};
 	for (const ReverseRow& bad : badStructs)
@@ -351,6 +374,34 @@ static void checkFunctionStarts()
 	CHECK(!functionStartsContain(wrapping, sizeof(wrapping), 0xfffffffffffffff8ULL), "a table whose offsets overflow matched a wrapped offset");
 }
 
+// A row with nothing to do after the call branches to the real function after signing, so the thunk's frame (which has no
+// unwind information) is gone when the callee throws: a plain image's C++ throw through ___cxa_throw reaches its catch.
+static uint64_t throwingCallee(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t) { throw 42; }
+static Fn8 gThrowThunk;
+static void throwThroughThunk()
+{
+	try {
+		gThrowThunk(0, 0, goodCode(5), 0, 0, 0, 0, 0);
+	}
+	catch (int value) {
+		_exit(value == 42 ? 0 : 3);
+	}
+	_exit(4);
+}
+
+static void checkExceptionCrossesThunk()
+{
+	gThrowThunk = (Fn8)reverseAdaptedTarget("___cxa_throw", (uint64_t)&throwingCallee, true, &isEntry);
+	CHECK((uint64_t)gThrowThunk != (uint64_t)&throwingCallee, "___cxa_throw was not adapted");
+	fflush(stdout);
+	const pid_t pid = fork();
+	if ( pid == 0 )
+		throwThroughThunk();
+	int status = 0;
+	waitpid(pid, &status, 0);
+	CHECK(WIFEXITED(status) && (WEXITSTATUS(status) == 0), "an exception thrown behind the ___cxa_throw thunk did not reach the caller's catch (status 0x%x)", status);
+}
+
 static void checkArgPositions()
 {
 	// the dest of __cxa_throw is argument 2; the others pass; the result is not touched (a typeinfo pointer is data)
@@ -388,7 +439,7 @@ static void checkStructArgument()
 		return;
 	const uint64_t original[6] = { goodCode(5), goodCode(1), goodCode(2), goodCode(3), 0, goodCode(4) };
 	memcpy(page, original, sizeof(original));
-	mprotect(page, 4096, PROT_READ);
+	CHECK(mprotect(page, 4096, PROT_READ) == 0, "could not make the struct's page read-only");
 	uint64_t args[8]; memcpy(args, kS, sizeof(args));
 	args[0] = (uint64_t)page;
 	gCaptureWords = 6;
@@ -409,16 +460,31 @@ static void checkStructArgument()
 	gCaptureWords = 0;
 	for (int i = 1; i != 6; ++i)
 		CHECK(gCaptured[i] == mixed[i], "word %d, which is no plain function entry, was signed: %llx", i, (unsigned long long)gCaptured[i]);
-	// NULL, and a pointer that cannot be read, go through as they are without crashing the caller
+	// NULL goes through as it is
 	args[0] = 0;
 	callWith(f, args);
 	CHECK(gSeen[0] == 0, "a NULL struct pointer was changed");
-	args[0] = 0x1234;
-	gWarnings.clear();
-	callWith(f, args);
-	CHECK(gSeen[0] == 0x1234, "an unreadable struct pointer was replaced");
-	CHECK(gWarnings.find("__libc_initializer") != std::string::npos, "an unreadable struct passed unsigned without a warning");
 	munmap(page, 4096);
+
+	// Darling's libSystem passes version 1, which has no atfork_failed: its 5 words end the page here, and a 6-word read faults
+	const size_t pageSize = (size_t)sysconf(_SC_PAGESIZE);
+	uint8_t* two = (uint8_t*)mmap(nullptr, 2 * pageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	CHECK(two != MAP_FAILED, "no pages for the version 1 struct");
+	if ( two == MAP_FAILED )
+		return;
+	const uint64_t v1[5] = { 1, goodCode(1), goodCode(2), goodCode(3), goodCode(4) };
+	uint8_t* v1At = two + pageSize - sizeof(v1);
+	memcpy(v1At, v1, sizeof(v1));
+	CHECK(mprotect(two, pageSize, PROT_READ) == 0 && mprotect(two + pageSize, pageSize, PROT_NONE) == 0, "could not make the version 1 struct read-only with an inaccessible page after it");
+	args[0] = (uint64_t)v1At;
+	gCaptureWords = 6;
+	callWith(f, args);
+	gCaptureWords = 0;
+	CHECK(gCaptured[0] == 1, "the version 1 word changed: %llx", (unsigned long long)gCaptured[0]);
+	for (int i = 1; i != 5; ++i)
+		CHECK(gCaptured[i] == oracleSign(v1[i], 0), "version 1 word %d came out as %llx, not signed (IA, 0)", i, (unsigned long long)gCaptured[i]);
+	CHECK(gCaptured[5] == 0, "a word past a version 1 struct was copied: %llx", (unsigned long long)gCaptured[5]);
+	munmap(two, 2 * pageSize);
 }
 
 // tls_private_key_create(desc, ctx, ctx_release): desc (argument 0) is { type, union { rsa { size, sign, decrypt }, ecdsa { size, curve, sign } } }, so
@@ -600,14 +666,21 @@ int main(int argc, char** argv)
 	if ( argc >= 2 && strcmp(argv[1], "rows") == 0 ) {
 		size_t n = 0; const ReverseRow* rows = reverseRows(&n);
 		for (size_t i = 0; i != n; ++i)
-			printf("%s %x %d %d %d %u %u %x %u\n", rows[i].symbol, rows[i].signMask, rows[i].authReturn, rows[i].argCount, (int)rows[i].status, rows[i].structArg, rows[i].structWords, rows[i].structSignMask, rows[i].outCodeArg);
+			printf("%s %x %d %d %d %u %u %x %u %u\n", rows[i].symbol, rows[i].signMask, rows[i].authReturn, rows[i].argCount, (int)rows[i].status, rows[i].structArg, rows[i].structWords, rows[i].structSignMask, rows[i].outCodeArg, rows[i].structLastWordVersion);
+		return 0;
+	}
+	// binds each symbol as a plain importer of an arm64e export would, then prints the warnings
+	if ( argc >= 3 && strcmp(argv[1], "bind") == 0 ) {
+		for (int i = 2; i != argc; ++i)
+			printf("%s %s\n", reverseAdaptedTarget(argv[i], (uint64_t)&fakeCallee, true, &isEntry) == (uint64_t)&fakeCallee ? "RAW" : "ADAPTED", argv[i]);
+		printf("%s", gWarnings.c_str());
 		return 0;
 	}
 	if ( argc >= 3 && strcmp(argv[1], "reverse-thunk") == 0 ) {
 		const ReverseRow* row = findReverseRow(argv[2]);
 		if ( row == nullptr )
 			return 2;
-		uint32_t w[24];
+		uint32_t w[40];
 		const size_t n = emitReverseThunk(w, row, 0x1122334455667788ULL, &isEntry);
 		printf("ROWADDR %016llx FORWARD_HELPER %016llx PREDICATE %016llx\n", (unsigned long long)(uint64_t)row, (unsigned long long)callThunkHelperAddress(), (unsigned long long)(uint64_t)&isEntry);
 		for (size_t i = 0; i != n; ++i)
@@ -623,6 +696,7 @@ int main(int argc, char** argv)
 	checkRingIsolation();
 	checkFunctionStarts();
 	checkArgPositions();
+	checkExceptionCrossesThunk();
 	checkStructArgument();
 	checkPrivateKeyDescriptor();
 	checkOutCodeArgument();
