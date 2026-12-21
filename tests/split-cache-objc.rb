@@ -19,7 +19,17 @@ objc_ptrs_fn = cache_src[/^const void\* DyldSharedCache::objcOptPtrs\(\) const \
 
 test_source = lambda do |opt_fn|
   <<~CPP
-    #{SplitCacheHarness.prefix(root, objc: true)}
+    #{SplitCacheHarness.prefix(root, objc: true, real_trie: true)}
+    // Stand-in for the export-trie walker: understands only the one-edge trie this test builds
+    // (root without terminal info, one child edge, child offset after the edge string).
+    namespace dyld3 {
+    const uint8_t* MachOLoaded::trieWalk(Diagnostics&, const uint8_t* start, const uint8_t* end, const char* path) {
+      if ( end - start < 3 || start[0] != 0 || start[1] != 1 ) return nullptr;
+      size_t len = strlen(path);
+      if ( (size_t)(end - start) < 2 + len + 2 || strcmp((const char*)start + 2, path) != 0 ) return nullptr;
+      return start + start[2 + len + 1] + 1;   // past the terminal-size byte, at the terminal info
+    }
+    }
     #{opt_fn}
     #{objc_ptrs_fn}
 
@@ -77,6 +87,36 @@ test_source = lambda do |opt_fn|
       } else {
         CHECK(ptrs == nullptr);
       }
+
+      // hasImagePath decodes the index from the dylibs trie, which is cache content. Point the trie at a
+      // one-path trie that names libobjc as the first index past the image table, and make the table
+      // entry past its end a copy of libobjc's own: an accessor that skips the range check would read it
+      // and find the real tables, so both must give null.
+      uint32_t tableCount = 0;
+      const dyld_cache_image_info* table = cache->imageTable(tableCount);
+      assert(tableCount > 1 && tableCount < 0x80);
+      const uintptr_t pastEnd = (uintptr_t)&table[tableCount];
+      const uintptr_t pageStart = pastEnd & ~(uintptr_t)0xfff;
+      assert(mprotect((void*)pageStart, 0x2000, PROT_READ | PROT_WRITE) == 0);
+      memcpy((void*)pastEnd, &table[1], sizeof(table[1]));
+      static const char trieEdge[] = "/usr/lib/libobjc.A.dylib";
+      static uint8_t trie[64];
+      size_t n = 0;
+      trie[n++] = 0x00;                         // root: no terminal info
+      trie[n++] = 0x01;                         // one child
+      memcpy(trie + n, trieEdge, sizeof(trieEdge)); n += sizeof(trieEdge);
+      trie[n++] = (uint8_t)(n + 1);             // child node starts right after this offset byte
+      trie[n++] = 0x01;                         // terminal info is one byte: uleb128(index)
+      trie[n++] = (uint8_t)tableCount;
+      trie[n++] = 0x00;                         // no children
+      assert(mprotect((void*)cache, 0x1000, PROT_READ | PROT_WRITE) == 0);
+      DyldSharedCache* writable = (DyldSharedCache*)cache;
+      const dyld_cache_mapping_info* mappings = (const dyld_cache_mapping_info*)((const char*)cache + cache->header.mappingOffset);
+      writable->header.dylibsTrieAddr = (uint64_t)(uintptr_t)trie - ((uintptr_t)cache - (uintptr_t)mappings[0].address);
+      writable->header.dylibsTrieSize = n;
+      CHECK(cache->hasImagePath("/usr/lib/libobjc.A.dylib", index) && index == tableCount);
+      CHECK(cache->objcOpt() == nullptr);
+      CHECK(cache->objcOptPtrs() == nullptr);
 
       if (failures) { printf("%d failure(s)\\n", failures); return 1; }
       printf("RESULT ok ro=%s ptrs=%s\\n", opt ? "present" : "absent", ptrs ? "present" : "absent");

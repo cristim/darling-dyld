@@ -63,7 +63,7 @@
 #ifdef DARLING
 #include "DarlingArm64eAdapters.h"
 #endif
-#ifdef DARLING
+#if defined(DARLING) && !__ppc__ // the ppc dyld is built by GCC, which has no Blocks for the dyld4 callbacks
 #include "DarlingObjCCallbacks.h"
 #endif
 
@@ -267,15 +267,17 @@ static const struct dyld_func dyld_funcs[] = {
     {"__dyld_get_image_header_containing_address",		(void*)dyld_image_header_containing_address },
     {"__dyld_is_memory_immutable",						(void*)_dyld_is_memory_immutable },
     {"__dyld_objc_notify_register",						(void*)_dyld_objc_notify_register },
+#if !__ppc__
     {"__dyld_objc_register_callbacks",					(void*)_dyld_objc_register_callbacks },
+    {"__dyld_for_each_objc_class",						(void*)_dyld_for_each_objc_class },
+    {"__dyld_for_each_objc_protocol",					(void*)_dyld_for_each_objc_protocol },
+#endif
     {"__dyld_for_objc_header_opt_ro",					(void*)_dyld_for_objc_header_opt_ro },
     {"__dyld_for_objc_header_opt_rw",					(void*)_dyld_for_objc_header_opt_rw },
     {"__dyld_objc_class_count",							(void*)_dyld_objc_class_count },
 #if !__ppc__
     {"__dyld_lookup_section_info",						(void*)_dyld_lookup_section_info },
 #endif
-    {"__dyld_for_each_objc_class",						(void*)_dyld_for_each_objc_class },
-    {"__dyld_for_each_objc_protocol",					(void*)_dyld_for_each_objc_protocol },
     {"__dyld_get_shared_cache_uuid",					(void*)_dyld_get_shared_cache_uuid },
     {"__dyld_is_preoptimized_objc_image_loaded",		(void*)_dyld_is_preoptimized_objc_image_loaded },
     {"__dyld_get_shared_cache_range",					(void*)_dyld_get_shared_cache_range },
@@ -2334,6 +2336,7 @@ void _dyld_objc_notify_register(_dyld_objc_notify_mapped    mapped,
 	dyld::registerObjCNotifiers(mapped, init, unmapped);
 }
 
+#if !__ppc__ // the dyld4 callbacks hand libobjc a block, which GCC cannot compile
 // The block a v3/v4 mapped callback is handed, called when libobjc makes a cache image's data mutable
 // before remapping a class or protocol reference. The cache runtime maps each mapping with the cache
 // header's protections, and the data mapping's include write (dyld3/SharedCacheRuntime.cpp:601, :634), so
@@ -2386,12 +2389,26 @@ void _dyld_objc_register_callbacks(const struct _dyld_objc_callbacks* callbacks)
 	latchObjCRuntime((state.version >= 3) ? (const void*)state.mapped3 : (const void*)state.mapped2);
 	dyld::registerObjCNotifiers(dyld3::darling::objcMappedThunk, dyld3::darling::objcInitThunk, dyld3::darling::objcUnmappedThunk);
 }
+#endif
 
 
 bool _dyld_get_shared_cache_uuid(uuid_t uuid)
 {
 	return dyld::sharedCacheUUID(uuid);
 }
+
+#if !__ppc__
+// The dyld executable has no dyld3/APIs.cpp, so it needs its own copy; libdyld's lives there.
+struct _dyld_section_info_result _dyld_lookup_section_info(const struct mach_header* mh,
+														   _dyld_section_location_info_t locationHandle,
+														   enum _dyld_section_location_kind kind)
+{
+	if ( dyld::gLogAPIs )
+		dyld::log("%s()\n", __func__);
+	(void)locationHandle;
+	return lookupObjCSectionInfo(mh, kind);
+}
+#endif
 
 const void* _dyld_get_shared_cache_range(size_t* length)
 {
@@ -2417,8 +2434,7 @@ bool _dyld_is_preoptimized_objc_image_loaded(uint16_t imageIndex)
 #endif
 }
 
-// The dyld executable has no dyld3/APIs.cpp, so it needs its own copies of these four; libdyld's live in
-// dyld3/APIs.cpp. Both answer from the cache the same way.
+#if !__ppc__
 // The cache holds objc tables for its own libobjc only; a disk libobjc, or none registered yet, gets no cache.
 static const DyldSharedCache* objcRuntimeCache()
 {
@@ -2426,52 +2442,51 @@ static const DyldSharedCache* objcRuntimeCache()
 		return nullptr;
 	return (const DyldSharedCache*)dyld::imMemorySharedCacheHeader();
 }
+#endif
 
-static const objc_opt::objc_opt_t* inMemoryObjCOpt()
+uint32_t _dyld_objc_class_count()
 {
+#if __ppc__
+	return 0;
+#else
 	const DyldSharedCache* cache = objcRuntimeCache();
-	return (cache != nullptr) ? cache->objcOpt() : nullptr;
+	if ( cache == nullptr )
+		return 0;
+	const objc_opt::objc_opt_t* objcOpt = cache->objcOpt();
+	const objc::ClassHashTable* classes = (objcOpt != nullptr) ? objcOpt->classOpt() : nullptr;
+	return (classes != nullptr) ? classes->classCount() : 0;
+#endif
 }
 
+// Kept from the Notes-era dyld: libdyld images that look these two up by name still resolve them.
+// Like the class count they answer from the cache only for the cache's own libobjc.
 const void* _dyld_for_objc_header_opt_ro(void)
 {
 	if ( dyld::gLogAPIs )
 		dyld::log("%s()\n", __func__);
-	const objc_opt::objc_opt_t* opt = inMemoryObjCOpt();
+#if __ppc__
+	return nullptr;
+#else
+	const DyldSharedCache* cache = objcRuntimeCache();
+	const objc_opt::objc_opt_t* opt = (cache != nullptr) ? cache->objcOpt() : nullptr;
 	return (opt != nullptr) ? opt->headeropt_ro() : nullptr;
+#endif
 }
 
 void* _dyld_for_objc_header_opt_rw(void)
 {
 	if ( dyld::gLogAPIs )
 		dyld::log("%s()\n", __func__);
-	const objc_opt::objc_opt_t* opt = inMemoryObjCOpt();
+#if __ppc__
+	return nullptr;
+#else
+	const DyldSharedCache* cache = objcRuntimeCache();
+	const objc_opt::objc_opt_t* opt = (cache != nullptr) ? cache->objcOpt() : nullptr;
 	return (opt != nullptr) ? opt->headeropt_rw() : nullptr;
-}
-
-uint32_t _dyld_objc_class_count(void)
-{
-	if ( dyld::gLogAPIs )
-		dyld::log("%s()\n", __func__);
-	const objc_opt::objc_opt_t* opt = inMemoryObjCOpt();
-	if ( opt == nullptr )
-		return 0;
-	const objc::ClassHashTable* classes = opt->classOpt();
-	return (classes != nullptr) ? classes->classCount() : 0;
-}
-
-#if !__ppc__
-struct _dyld_section_info_result _dyld_lookup_section_info(const struct mach_header* mh,
-														   _dyld_section_location_info_t locationHandle,
-														   enum _dyld_section_location_kind kind)
-{
-	if ( dyld::gLogAPIs )
-		dyld::log("%s()\n", __func__);
-	(void)locationHandle;
-	return lookupObjCSectionInfo(mh, kind);
-}
 #endif
+}
 
+#if !__ppc__ // the enumerations hand libobjc a block, which GCC cannot compile
 // libobjc asks for every implementation of a class or protocol name. The cache's version-16 tables hold
 // each implementation's offset from the cache base and the index of the image that defines it; the
 // headeropt rw table holds whether libobjc has mapped that image yet.
@@ -2549,6 +2564,7 @@ void _dyld_for_each_objc_protocol(const char* protocolName,
 {
 	forEachObjCName(protocolName, callback, true);
 }
+#endif
 
 void _dyld_images_for_addresses(unsigned count, const void* addresses[], struct dyld_image_uuid_offset infos[])
 {

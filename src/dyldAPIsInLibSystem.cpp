@@ -2233,7 +2233,7 @@ void dyld_shared_cache_copy_uuid(dyld_shared_cache_t cache, uuid_t* uuid)
 }
 // ---- dyld introspection, end ----
 
-// Darling does not serve the cache's Swift prespecialization data; nullptr makes the Swift runtime use unspecialized metadata
+// dyld4 returns nullptr when the cache has no Swift prespecialization data, which Darling's loader never has
 const void* _dyld_get_swift_prespecialized_data(void)
 {
     return NULL;
@@ -2651,20 +2651,12 @@ const char* _dyld_get_objc_selector(const char* selName)
     return nullptr;
 }
 
-// The loader decides whether its objc tables fit the libobjc in the process, so these forward to it
-// like the enumerations below; libdyld's own copy of the cache's table (gObjCOpt) answers selectors only.
 const void* _dyld_for_objc_header_opt_ro(void)
 {
     if ( gUseDyld3 )
         return dyld3::_dyld_for_objc_header_opt_ro();
 
-	DYLD_NO_LOCK_THIS_BLOCK;
-    typedef const void* (*funcType)(void);
-    static funcType __ptrauth_dyld_function_ptr p = NULL;
-
-	if(p == NULL)
-	    dyld_func_lookup_and_resign("__dyld_for_objc_header_opt_ro", &p);
-	return p();
+    return (gObjCOpt != nullptr) ? gObjCOpt->headeropt_ro() : nullptr;
 }
 
 void* _dyld_for_objc_header_opt_rw(void)
@@ -2672,15 +2664,11 @@ void* _dyld_for_objc_header_opt_rw(void)
     if ( gUseDyld3 )
         return dyld3::_dyld_for_objc_header_opt_rw();
 
-	DYLD_NO_LOCK_THIS_BLOCK;
-    typedef void* (*funcType)(void);
-    static funcType __ptrauth_dyld_function_ptr p = NULL;
-
-	if(p == NULL)
-	    dyld_func_lookup_and_resign("__dyld_for_objc_header_opt_rw", &p);
-	return p();
+    return (gObjCOpt != nullptr) ? gObjCOpt->headeropt_rw() : nullptr;
 }
 
+// The loader decides whether its objc tables fit the libobjc in the process, so the class count forwards to it
+// like the enumerations below; libdyld's own copy of the cache's table (gObjCOpt) answers the header_opt SPIs and selectors.
 uint32_t _dyld_objc_class_count(void)
 {
     if ( gUseDyld3 )

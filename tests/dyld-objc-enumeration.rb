@@ -9,6 +9,7 @@ require 'open3'
 
 ROOT = File.realpath(ARGV.fetch(0, File.expand_path('..', __dir__)))
 RUN_PROBES = ARGV.include?('--probes')
+Process.setrlimit(:CORE, 0)  # the unsigned-invoke test crashes on purpose; leave no core dump
 
 $failures = 0
 def check(desc, ok, detail = nil)
@@ -52,18 +53,18 @@ BLOCK_LAYOUT = source_span(CALLOUTS, 'struct ObjCBlockLayout {',
                            'dyld3/DarlingObjCCallbacks.h')
 ENUMERATION_CALL = source_span(CALLOUTS, 'typedef void (*ObjCEnumerationInvoke)',
                                "\n}\n", 'dyld3/DarlingObjCCallbacks.h')
-# The gate and the three table SPIs that share it, up to the section lookup that follows them.
+# The gate and the class count that shares it, up to the enumerations that follow them.
 GATE_START = '// The cache holds objc tables for its own libobjc only'
-gate_from = APIS.index(GATE_START) or abort 'src/dyldAPIs.cpp: the objc runtime gate not found'
-gate_to = APIS.index('struct _dyld_section_info_result _dyld_lookup_section_info', gate_from) or abort 'src/dyldAPIs.cpp: lookup after the gate not found'
-# the dyld executable's lookup sits inside #if !__ppc__ (b70eba8): the span stops before that guard too
-gate_to -= "#if !__ppc__\n".length if APIS[0...gate_to].end_with?("#if !__ppc__\n")
+gate_start = APIS.index(GATE_START) or abort 'src/dyldAPIs.cpp: the objc runtime gate not found'
+gate_from = APIS.rindex("#if !__ppc__\n", gate_start)   # the guard that wraps the gate, so the replay's #if and #endif balance
+gate_to = APIS.index('#if !__ppc__ // the enumerations hand libobjc a block', gate_from) or abort 'src/dyldAPIs.cpp: the enumerations after the gate not found'
 TABLE_SPIS = APIS[gate_from...gate_to]
 # The registration entry points: the old-shape one and the one that latches the gate.
 REGISTER_START = 'void _dyld_objc_notify_register(_dyld_objc_notify_mapped'
 reg_from = APIS.index(REGISTER_START) or abort 'src/dyldAPIs.cpp: _dyld_objc_notify_register not found'
 reg_sig = APIS.index('void _dyld_objc_register_callbacks(', reg_from) or abort 'src/dyldAPIs.cpp: _dyld_objc_register_callbacks not found'
 reg_to = APIS.index("\n}\n", reg_sig) + 3
+reg_to += 7 if APIS[reg_to, 7] == "#endif\n"   # the ppc guard that wraps the dyld4 callbacks
 REGISTRATION = APIS[reg_from...reg_to]
 # The walker's rw table comes from headeropt_rw(), whose null branch the optimizer folds away once the result
 # is dereferenced; taking the pointer through an opaque function keeps a dropped header check observable.
@@ -95,8 +96,8 @@ STUBS = <<~'CPP'.chomp
           void* mapped2 = nullptr;
           void* mapped3 = nullptr;
           void (*markImageMutableInvoke)(void*, uint32_t) = nullptr;
-          bool ptrauthDisabled = false;
           void (*logSkip)(const char*, const char*) = nullptr;
+          bool ptrauthDisabled = false;
           void (*logRegistered)(unsigned) = nullptr;
           void (*logDelivered)(const char*, const char*, unsigned) = nullptr;
           bool registerCallbacks(const _dyld_objc_callbacks* callbacks)
@@ -138,8 +139,8 @@ STUBS = <<~'CPP'.chomp
       static void log(const char*, ...) {}
       static const void* imMemorySharedCacheHeader() { return gCachePtr; }
       static bool gLogObjCNotifications = false;
-      static bool gObjCPtrauthDisabled = false;
       static bool gObjCRuntimeIsSharedCache = false;
+      static bool gObjCPtrauthDisabled = false;
       static ImageLoader* findImageContainingAddress(const void* address);
       static void halt(const char*) { __builtin_trap(); }
       static void registerObjCNotifiers(_dyld_objc_notify_mapped, _dyld_objc_notify_init, _dyld_objc_notify_unmapped);
@@ -465,6 +466,34 @@ DRIVER = <<~'CPP'
       expect("a duplicate range ending at the array's end is reported", gInvocations == 1);
       expect("the reported duplicate is the one in the range", (uintptr_t)gObjects[0] == cacheBase + 0x2700);
 
+      beginTable("DupFar");
+      setDuplicate(1, 5);                 // starts past the one entry the table declares
+      setDuplicateEntry(5, 0x2800, 3);    // without the start check the count test alone passes (size wraps)
+      setImages(8);
+      useFixtureTable(kTableOffset, 0);
+      resetInvocation();
+      enumerateClass("DupFar");
+      expect("a duplicate index past the table's duplicate array makes no call", gInvocations == 0);
+
+      beginTable("WideStride");
+      setObject(0x1234, 2);
+      setImages(8);
+      write32(gFixture + kImages + 4, 16);                  // entries larger than one header_info_rw
+      write64(gFixture + kImages + 8 + 16 * 2, 1);          // image 2 loaded, at two strides of 16
+      useFixtureTable(kTableOffset, 0);
+      resetInvocation();
+      enumerateClass("WideStride");
+      expect("an rw table's entries are spaced by its own stride", gInvocations == 1 && gInvokeLoaded);
+
+      beginTable("NSObject");
+      setObject(0x1234, 2);
+      setImages(8);
+      setImageLoaded(2, true);
+      useFixtureTable(kTableOffset, 0);
+      resetInvocation();
+      enumerateClass("NSObjecX");         // same length and first character, so the check byte matches
+      expect("a name that matches only the check byte makes no call", gInvocations == 0);
+
       beginTable("FarObject");
       setObject(0x8000, 2);               // the first byte past the 32 KB mapping
       setImages(8);
@@ -609,8 +638,6 @@ DRIVER = <<~'CPP'
   }
 
   // The tables answer only when the process's libobjc is the cache's.
-  static const void* (* volatile gOptRo)(void) = _dyld_for_objc_header_opt_ro;
-  static void* (* volatile gOptRw)(void) = _dyld_for_objc_header_opt_rw;
   static uint32_t (* volatile gClassCount)(void) = _dyld_objc_class_count;
 
   static void testGate()
@@ -620,15 +647,12 @@ DRIVER = <<~'CPP'
       setImages(8);
       setImageLoaded(2, true);
       useFixtureTable(kTableOffset, kTableOffset);
-      ((objc_opt::objc_opt_t*)gFixture)->headeropt_ro_offset = 0x700;
 
       dyld::gObjCRuntimeIsSharedCache = true;
       resetInvocation();
       enumerateClass("NSObject");
       enumerateProtocol("NSObject");
       expect("a cache libobjc is enumerated, classes and protocols", gInvocations == 2);
-      expect("a cache libobjc gets headeropt_ro", gOptRo() == (const void*)(gFixture + 0x700));
-      expect("a cache libobjc gets headeropt_rw", gOptRw() == (void*)(gFixture + kImages));
       expect("a cache libobjc gets the class count", gClassCount() == 1);
 
       dyld::gObjCRuntimeIsSharedCache = false;
@@ -636,8 +660,6 @@ DRIVER = <<~'CPP'
       enumerateClass("NSObject");
       enumerateProtocol("NSObject");
       expect("another libobjc, or none, enumerates no class and no protocol", gInvocations == 0);
-      expect("another libobjc, or none, gets no headeropt_ro", gOptRo() == nullptr);
-      expect("another libobjc, or none, gets no headeropt_rw", gOptRw() == nullptr);
       expect("another libobjc, or none, gets a zero class count", gClassCount() == 0);
       dyld::gObjCRuntimeIsSharedCache = true;
   }
@@ -786,6 +808,11 @@ Dir.mktmpdir('dyld-objc-enumeration-') do |dir|
     ['an object offset stays inside a mapped region',
      "if ( (address >= vmAddr) && (address - vmAddr < size) && (p->length <= size - (address - vmAddr)) )",
      "if ( address >= vmAddr )", false],
+    ['a duplicate index past the array is refused',
+     "if ( (first > total) || (count > total - first) )\n            return;",
+     "if ( (count > total - first) )\n            return;", false],
+    ['the rw entries are spaced by the table stride', 'headers + index * entsize', 'headers + index * sizeof(header_info_rw)', false],
+    ['a name must equal the stored string', 'if ( 0 != strcmp(key, result) )', 'if ( result == nullptr )', false],
     ['a duplicate stops when the block asks', "if ( stopObjects )\n                break;",
      "if ( false )\n                break;", false],
     ['a stop reaches the walk', 'stopObjects = stop;', 'stopObjects = false;', false],
@@ -796,9 +823,9 @@ Dir.mktmpdir('dyld-objc-enumeration-') do |dir|
     ['the class and protocol walk ask the gate',
      "const DyldSharedCache* cache = objcRuntimeCache();\n\tconst objc_opt::objc_opt_t* opt = (cache != nullptr)",
      "const DyldSharedCache* cache = (const DyldSharedCache*)dyld::imMemorySharedCacheHeader();\n\tconst objc_opt::objc_opt_t* opt = (cache != nullptr)", false],
-    ['headeropt, rw and the class count ask the gate',
-     "const DyldSharedCache* cache = objcRuntimeCache();\n\treturn (cache != nullptr)",
-     "const DyldSharedCache* cache = (const DyldSharedCache*)dyld::imMemorySharedCacheHeader();\n\treturn (cache != nullptr)", false],
+    ['the class count asks the gate',
+     "const DyldSharedCache* cache = objcRuntimeCache();\n\tif ( cache == nullptr )",
+     "const DyldSharedCache* cache = (const DyldSharedCache*)dyld::imMemorySharedCacheHeader();\n\tif ( cache == nullptr )", false],
     ['the gate admits the cache libobjc', 'if ( !dyld::gObjCRuntimeIsSharedCache )',
      'if ( dyld::gObjCRuntimeIsSharedCache )', false],
     ['the gate flag is read', "if ( !dyld::gObjCRuntimeIsSharedCache )\n\t\treturn nullptr;",

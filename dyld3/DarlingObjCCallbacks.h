@@ -37,8 +37,9 @@ static inline bool machHeaderIsArm64e(const struct mach_header* mh)
 #if defined(__aarch64__) || defined(__arm64__)
 
 // The instruction words of the mnemonics this target refuses, as DarlingArm64eAdapters.cpp:45-63 records
-// them (assembled for arm64e-apple-darwin, read back with llvm-objdump). They are HINTs on a CPU without
-// pointer authentication, where a signature is already a plain pointer.
+// them (assembled for arm64e-apple-darwin, read back with llvm-objdump). They are not HINTs: xpaci, autia,
+// autib and pacia are UNDEFINED on a CPU without pointer authentication, so a v3 registration or a v4 one
+// from a non-arm64e libobjc would trap on a host without PAuth.
 static inline uint64_t stripSignedPointer(uint64_t pointer)
 {
 	uint64_t stripped;

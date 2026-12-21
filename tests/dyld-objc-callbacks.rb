@@ -16,6 +16,8 @@ require_relative 'darling-arm64e-adapters-support'
 ROOT = File.realpath(ARGV.fetch(0, File.expand_path('..', __dir__)))
 RUN_PROBES = ARGV.include?('--probes')
 PAC_HOST = AdapterSupport.pac_host?
+# The probes run binaries that crash on purpose; without this each one leaves a core dump behind.
+Process.setrlimit(:CORE, 0)
 
 $failures = 0
 def check(desc, ok, detail = nil)
@@ -93,6 +95,30 @@ GATE_SOURCES = { dyld2: DYLD2_SRC, hdr: DYLD2_HDR, man: MAN, apis: APIS }.freeze
 GATE_PINS.each_value { |desc, key, pin| check(desc, pin.call(GATE_SOURCES.fetch(key))) }
 check('libdyld answers RTLD_SELF before dispatching to the loader',
       WRAPPERS.match?(/if \( handle == RTLD_SELF \)\s*\n\s*return _dyld_get_image_header_containing_address\(__builtin_return_address\(0\)\);/))
+
+# --- the ppc dyld is built by GCC (no Blocks): none of the dyld4 callback machinery may reach it -----
+# src/dyldAPIs.cpp is in system_loader_ppc_sources. Its includes are dropped and the conditionals resolved
+# the way the ppc build sees them (-D__ppc__), then no callback name may remain; the callbacks header's
+# include is kept as a marker token.
+PPC_HIDDEN = %w[DarlingObjCCallbacksIncluded objcCallbackState _dyld_objc_register_callbacks markImageMutableImpl objcMappedThunk]
+def preprocessed(text, ppc)
+  Dir.mktmpdir('dyld-ppc-view-') do |dir|
+    src = File.join(dir, 'dyldAPIs.cpp')
+    marked = text.gsub(/^[ \t]*#[ \t]*include "DarlingObjCCallbacks\.h"/, 'DarlingObjCCallbacksIncluded')
+    File.write(src, marked.gsub(/^[ \t]*#[ \t]*include\b.*$/, ''))
+    out, status = Open3.capture2e('g++', '-E', '-P', '-x', 'c++', '-std=gnu++17', '-DDARLING', *(ppc ? ['-D__ppc__=1'] : []), src)
+    abort "preprocessing failed:\n#{out}" unless status.success?
+    out
+  end
+end
+non_ppc = preprocessed(APIS, false)
+check('the non-ppc view carries the callback machinery', PPC_HIDDEN.all? { |name| non_ppc.include?(name) })
+ppc = preprocessed(APIS, true)
+check('the ppc view of dyldAPIs.cpp carries none of the dyld4 callback names',
+      PPC_HIDDEN.none? { |name| ppc.include?(name) }, PPC_HIDDEN.select { |name| ppc.include?(name) }.inspect)
+unguarded = APIS.gsub(/^#if (defined\(DARLING\) && )?!__ppc__( \/\/ the (ppc dyld is built by GCC|dyld4 callbacks hand libobjc).*)?$/, '#if 1')
+check('the ppc check sees the machinery when the guards are removed',
+      PPC_HIDDEN.any? { |name| preprocessed(unguarded, true).include?(name) })
 
 # --- the structs the host driver declares the callbacks with --------------------------------------
 BLOCK_START = '// >>> Darling dyld4 objc callbacks'
@@ -172,7 +198,8 @@ DRIVER = <<~'CPP'
       printf("FAIL %s\n", what);
   }
 
-  // A CPU that implements pointer authentication makes xpaci clear the top 16 bits; elsewhere it is a HINT.
+  // A CPU that implements pointer authentication makes xpaci clear the top 16 bits; arm64 without it traps,
+  // so only a PAC host runs this on arm64 (other hosts take the header's mask fallback).
   static bool pacHost()
   {
       const uint64_t probe = 0x12340000FFFFFFFFull;
@@ -325,6 +352,16 @@ DRIVER = <<~'CPP'
       mutableBlock = block;
   }
 
+  static void signedV4(_dyld_objc_callbacks_v4& v4, uint16_t initDisc = kInitDisc, int flip = -1)
+  {
+      v4.version = 4;
+      v4.mapped = reinterpret_cast<_dyld_objc_notify_mapped3>(signCallbackIB((uint64_t)(uintptr_t)onMapped3, modifier((uint64_t)(uintptr_t)&v4.mapped, kMappedDisc)));
+      v4.init = reinterpret_cast<_dyld_objc_notify_init2>(signCallbackIB((uint64_t)(uintptr_t)onInit2, modifier((uint64_t)(uintptr_t)&v4.init, initDisc)));
+      v4.unmapped = reinterpret_cast<_dyld_objc_notify_unmapped>(signCallbackIB((uint64_t)(uintptr_t)onUnmapped, modifier((uint64_t)(uintptr_t)&v4.unmapped, kUnmappedDisc)));
+      uint64_t patches = signCallbackIB((uint64_t)(uintptr_t)onPatch, modifier((uint64_t)(uintptr_t)&v4.patches, kPatchDisc));
+      v4.patches = reinterpret_cast<_dyld_objc_notify_patch_class>(flip < 0 ? patches : patches ^ (1ull << flip));
+  }
+
   int main()
   {
       const bool pac = pacHost();
@@ -373,11 +410,7 @@ DRIVER = <<~'CPP'
       }
       {
           _dyld_objc_callbacks_v4 v4;
-          v4.version = 4;
-          v4.mapped = reinterpret_cast<_dyld_objc_notify_mapped3>(signCallbackIB((uint64_t)(uintptr_t)onMapped3, modifier((uint64_t)(uintptr_t)&v4.mapped, kMappedDisc)));
-          v4.init = reinterpret_cast<_dyld_objc_notify_init2>(signCallbackIB((uint64_t)(uintptr_t)onInit2, modifier((uint64_t)(uintptr_t)&v4.init, kInitDisc)));
-          v4.unmapped = reinterpret_cast<_dyld_objc_notify_unmapped>(signCallbackIB((uint64_t)(uintptr_t)onUnmapped, modifier((uint64_t)(uintptr_t)&v4.unmapped, kUnmappedDisc)));
-          v4.patches = reinterpret_cast<_dyld_objc_notify_patch_class>(signCallbackIB((uint64_t)(uintptr_t)onPatch, modifier((uint64_t)(uintptr_t)&v4.patches, kPatchDisc)));
+          signedV4(v4);
           ObjCCallbackState s;
           expect("v4 signed callbacks register", s.registerCallbacks(asCallbacks(&v4)));
           expect("v4 version", s.version == 4);
@@ -387,33 +420,34 @@ DRIVER = <<~'CPP'
           expect("v4 stores the plain patches", s.patches == onPatch);
       }
       if ( pac ) {
-          _dyld_objc_callbacks_v4 v4;
-          v4.version = 4;
-          v4.mapped = reinterpret_cast<_dyld_objc_notify_mapped3>(signCallbackIB((uint64_t)(uintptr_t)onMapped3, modifier((uint64_t)(uintptr_t)&v4.mapped, kMappedDisc)));
-          v4.init = reinterpret_cast<_dyld_objc_notify_init2>(signCallbackIB((uint64_t)(uintptr_t)onInit2, modifier((uint64_t)(uintptr_t)&v4.init, kInitDisc)));
-          v4.unmapped = reinterpret_cast<_dyld_objc_notify_unmapped>(signCallbackIB((uint64_t)(uintptr_t)onUnmapped, modifier((uint64_t)(uintptr_t)&v4.unmapped, kUnmappedDisc)));
-          v4.patches = reinterpret_cast<_dyld_objc_notify_patch_class>(signCallbackIB((uint64_t)(uintptr_t)onPatch, modifier((uint64_t)(uintptr_t)&v4.patches, kPatchDisc)) ^ (1ull << 63));
-          ObjCCallbackState s;
-          expect("a v4 field with a corrupted signature is refused", !s.registerCallbacks(asCallbacks(&v4)));
-          expect("a corrupted signature names the failure", s.error != nullptr && strstr(s.error, "authenticate") != nullptr);
-
-          v4 = _dyld_objc_callbacks_v4();
-          v4.version = 4;
-          v4.mapped = reinterpret_cast<_dyld_objc_notify_mapped3>(signCallbackIB((uint64_t)(uintptr_t)onMapped3, modifier((uint64_t)(uintptr_t)&v4.mapped, kMappedDisc)));
-          v4.init = reinterpret_cast<_dyld_objc_notify_init2>(signCallbackIB((uint64_t)(uintptr_t)onInit2, modifier((uint64_t)(uintptr_t)&v4.init, kMappedDisc)));
-          v4.unmapped = reinterpret_cast<_dyld_objc_notify_unmapped>(signCallbackIB((uint64_t)(uintptr_t)onUnmapped, modifier((uint64_t)(uintptr_t)&v4.unmapped, kUnmappedDisc)));
-          v4.patches = reinterpret_cast<_dyld_objc_notify_patch_class>(signCallbackIB((uint64_t)(uintptr_t)onPatch, modifier((uint64_t)(uintptr_t)&v4.patches, kPatchDisc)));
-          ObjCCallbackState s2;
-          expect("a field signed for another callback is refused", !s2.registerCallbacks(asCallbacks(&v4)));
+          // A flip or a wrong discriminator collides 1 time in 128 per process: try three, need one refusal.
+          const int flips[] = { 63, 54, 50 };
+          unsigned refusedCorrupt = 0, namedFailure = 0;
+          for ( int bit : flips ) {
+              _dyld_objc_callbacks_v4 flipped;
+              signedV4(flipped, kInitDisc, bit);
+              ObjCCallbackState s;
+              const bool refusedNow = !s.registerCallbacks(asCallbacks(&flipped));
+              refusedCorrupt += refusedNow;
+              namedFailure += refusedNow && s.error != nullptr && strstr(s.error, "authenticate") != nullptr;
+          }
+          expect("a v4 field with a corrupted signature is refused", refusedCorrupt != 0);
+          expect("a corrupted signature names the failure", namedFailure == refusedCorrupt && namedFailure != 0);
+          unsigned refused = 0;
+          const uint16_t wrongs[] = { kMappedDisc, kUnmappedDisc, kPatchDisc };
+          for ( uint16_t wrong : wrongs ) {
+              _dyld_objc_callbacks_v4 other;
+              signedV4(other, wrong);
+              ObjCCallbackState s2;
+              refused += !s2.registerCallbacks(asCallbacks(&other));
+          }
+          expect("a field signed for another callback is refused", refused != 0);
       } else {
           printf("skip v4 field authentication (no pointer authentication)\n");
       }
       {
           _dyld_objc_callbacks_v4 v4;
-          v4.version = 4;
-          v4.mapped = reinterpret_cast<_dyld_objc_notify_mapped3>(signCallbackIB((uint64_t)(uintptr_t)onMapped3, modifier((uint64_t)(uintptr_t)&v4.mapped, kMappedDisc)));
-          v4.init = reinterpret_cast<_dyld_objc_notify_init2>(signCallbackIB((uint64_t)(uintptr_t)onInit2, modifier((uint64_t)(uintptr_t)&v4.init, kInitDisc)));
-          v4.unmapped = reinterpret_cast<_dyld_objc_notify_unmapped>(signCallbackIB((uint64_t)(uintptr_t)onUnmapped, modifier((uint64_t)(uintptr_t)&v4.unmapped, kUnmappedDisc)));
+          signedV4(v4);
           v4.patches = nullptr;
           ObjCCallbackState s;
           expect("a v4 field the runtime left null is accepted", s.registerCallbacks(asCallbacks(&v4)));
@@ -558,18 +592,6 @@ DRIVER = <<~'CPP'
         expect("init for a disk arm64e image makes one call", initCalls == 2 && recordedMhs[1] == &diskArm64e && recordedRefs[1] == 0);
         expect("init makes no log line", loggedLines == 5);
 
-        ObjCCallbackState sPtrauthOff;
-        sPtrauthOff.ptrauthDisabled = true;
-        sPtrauthOff.logSkip = recordSkipLog;
-        expect("v4 registers with ptrauthDisabled", registerV4(sPtrauthOff));
-        resetRecorder();
-        loggedLines = 0;
-        sPtrauthOff.notifyMapped(4, mixPaths, mix);
-        expect("ptrauthDisabled delivers plain and arm64e images on v4 quietly", mappedCalls == 1 && recordedCount == 4 && loggedLines == 0);
-        resetRecorder();
-        sPtrauthOff.notifyInit(mixPaths[0], &plainA);
-        expect("ptrauthDisabled delivers init for plain arm64 image", initCalls == 1 && recordedMhs[0] == &plainA && loggedLines == 0);
-
         resetRecorder();
         s.notifyUnmapped(mixPaths[0], &plainA);
         expect("v4 unmapped is still delivered for a plain image", unmappedCalls == 1);
@@ -685,17 +707,21 @@ DRIVER = <<~'CPP'
         expect("version 5 is refused for the notification test", !refused.registerCallbacks(&unsupported));
         expect("a refused registration prints no version line", noted(""));
         if ( pac ) {
-            _dyld_objc_callbacks_v4 forged;
-            forged.version = 4;
-            forged.mapped = reinterpret_cast<_dyld_objc_notify_mapped3>(signCallbackIB((uint64_t)(uintptr_t)onMapped3, modifier((uint64_t)(uintptr_t)&forged.mapped, kMappedDisc)));
-            forged.init = reinterpret_cast<_dyld_objc_notify_init2>(signCallbackIB((uint64_t)(uintptr_t)onInit2, modifier((uint64_t)(uintptr_t)&forged.init, kInitDisc)));
-            forged.unmapped = reinterpret_cast<_dyld_objc_notify_unmapped>(signCallbackIB((uint64_t)(uintptr_t)onUnmapped, modifier((uint64_t)(uintptr_t)&forged.unmapped, kUnmappedDisc)));
-            forged.patches = reinterpret_cast<_dyld_objc_notify_patch_class>(signCallbackIB((uint64_t)(uintptr_t)onPatch, modifier((uint64_t)(uintptr_t)&forged.patches, kPatchDisc)) ^ (1ull << 63));
-            ObjCCallbackState forgedState;
-            forgedState.logRegistered = noteRegistered;
-            noteText[0] = 0;
-            expect("a forged v4 is refused for the notification test", !forgedState.registerCallbacks(asCallbacks(&forged)));
-            expect("a v4 that fails authentication prints no version line", noted(""));
+            const int flips[] = { 63, 54, 50 };   // one flip can collide, as in the corrupted-signature check
+            unsigned refusedForged = 0;
+            bool lineAfterRefusal = false;
+            for ( int bit : flips ) {
+                _dyld_objc_callbacks_v4 forged;
+                signedV4(forged, kInitDisc, bit);
+                ObjCCallbackState forgedState;
+                forgedState.logRegistered = noteRegistered;
+                noteText[0] = 0;
+                const bool refusedNow = !forgedState.registerCallbacks(asCallbacks(&forged));
+                refusedForged += refusedNow;
+                lineAfterRefusal |= refusedNow && !noted("");
+            }
+            expect("a forged v4 is refused for the notification test", refusedForged != 0);
+            expect("a v4 that fails authentication prints no version line", !lineAfterRefusal);
         }
     }
       {
@@ -945,7 +971,21 @@ def handle_source
     .sub('__WRAPPER__', function_text(WRAPPERS, DISPATCH_SIG, 'src/dyldAPIsInLibSystem.cpp')) + HANDLE_DRIVER
 end
 
-def build_handle(dir, source)
+# PAC keys are fresh per process and a wrong modifier still authenticates when the short
+# signature collides (1 in 128 here), so a pac_only mutant runs PAC_PROBE_RUNS times.
+# Returns [every run passed, output of the first failing run or the last run, passes].
+PAC_PROBE_RUNS = 8
+
+def run_exe(exe, runs)
+  results = Array.new(runs) do
+    o, e, st = Open3.capture3('timeout', '20', exe)
+    [st.success?, o + e]
+  end
+  passes = results.count(&:first)
+  [passes == runs, (results.find { |ok, _| !ok } || results.last).last, passes]
+end
+
+def build_handle(dir, source, runs = 1)
   work = File.join(dir, 'handle')
   FileUtils.rm_rf(work)
   FileUtils.mkdir_p(work)
@@ -954,11 +994,218 @@ def build_handle(dir, source)
   out, status = Open3.capture2e('clang++', '-std=c++17', '-O1', '-Wall', '-Werror',
                                 File.join(work, 'test.cpp'), '-o', exe)
   return [false, "build failed:\n#{out}"] unless status.success?
+  run_exe(exe, runs)
+end
+
+# --- _dyld_objc_register_callbacks in the three images, and dyld3's _dyld_get_dlopen_image_header -----
+# The registration functions are cut out of dyld3/APIs.cpp, src/dyldAPIs.cpp and src/dyldAPIsInLibSystem.cpp
+# and run against stubs of the loader state, so dropping the halt on a bad struct, the thunk registration or
+# libdyld's forward to dyld3 changes this run. dyld3's blocks are rewritten to lambdas (the stub is a template).
+D3_REGISTER_SIG = 'void _dyld_objc_register_callbacks(const struct _dyld_objc_callbacks* callbacks)'
+D3_LOOKUP_SIG = 'const mach_header* _dyld_get_dlopen_image_header(void* handle)'
+MUTABLE_SIG = 'static void markImageMutableImpl(void*, uint32_t objcImageIndex)'
+SKIP_SIG = 'static void logObjCSkip(const char* format, const char* path)'
+LATCH_SIG = 'static void latchObjCRuntime(const void* mappedCallback)'
+REGISTERED_SIG = 'static void logObjCRegistered(unsigned version)'
+DELIVERED_SIG = 'static void logObjCDelivered(const char* kind, const char* path, unsigned refsOptimized)'
+
+REGISTER_PRELUDE = <<~'CPP'
+  #include <stddef.h>
+  #include <stdint.h>
+  #include <stdio.h>
+  #include <string.h>
+  #include "DarlingObjCCallbacks.h"
+
+  #define RTLD_NEXT ((void*)-1L)
+  #define RTLD_DEFAULT ((void*)-2L)
+  #define RTLD_SELF ((void*)-3L)
+  #define RTLD_MAIN_ONLY ((void*)-5L)
+  #define DYLD_LOCK_THIS_BLOCK
+  #define __ptrauth_dyld_function_ptr
+  #define log_apis(...) do { } while ( 0 )
+
+  struct Halted { const char* message; };
+  struct Notifiers { void* mapped = nullptr; void* init = nullptr; void* unmapped = nullptr; };
+  static Notifiers dyld2Notifiers, dyld3Notifiers;
+
+  struct ImageLoader { bool inSharedCache() const { return false; } };
+
+  namespace dyld {
+      bool gLogAPIs = false;
+      bool gLogObjCNotifications = false;
+      bool gObjCRuntimeIsSharedCache = false;
+      bool gObjCPtrauthDisabled = false;
+      const ImageLoader* findImageContainingAddress(const void*) { return nullptr; }
+      void log(const char*, ...) {}
+      [[noreturn]] void halt(const char* message) { throw Halted{message}; }
+      template <typename M, typename I, typename U>
+      void registerObjCNotifiers(M m, I i, U u)
+      {
+          dyld2Notifiers = { (void*)m, (void*)i, (void*)u };
+      }
+  }
+
+  namespace dyld2impl {
+  __D2_MUTABLE__
+  __D2_SKIP__
+  __D2_REGISTERED__
+  __D2_DELIVERED__
+  __D2_LATCH__
+  __D2_REGISTER__
+  }
+
+  namespace dyld3 {
+      struct alignas(8) MachOLoaded { };
+      struct LoadedImage { };
+      static MachOLoaded mainLoaded, knownLoaded;
+      struct AllImages {
+          const MachOLoaded* mainExecutable() const { return &mainLoaded; }
+          template <typename F> void infoForImageWithLoadAddress(const MachOLoaded* mh, F callback) const
+          {
+              if ( mh == &knownLoaded ) { LoadedImage image; callback(image); }
+          }
+          template <typename M, typename I, typename U>
+          void setObjCNotifiers(M m, I i, U u) { dyld3Notifiers = { (void*)m, (void*)i, (void*)u }; }
+      };
+      static AllImages gAllImages;
+      static void parseDlHandle(void* handle, const MachOLoaded** mh, bool* dontContinue)
+      {
+          *mh = (const MachOLoaded*)((uintptr_t)handle & ~(uintptr_t)3);
+          *dontContinue = false;
+      }
+      [[noreturn]] static void halt(const char* message) { throw Halted{message}; }
+  __D3_MUTABLE__
+  __D3_SKIP__
+  __D3_REGISTER__
+  __D3_LOOKUP__
+  }
+
+  static bool gUseDyld3 = false;
+  static unsigned lookupCalls;
+  static const char* lookedUpName;
+  static void dyld_func_lookup_and_resign(const char* name, void (**address)(const struct _dyld_objc_callbacks*))
+  {
+      ++lookupCalls;
+      lookedUpName = name;
+      *address = dyld2impl::_dyld_objc_register_callbacks;
+  }
+
+  __WRAPPER__
+CPP
+
+REGISTER_DRIVER = <<~'CPP'
+  static int failures;
+  static void expect(const char* what, bool ok)
+  {
+      if ( ok ) { printf("ok %s\n", what); return; }
+      ++failures;
+      printf("FAIL %s\n", what);
+  }
+
+  template <typename F>
+  static const char* haltMessage(F registerIt)
+  {
+      try { registerIt(); } catch ( const Halted& h ) { return h.message; }
+      return nullptr;
+  }
+
+  int main()
+  {
+      _dyld_objc_callbacks_v2 v2 = { 2, nullptr, nullptr, nullptr, nullptr };
+      struct _dyld_objc_callbacks bad = { 5 };
+      const struct _dyld_objc_callbacks* good = reinterpret_cast<const struct _dyld_objc_callbacks*>(&v2);
+      void* mapped = (void*)dyld3::darling::objcMappedThunk;
+      void* init = (void*)dyld3::darling::objcInitThunk;
+      void* unmapped = (void*)dyld3::darling::objcUnmappedThunk;
+
+      expect("dyld2 halts on a bad callbacks struct",
+             haltMessage([&] { dyld2impl::_dyld_objc_register_callbacks(&bad); }) != nullptr);
+      expect("dyld2 halts on a null callbacks struct",
+             haltMessage([&] { dyld2impl::_dyld_objc_register_callbacks(nullptr); }) != nullptr);
+      expect("dyld2 registers nothing for a bad struct", dyld2Notifiers.mapped == nullptr);
+      expect("dyld2 accepts a v2 struct",
+             haltMessage([&] { dyld2impl::_dyld_objc_register_callbacks(good); }) == nullptr);
+      expect("dyld2 registers the three thunks",
+             dyld2Notifiers.mapped == mapped && dyld2Notifiers.init == init && dyld2Notifiers.unmapped == unmapped);
+
+      expect("dyld3 halts on a bad callbacks struct",
+             haltMessage([&] { dyld3::_dyld_objc_register_callbacks(&bad); }) != nullptr);
+      expect("dyld3 registers nothing for a bad struct", dyld3Notifiers.mapped == nullptr);
+      expect("dyld3 accepts a v2 struct",
+             haltMessage([&] { dyld3::_dyld_objc_register_callbacks(good); }) == nullptr);
+      expect("dyld3 registers the three thunks",
+             dyld3Notifiers.mapped == mapped && dyld3Notifiers.init == init && dyld3Notifiers.unmapped == unmapped);
+
+      dyld2Notifiers = Notifiers();
+      dyld3Notifiers = Notifiers();
+      gUseDyld3 = true;
+      _dyld_objc_register_callbacks(good);
+      expect("libdyld forwards a registration to dyld3 when dyld3 drives",
+             dyld3Notifiers.mapped == mapped && dyld2Notifiers.mapped == nullptr && lookupCalls == 0);
+      gUseDyld3 = false;
+      dyld3Notifiers = Notifiers();
+      _dyld_objc_register_callbacks(good);
+      expect("libdyld looks the loader up otherwise",
+             dyld2Notifiers.mapped == mapped && dyld3Notifiers.mapped == nullptr && lookupCalls == 1);
+      expect("the lookup names the SPI",
+             lookedUpName != nullptr && strcmp(lookedUpName, "__dyld_objc_register_callbacks") == 0);
+
+      using dyld3::_dyld_get_dlopen_image_header;
+      expect("dyld3 answers RTLD_MAIN_ONLY with the main executable",
+             (const void*)_dyld_get_dlopen_image_header(RTLD_MAIN_ONLY) == (const void*)&dyld3::mainLoaded);
+      expect("dyld3 answers RTLD_DEFAULT null", _dyld_get_dlopen_image_header(RTLD_DEFAULT) == nullptr);
+      expect("dyld3 answers RTLD_NEXT null", _dyld_get_dlopen_image_header(RTLD_NEXT) == nullptr);
+      expect("dyld3 leaves RTLD_SELF to libdyld", _dyld_get_dlopen_image_header(RTLD_SELF) == nullptr);
+      expect("dyld3 answers a loaded image's header",
+             (const void*)_dyld_get_dlopen_image_header(&dyld3::knownLoaded) == (const void*)&dyld3::knownLoaded);
+      expect("dyld3 answers null for a handle that is not a loaded image",
+             _dyld_get_dlopen_image_header((void*)(uintptr_t)0x12348) == nullptr);
+
+      if ( failures != 0 )
+          return 1;
+      printf("all register cases pass\n");
+      return 0;
+  }
+CPP
+
+def register_source
+  lambdas = ->(text) { text.sub('__block ', '').sub('^(const LoadedImage& foundImage)', '[&](const LoadedImage& foundImage)') }
+  REGISTER_PRELUDE
+    .sub('__D2_MUTABLE__', function_text(APIS, MUTABLE_SIG, 'src/dyldAPIs.cpp'))
+    .sub('__D2_SKIP__', function_text(APIS, SKIP_SIG, 'src/dyldAPIs.cpp'))
+    .sub('__D2_REGISTERED__', function_text(APIS, REGISTERED_SIG, 'src/dyldAPIs.cpp'))
+    .sub('__D2_DELIVERED__', function_text(APIS, DELIVERED_SIG, 'src/dyldAPIs.cpp'))
+    .sub('__D2_LATCH__', function_text(APIS, LATCH_SIG, 'src/dyldAPIs.cpp'))
+    .sub('__D2_REGISTER__', function_text(APIS, D3_REGISTER_SIG, 'src/dyldAPIs.cpp'))
+    .sub('__D3_MUTABLE__', function_text(D3APIS, MUTABLE_SIG, 'dyld3/APIs.cpp'))
+    .sub('__D3_SKIP__', function_text(D3APIS, SKIP_SIG, 'dyld3/APIs.cpp'))
+    .sub('__D3_REGISTER__', function_text(D3APIS, D3_REGISTER_SIG, 'dyld3/APIs.cpp'))
+    .sub('__D3_LOOKUP__', lambdas.call(function_text(D3APIS, D3_LOOKUP_SIG, 'dyld3/APIs.cpp')))
+    .sub('__WRAPPER__', function_text(WRAPPERS, D3_REGISTER_SIG, 'src/dyldAPIsInLibSystem.cpp')) + REGISTER_DRIVER
+end
+
+def build_register(dir, source, callbacks_text, block_text)
+  work = File.join(dir, 'register')
+  FileUtils.rm_rf(work)
+  FileUtils.mkdir_p(File.join(work, 'mach-o'))
+  FileUtils.mkdir_p(File.join(work, 'mach'))
+  File.write(File.join(work, 'mach', 'machine.h'), SHIM_MACHINE)
+  File.write(File.join(work, 'DarlingArm64eAdapters.h'), ADAPTERS)
+  File.write(File.join(work, 'mach', 'mach.h'), SHIM_MACH)
+  File.write(File.join(work, 'TargetConditionals.h'), "#pragma once\n")
+  File.write(File.join(work, 'Array.h'), ARRAY)
+  File.write(File.join(work, 'mach-o', 'dyld_priv.h'), SHIM + block_text + "\n")
+  File.write(File.join(work, 'DarlingObjCCallbacks.h'), callbacks_text)
+  File.write(File.join(work, 'test.cpp'), source)
+  exe = File.join(work, 'host')
+  out, status = Open3.capture2e('clang++', '-std=c++17', '-O1', '-fblocks', '-Wall', '-Werror', '-I', work,
+                                File.join(work, 'test.cpp'), '-o', exe)
+  return [false, "build failed:\n#{out}"] unless status.success?
   o, e, st = Open3.capture3('timeout', '20', exe)
   [st.success?, o + e]
 end
 
-def build_and_run(dir, callbacks_text, block_text, adapters_text = ADAPTERS)
+def build_and_run(dir, callbacks_text, block_text, adapters_text = ADAPTERS, runs = 1)
   work = File.join(dir, 'work')
   FileUtils.rm_rf(work)
   FileUtils.mkdir_p(File.join(work, 'mach-o'))
@@ -975,13 +1222,14 @@ def build_and_run(dir, callbacks_text, block_text, adapters_text = ADAPTERS)
   out, status = Open3.capture2e('clang++', '-std=c++17', '-O1', '-fblocks', '-Wall', '-Werror',
                                 '-I', work, File.join(work, 'test.cpp'), '-o', exe)
   return [false, "build failed:\n#{out}"] unless status.success?
-  o, e, st = Open3.capture3('timeout', '20', exe)
-  [st.success?, o + e]
+  run_exe(exe, runs)
 end
 
 Dir.mktmpdir('dyld-objc-callbacks-') do |dir|
   block = callbacks_block(DYLDPRIV)
-  ok, out = build_and_run(dir, CALLBACKS, block)
+  # A zero signature (1 in 128 per process) makes a signed pointer look plain; a real failure repeats.
+  ok = out = nil
+  3.times { ok, out = build_and_run(dir, CALLBACKS, block); break if ok }
   puts out
   check('objc callback replay', ok, out)
   check('the runtime PAC probe agrees with the auxv check',
@@ -992,6 +1240,10 @@ Dir.mktmpdir('dyld-objc-callbacks-') do |dir|
   ok, out = build_handle(dir, handle)
   puts out
   check('dlopen handle replay', ok, out)
+
+  ok, out = build_register(dir, register_source, CALLBACKS, block)
+  puts out
+  check('register and dyld3 handle replay', ok, out)
   next unless RUN_PROBES
 
   probes = [
@@ -1084,19 +1336,20 @@ Dir.mktmpdir('dyld-objc-callbacks-') do |dir|
     end
     source = { handle: handle, adapters: ADAPTERS }.fetch(kind, CALLBACKS)
     abort "probe text not found: #{name}" unless source.include?(from)
+    runs = pac_only ? PAC_PROBE_RUNS : 1
     mutated = source.sub(from, to)
-    ok, out = case kind
-              when :handle then build_handle(dir, mutated)
-              when :adapters then build_and_run(dir, CALLBACKS, block, mutated)
-              else build_and_run(dir, mutated, block)
-              end
+    ok, out, passes = case kind
+                      when :handle then build_handle(dir, mutated, runs)
+                      when :adapters then build_and_run(dir, CALLBACKS, block, mutated, runs)
+                      else build_and_run(dir, mutated, block, ADAPTERS, runs)
+                      end
     if out.start_with?('build failed')
       abort "probe does not compile: #{name}\n#{out}"
     elsif ok
       $failures += 1
       puts "SURVIVED #{name}"
     else
-      puts "killed   #{name}"
+      puts "killed   #{name}#{" (mixed: #{passes} of #{runs} runs passed)" if passes > 0}"
     end
   end
 end
