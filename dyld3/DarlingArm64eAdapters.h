@@ -76,7 +76,8 @@ const char* validateAdapterRows(const AdapterRow* rows, size_t count);
 // compares it with the target image); the replacee of an interpose tuple in an arm64e image binds to the same thunk as
 // every other arm64e importer's reference to that symbol, so those match each other, but a plain image's direct reference
 // is the raw function and is not interposed by an arm64e interposer (not tested under a guest). Safe to call from several threads (the thunk cache has its own lock).
-uint64_t adaptedTarget(const char* symbol, uint64_t target, bool targetIsArm64e);
+// *thunkFailed (when given) is set when the table has a row but no thunk could be made, so the raw target is bound and a later call may succeed.
+uint64_t adaptedTarget(const char* symbol, uint64_t target, bool targetIsArm64e, bool* thunkFailed = nullptr);
 
 // ------------------------------------------------------------------------------------------ the opposite direction
 //

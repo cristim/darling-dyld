@@ -2240,9 +2240,10 @@ static void overrideSplitCacheGotSlots()
 				}
 				// the importer is a cache image, which is arm64e; a callback-taking export of a plain image gets a thunk. found is
 				// the exporter's own definition, so unlike a resolved bind it can never be an interposer's address
-				*address = dyld3::darling::adaptedTarget(symbol, found, foundInIsArm64e);
+				bool thunkFailed = false;
+				*address = dyld3::darling::adaptedTarget(symbol, found, foundInIsArm64e, &thunkFailed);
 				// an adapter that found no room for its thunk hands back the raw target: not kept, so a later pass tries again
-				if ( memo && !objcClassName && ((*address != found) || foundInIsArm64e) )
+				if ( memo && !objcClassName && !thunkFailed )
 					verdicts->hits[symbol] = *address;
 				if ( verbose )
 					dyld::log("dyld: patched %s %s -> %s\n", installPath, symbol, foundIn->getPath());

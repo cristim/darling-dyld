@@ -84,8 +84,13 @@ Dir.mktmpdir('patch-info-v4-wiring-') do |dir|
       // The adapters themselves are tested in darling-arm64e-adapters*.rb; here only what the override hands them and what it stores.
       namespace darling {
         const uint64_t kThunkBit = 1ull << 40;
+        inline bool failThunks = false;                                       // the adapter has no room for the thunk of _nothunk
         inline bool cpusubtypeIsArm64e(int subtype) { return subtype == 2; }
-        inline uint64_t adaptedTarget(const char *symbol, uint64_t target, bool targetIsArm64e) { return targetIsArm64e ? target : target | kThunkBit; }
+        inline uint64_t adaptedTarget(const char *symbol, uint64_t target, bool targetIsArm64e, bool *thunkFailed = nullptr) {
+          if (targetIsArm64e) return target;
+          if (!strcmp(symbol, "_norow")) return target;                        // no adapter row: the raw target, nothing failed
+          if (!strcmp(symbol, "_nothunk") && failThunks) { *thunkFailed = true; return target; }   // a row, but no room for the thunk
+          return target | kThunkBit; }
       }
     }
     struct mach_header { int cpusubtype; uint32_t cacheIndex = 0; };   // cacheIndex: where the cache lists the image, for the images that are in it
@@ -576,6 +581,26 @@ Dir.mktmpdir('patch-info-v4-wiring-') do |dir|
         overrideSplitCacheGotSlots();
         CHECK(cache.lastAddress["_nosuchsymbol"] == (0x7000 | dyld3::darling::kThunkBit));
       }
+      // a hit that the adapters leave raw (no row for the symbol) is kept; one whose thunk could not be made is asked again until it can
+      reset(cache); dyld3::darling::failThunks = true; cache.moreNames = {"_norow", "_nothunk"};
+      sAllImages.push_back(image("/usr/lib/libz.1.dylib", true));
+      {
+        ImageLoader *standIn = image("/usr/lib/system/libsystem_kernel.dylib"); standIn->exports["_norow"] = 0xA000; standIn->exports["_nothunk"] = 0xB000;
+        sAllImages.push_back(standIn); sDiskOverridesOfCacheImages.push_back({standIn, 1});
+        overrideSplitCacheGotSlots();
+        CHECK(standIn->lookups == 5 && cache.lastAddress["_norow"] == 0xA000 && cache.lastAddress["_nothunk"] == 0xB000);
+        sAllImages.push_back(image("/usr/lib/system/libsystem_c.dylib", true));
+        overrideSplitCacheGotSlots();
+        CHECK(standIn->lookups == 6);                                       // only _nothunk was searched again
+        dyld3::darling::failThunks = false;
+        sAllImages.push_back(image("/usr/lib/system/libsystem_malloc.dylib", true));
+        overrideSplitCacheGotSlots();
+        CHECK(standIn->lookups == 7 && cache.lastAddress["_nothunk"] == (0xB000 | dyld3::darling::kThunkBit));
+        sAllImages.push_back(image("/usr/lib/system/libsystem_platform.dylib", true));
+        overrideSplitCacheGotSlots();
+        CHECK(standIn->lookups == 7);                                       // the thunk is kept now
+      }
+      cache.moreNames.clear();
       // the siblings change: the first sibling that defines a symbol wins again, and a list of the same size is a different list
       reset(cache);
       sAllImages.push_back(image("/usr/lib/libz.1.dylib", true));

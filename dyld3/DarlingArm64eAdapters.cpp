@@ -623,7 +623,7 @@ static void reportMissingRow(const char* symbol, const char* binder, const char*
 	dyld::warn("arm64e adapters: %s is bound by %s to %s and has no row\n", symbol, binder, bound);
 }
 
-uint64_t adaptedTarget(const char* symbol, uint64_t target, bool targetIsArm64e)
+uint64_t adaptedTarget(const char* symbol, uint64_t target, bool targetIsArm64e, bool* thunkFailed)
 {
 	if ( (sMode == AdapterMode::Off) || targetIsArm64e )
 		return target;
@@ -643,6 +643,8 @@ uint64_t adaptedTarget(const char* symbol, uint64_t target, bool targetIsArm64e)
 	const uint64_t thunk = emitThunk(row, Direction::ArmToPlain, target, 0);
 	if ( thunk == 0 ) {
 		dyld::warn("arm64e adapters: no room for a thunk for %s; it is bound unadapted and calls with a signed pointer fault\n", symbol);
+		if ( thunkFailed != nullptr )
+			*thunkFailed = true;
 		return target;
 	}
 	return thunk;
@@ -846,7 +848,7 @@ void setAdapterMode(AdapterMode) { }
 const AdapterRow* adapterRows(size_t* count) { *count = 0; return kRows; }
 const AdapterRow* findAdapterRow(const char*) { return nullptr; }
 const char* validateAdapterRows(const AdapterRow*, size_t) { return nullptr; }
-uint64_t adaptedTarget(const char*, uint64_t target, bool) { return target; }
+uint64_t adaptedTarget(const char*, uint64_t target, bool, bool*) { return target; }
 static const ReverseRow kReverseRows[] = { { "_unused", 0, false, 0, AdapterStatus::Unsupported, "not arm64" } };
 const ReverseRow* reverseRows(size_t* count) { *count = 0; return kReverseRows; }
 const ReverseRow* findReverseRow(const char*) { return nullptr; }
