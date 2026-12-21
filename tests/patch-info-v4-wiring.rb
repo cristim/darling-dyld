@@ -17,6 +17,7 @@ runtime = File.read("#{root}/dyld3/SharedCacheRuntime.cpp")
 runtime_h = File.read("#{root}/dyld3/SharedCacheRuntime.h")
 override_fn = dyld2[/^static struct \{[^}]*\} sSplitCachePatchTotals;.*?^static void overrideSplitCacheGotSlots\(\).*?^\}/m] or abort 'overrideSplitCacheGotSlots missing'
 verdicts = dyld2[/^struct GotOverrideVerdicts \{.*?^static std::unordered_map<const ImageLoader\*, GotOverrideVerdicts> sGotOverrideVerdicts;/m] or abort 'GotOverrideVerdicts missing'
+forget = dyld2[/^\tsGotOverrideVerdicts\.clear\(\);.*?sDiskOverridesOfCacheImages\.end\(\)\);/m] or abort 'removeImage verdict clear missing'
 record_struct = dyld2_h[/^\tstruct DiskOverrideOfCacheImage \{.*?^\t\};/m] or abort 'DiskOverrideOfCacheImage missing'
 allow_list = runtime[/^static const char\* const kSharedCacheServedOverDisk\[\].*?^bool sharedCachePathIsAllowListed\(.*?^\}/m] or abort 'allow-list code missing'
 allow_decl = runtime_h[/^struct SharedCacheAllowList \{.*?^\};/m] or abort 'SharedCacheAllowList missing'
@@ -63,6 +64,8 @@ Dir.mktmpdir('patch-info-v4-wiring-') do |dir|
     #include <stdlib.h>
     #include <string>
     #include <vector>
+    #include <algorithm>
+    #include <new>
     #include <unordered_map>
     #include <unordered_set>
     #include <map>
@@ -160,6 +163,7 @@ Dir.mktmpdir('patch-info-v4-wiring-') do |dir|
     namespace dyld {
       #{record_struct}
       #{verdicts}
+      struct { bool libSystemInitialized = true; } processInfo, *gProcessInfo = &processInfo;
       ImageLoader::LinkContext gLinkContext; bool gLogCachePolicy = false; bool gObjCPtrauthDisabled = false;
       dyld3::SharedCacheLoadInfo sSharedCacheLoadInfo = {nullptr};
       void *sNotifyObjCMapped = nullptr;                     // objc's mapped notifier: null until the runtime registers
@@ -196,6 +200,10 @@ Dir.mktmpdir('patch-info-v4-wiring-') do |dir|
     // a disk image standing in for cache image `index`, as loadPhase5 records it
     static void shadow(const char *install, uint32_t index) { ImageLoader *i = image(install); sAllImages.push_back(i); sDiskOverridesOfCacheImages.push_back({i, index}); }
     static void reset(DyldSharedCache &cache) { sAllImages.clear(); sDiskOverridesOfCacheImages.clear(); cache.calls.clear(); cache.applied.clear(); sGotOverrideVerdicts.clear(); sCacheImagesSeen.clear(); cache.lastAddress.clear(); cache.byIndex.clear(); sNotifyObjCMapped = nullptr; sClassRedirectLateReported = false; sClassConflictsCount = 0; cache.logOn.clear(); cache.actionNull.clear(); cache.patchedClients.clear(); cache.thunk.clear(); sCacheImagesSeen.clear(); cache.classNames.clear(); cache.moreNames.clear(); cache.error = nullptr; cache.patchInfo = true; logged.clear(); }
+    // removeImage's own text for the records and the verdicts, with the image leaving the process
+    static void unload(ImageLoader *image) { sAllImages.erase(std::remove(sAllImages.begin(), sAllImages.end(), image), sAllImages.end());
+      #{forget}
+    }
     static unsigned summaries() { unsigned n = 0; for (const std::string &l : logged) n += l.find("split cache GOT override: patched=") != std::string::npos; return n; }
 
     int main() {
@@ -568,6 +576,52 @@ Dir.mktmpdir('patch-info-v4-wiring-') do |dir|
         overrideSplitCacheGotSlots();
         CHECK(cache.lastAddress["_nosuchsymbol"] == (0x7000 | dyld3::darling::kThunkBit));
       }
+      // the siblings change: the first sibling that defines a symbol wins again, and a list of the same size is a different list
+      reset(cache);
+      sAllImages.push_back(image("/usr/lib/libz.1.dylib", true));
+      {
+        ImageLoader *standIn = image("/usr/lib/system/libsystem_kernel.dylib"); sAllImages.push_back(standIn); sDiskOverridesOfCacheImages.push_back({standIn, 1});
+        ImageLoader *x1 = image("/usr/lib/system/libsystem_info.dylib"), *x0 = image("/usr/lib/system/libsystem_asl.dylib"), *x2 = image("/usr/lib/system/libsystem_coreservices.dylib");
+        x1->exports["_nosuchsymbol"] = 0x7000; x0->exports["_nosuchsymbol"] = 0x6000; x2->exports["_nosuchsymbol"] = 0x8000;
+        ImageLoader *umbrella = image("/usr/lib/libSystem.B.dylib"); umbrella->reExports = {standIn, x1};
+        for (ImageLoader *i : {x1, x0, x2, umbrella}) sAllImages.push_back(i);
+        overrideSplitCacheGotSlots();
+        CHECK(cache.lastAddress["_nosuchsymbol"] == (0x7000 | dyld3::darling::kThunkBit));
+        unsigned client = 0;
+        auto again = [&]() { const char *clients[] = {"/usr/lib/system/libsystem_c.dylib", "/usr/lib/system/libsystem_malloc.dylib", "/usr/lib/system/libsystem_platform.dylib"}; sAllImages.push_back(image(clients[client++], true)); cache.lastAddress.clear(); overrideSplitCacheGotSlots(); };
+        umbrella->reExports = {standIn, x2};                                // as long as the one before, and not the same
+        again(); CHECK(cache.lastAddress["_nosuchsymbol"] == (0x8000 | dyld3::darling::kThunkBit));
+        umbrella->reExports = {x0, standIn, x1};                            // a longer list with an earlier definer
+        again(); CHECK(cache.lastAddress["_nosuchsymbol"] == (0x6000 | dyld3::darling::kThunkBit));
+      }
+      // an unloaded umbrella and sibling are forgotten: loaders that land at the same addresses with other exports are searched afresh
+      reset(cache);
+      sAllImages.push_back(image("/usr/lib/libz.1.dylib", true));
+      {
+        alignas(ImageLoader) static char slots[2][sizeof(ImageLoader)];
+        ImageLoader *standIn = image("/usr/lib/system/libsystem_kernel.dylib"); sAllImages.push_back(standIn); sDiskOverridesOfCacheImages.push_back({standIn, 1});
+        ImageLoader *sibling = new (slots[0]) ImageLoader; sibling->install = sibling->path = "/usr/lib/system/libsystem_info.dylib"; sibling->exports["_nosuchsymbol"] = 0x7000;
+        ImageLoader *umbrella = new (slots[1]) ImageLoader; umbrella->install = umbrella->path = "/usr/lib/libSystem.B.dylib"; umbrella->reExports = {standIn, sibling};
+        sAllImages.push_back(sibling); sAllImages.push_back(umbrella);
+        overrideSplitCacheGotSlots();
+        CHECK(cache.lastAddress["_nosuchsymbol"] == (0x7000 | dyld3::darling::kThunkBit));
+        unload(umbrella); unload(sibling); sibling->~ImageLoader(); umbrella->~ImageLoader();
+        sibling = new (slots[0]) ImageLoader; sibling->install = sibling->path = "/usr/lib/system/libsystem_info.dylib"; sibling->exports["_nosuchsymbol"] = 0x9000;
+        umbrella = new (slots[1]) ImageLoader; umbrella->install = umbrella->path = "/usr/lib/libSystem.B.dylib"; umbrella->reExports = {standIn, sibling};
+        sAllImages.push_back(sibling); sAllImages.push_back(umbrella);
+        sAllImages.push_back(image("/usr/lib/system/libsystem_c.dylib", true)); cache.lastAddress.clear();
+        overrideSplitCacheGotSlots();
+        CHECK(cache.lastAddress["_nosuchsymbol"] == (0x9000 | dyld3::darling::kThunkBit));
+      }
+      // before libSystem is initialized (the launch pass, on dyld's bump allocator) nothing is kept
+      reset(cache); processInfo.libSystemInitialized = false;
+      sAllImages.push_back(image("/usr/lib/libz.1.dylib", true));
+      {
+        ImageLoader *standIn = image("/usr/lib/system/libsystem_kernel.dylib"); sAllImages.push_back(standIn); sDiskOverridesOfCacheImages.push_back({standIn, 1});
+        overrideSplitCacheGotSlots(); sAllImages.push_back(image("/usr/lib/system/libsystem_c.dylib", true)); overrideSplitCacheGotSlots();
+        CHECK(standIn->lookups == 6 && sGotOverrideVerdicts.empty());
+      }
+      processInfo.libSystemInitialized = true;
 
       printf(failures ? "RESULT failed (%d)\\n" : "RESULT ok\\n", failures);
       return failures != 0;

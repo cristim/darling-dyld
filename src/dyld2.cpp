@@ -2183,7 +2183,11 @@ static void overrideSplitCacheGotSlots()
 		// a real cache leaves thousands of symbols to the cache (an empty libswiftCore stand-in: 3843): one line per exporter, not per symbol
 		struct { uint64_t count; const char* first[3]; } initialUndefined = { 0, { nullptr, nullptr, nullptr } };	// names point into the cache's string table, which stays mapped
 		__block decltype(initialUndefined) undefined = initialUndefined;
-		GotOverrideVerdicts* verdicts = &sGotOverrideVerdicts[image];
+		// Before libSystem is initialized dyld allocates from a bump allocator that never frees and halts on a block over 200 KB: a launch pass
+		// keeps no verdicts (the saving is in the later dlopen passes), and only builds its siblings once.
+		const bool memo = gProcessInfo->libSystemInitialized;
+		GotOverrideVerdicts launchOnly;
+		GotOverrideVerdicts* verdicts = memo ? &sGotOverrideVerdicts[image] : &launchOnly;
 		__block bool siblingsChecked = false;
 		const char* error = cache->overridePatchGotSlots(record.cacheImageIndex, ^(const char* symbol, bool classExport, uint64_t* address) {
 			if ( !siblingsChecked ) {
@@ -2196,7 +2200,7 @@ static void overrideSplitCacheGotSlots()
 				siblingsChecked = true;
 			}
 			const bool objcClassName = classExport && ((strncmp(symbol, "_OBJC_CLASS_$_", 14) == 0) || (strncmp(symbol, "_OBJC_METACLASS_$_", 18) == 0));
-			if ( !objcClassName ) {
+			if ( memo && !objcClassName ) {
 				auto hit = verdicts->hits.find(symbol);
 				if ( hit != verdicts->hits.end() ) {
 					*address = hit->second;
@@ -2237,7 +2241,8 @@ static void overrideSplitCacheGotSlots()
 				// the importer is a cache image, which is arm64e; a callback-taking export of a plain image gets a thunk. found is
 				// the exporter's own definition, so unlike a resolved bind it can never be an interposer's address
 				*address = dyld3::darling::adaptedTarget(symbol, found, foundInIsArm64e);
-				if ( !objcClassName )
+				// an adapter that found no room for its thunk hands back the raw target: not kept, so a later pass tries again
+				if ( memo && !objcClassName && ((*address != found) || foundInIsArm64e) )
 					verdicts->hits[symbol] = *address;
 				if ( verbose )
 					dyld::log("dyld: patched %s %s -> %s\n", installPath, symbol, foundIn->getPath());
@@ -2246,7 +2251,7 @@ static void overrideSplitCacheGotSlots()
 			if ( undefined.count < 3 )
 				undefined.first[undefined.count] = symbol;
 			++undefined.count;
-			if ( !objcClassName )
+			if ( memo && !objcClassName )
 				verdicts->misses.insert(symbol);
 			if ( verbose )
 				dyld::log("dyld: split cache GOT override: neither %s nor a library re-exported with it defines %s, the cache's own definition stays\n", installPath, symbol);
