@@ -25,11 +25,12 @@ reservation = re.search(r"^class DarlingCacheReservation \{.*?^\};", runtime, re
 mapper = re.search(r"^static const uint32_t kDyldSplitMaxFileMappings.*?(?=^#endif // DARLING$)", runtime, re.S | re.M)
 stats = re.search(r"^struct SplitCacheMapStats \{.*?^\};", runtime_h, re.S | re.M)
 auth_mode = re.search(r"^enum SplitCacheAuthMode \{.*?^\};", runtime_h, re.S | re.M)
+rebased_opts = re.search(r"^struct SplitCacheRebasedOptions \{.*?^\};", runtime_h, re.S | re.M)
 helpers = re.search(r"^static const uint32_t kMaxSplitSubCaches.*?^static bool splitCacheTables\(.*?^\}", cache_src, re.S | re.M)
 functions = [re.search(rf"^[^\n]*\bDyldSharedCache::{name}\(.*?^\}}", cache_src, re.S | re.M)
              for name in ("isSplitCache", "forEachRegion", "inCache")]
 immutable = re.search(r"^bool _dyld_is_memory_immutable\(.*?^\}", open(f"{root}/src/dyldAPIs.cpp").read(), re.S | re.M)
-if not (reservation and mapper and stats and auth_mode and helpers and all(functions) and immutable):
+if not (reservation and mapper and stats and auth_mode and rebased_opts and helpers and all(functions) and immutable):
     sys.exit("FAIL: the code to test was not found in dyld3/SharedCacheRuntime.cpp or dyld3/shared-cache/DyldSharedCache.cpp")
 
 prefix = r'''#include <sys/mman.h>
@@ -47,7 +48,13 @@ prefix = r'''#include <sys/mman.h>
 #define DARLING 1
 #define __offsetof offsetof
 enum { VM_PROT_READ = 1, VM_PROT_WRITE = 2, VM_PROT_EXECUTE = 4 };
+#include <sys/file.h>
+#include <sys/resource.h>
+#include <sys/vfs.h>
+#include <dirent.h>
+#include <errno.h>
 #include "dyld_cache_split.h"
+#include "dyld_cache_prerebased.h"
 #if !__GLIBC_PREREQ(2, 38)
 static size_t strlcpy(char* d, const char* s, size_t n) { size_t l = strlen(s); if (n) { size_t c = l < n - 1 ? l : n - 1; memcpy(d, s, c); d[c] = 0; } return l; }
 #endif
@@ -84,12 +91,15 @@ namespace dyld { static bool gLogAPIs = false; static void log(const char*, ...)
                  static const void* imMemorySharedCacheHeader() { return gCache; }
                  static ImageLoader* findImageContainingAddress(const void*) { ++gFindImageCalls; return nullptr; } }
 ''' + helpers.group(0) + "\n" + "\n".join(f.group(0) for f in functions) + "\n" + immutable.group(0) + r'''
+#include <sys/syscall.h>
+// the mapper's owner checks call the Darling syscall entry; this test never passes a pre-rebased directory, so the host kernel is enough
+extern "C" int __linux_syscall(int nr, long a1, long a2, long a3, long a4, long a5, long a6) { long r = ::syscall(nr, a1, a2, a3, a4, a5, a6); return r == -1 ? -errno : (int)r; }
 namespace dyld { static void log(const char* format, ...) { va_list a; va_start(a, format); vprintf(format, a); va_end(a); } }
 namespace dyld3 {
   struct SharedCacheLoadInfo { const DyldSharedCache* loadAddress; long slide; const char* errorMessage; char path[256]; };
   static int open(const char* path, int flags, int mode) { return ::open(path, flags, mode); }
   static inline bool cacheRangeContains(uint64_t s, uint64_t l, uint64_t a, uint64_t z) { return dyld_cache_range_contains(s, l, a, z); }
-''' + auth_mode.group(0) + "\n" + stats.group(0) + "\n" + reservation.group(0) + "\n" + mapper.group(0) + r'''
+''' + auth_mode.group(0) + "\n" + rebased_opts.group(0) + "\n" + stats.group(0) + "\n" + reservation.group(0) + "\n" + mapper.group(0) + r'''
 }
 using namespace dyld3;
 '''
