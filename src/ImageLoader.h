@@ -136,6 +136,8 @@ public:
 namespace dyld {
 	extern __attribute__((noreturn)) void throwf(const char* format, ...)  __attribute__((format(printf, 1, 2)));
 	extern void log(const char* format, ...)  __attribute__((format(printf, 1, 2)));
+	// bumped whenever the set of images, or which of them export symbols to a flat lookup, changes
+	extern uint64_t gFlatLookupGeneration;
 	extern void warn(const char* format, ...)  __attribute__((format(printf, 1, 2)));
 	extern const char* mkstringf(const char* format, ...)  __attribute__((format(printf, 1, 2)));
 #if LOG_BINDINGS

@@ -234,6 +234,7 @@ void ImageLoader::setLeaveMapped()
 void ImageLoader::setHideExports(bool hide)
 {
 	fHideSymbols = hide;
+	dyld::gFlatLookupGeneration++;
 }
 
 bool ImageLoader::hasHiddenExports() const

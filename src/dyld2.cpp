@@ -115,6 +115,8 @@ extern "C" int __fork();
 #include <array>
 #include <algorithm>
 #include <vector>
+#include <string>
+#include <unordered_map>
 
 
 #include "dyld2.h"
@@ -485,6 +487,7 @@ bool								gLogAPIs = false;
 bool								gLogAppAPIs = false;
 #endif
 const struct LibSystemHelpers*		gLibSystemHelpers = NULL;
+uint64_t							gFlatLookupGeneration = 0;
 #if SUPPORT_OLD_CRT_INITIALIZATION
 bool								gRunInitializersOldWay = false;
 #endif
@@ -1709,6 +1712,7 @@ static void addImage(ImageLoader* image)
         uint64_t order = ++sNextImageOrder;
         sAllImages.push_back(image);
         sAllImageOrders.push_back(order);
+        gFlatLookupGeneration++;
         if ( image->getPath() != NULL ) {
             if ( !sImagesByPath.insert(image->getPathHash(), order, image) )
                 dyld::halt("dyld image path index out of memory");
@@ -1775,6 +1779,9 @@ private:
 
 void removeImage(ImageLoader* image)
 {
+	// memoized flat lookups name this image's symbols
+	gFlatLookupGeneration++;
+
 	// if has dtrace DOF section, tell dtrace it is going away, then remove from sImageFilesNeedingDOFUnregistration
 	for (std::vector<RegisteredDOF>::iterator it=sImageFilesNeedingDOFUnregistration.begin(); it != sImageFilesNeedingDOFUnregistration.end(); ) {
 		if ( it->mh == image->machHeader() ) {
@@ -5106,6 +5113,58 @@ bool flatFindExportedSymbol(const char* name, const ImageLoader::Symbol** sym, c
 {
 	return findExportedSymbol(name, false, sym, image);
 }
+
+// dlsym(RTLD_DEFAULT) memo of flatFindExportedSymbol: the walk visits every image's export trie, and
+// a miss visits them all. It holds the (image, symbol) pair, never the address, so resolvers still run
+// per call. Entries are valid for one gFlatLookupGeneration: addImage, removeImage and setHideExports
+// bump it and the next lookup drops the whole table. Nothing is memoized before libSystem is
+// initialized: the static pool dyld allocates from then is small.
+struct FlatLookupMemoEntry {
+	const ImageLoader::Symbol*	sym;
+	const ImageLoader*			image;	// NULL records a miss
+};
+static const size_t kFlatLookupMemoMax = 8192;
+static std::unordered_map<std::string, FlatLookupMemoEntry>* sFlatLookupMemo = NULL;
+static uint64_t sFlatLookupMemoGeneration = 0;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+static OSSpinLock sFlatLookupMemoLock = 0;
+
+bool flatFindExportedSymbolMemo(const char* name, const ImageLoader::Symbol** sym, const ImageLoader** image)
+{
+	if ( (gLibSystemHelpers == NULL) || !gProcessInfo->libSystemInitialized )
+		return flatFindExportedSymbol(name, sym, image);
+
+	const uint64_t generation = gFlatLookupGeneration;
+	const std::string key(name);
+	OSSpinLockLock(&sFlatLookupMemoLock);
+	if ( sFlatLookupMemo == NULL )
+		sFlatLookupMemo = new std::unordered_map<std::string, FlatLookupMemoEntry>();
+	if ( (sFlatLookupMemoGeneration != generation) || (sFlatLookupMemo->size() >= kFlatLookupMemoMax) ) {
+		sFlatLookupMemo->clear();
+		sFlatLookupMemoGeneration = generation;
+	}
+	const auto hit = sFlatLookupMemo->find(key);
+	if ( hit != sFlatLookupMemo->end() ) {
+		const FlatLookupMemoEntry entry = hit->second;
+		OSSpinLockUnlock(&sFlatLookupMemoLock);
+		if ( entry.image == NULL )
+			return false;
+		*sym = entry.sym;
+		*image = entry.image;
+		return true;
+	}
+	OSSpinLockUnlock(&sFlatLookupMemoLock);
+
+	const bool found = flatFindExportedSymbol(name, sym, image);
+	// drop the result if the image set changed while walking
+	OSSpinLockLock(&sFlatLookupMemoLock);
+	if ( sFlatLookupMemoGeneration == generation )
+		(*sFlatLookupMemo)[key] = FlatLookupMemoEntry{ found ? *sym : NULL, found ? *image : NULL };
+	OSSpinLockUnlock(&sFlatLookupMemoLock);
+	return found;
+}
+#pragma clang diagnostic pop
 
 bool findCoalescedExportedSymbol(const char* name, const ImageLoader::Symbol** sym, const ImageLoader** image, ImageLoader::CoalesceNotifier notifier)
 {

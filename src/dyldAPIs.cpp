@@ -1928,7 +1928,7 @@ void* dlsym_internal(void* handle, const char* symbolName, void* callerAddress)
 	
 	// magic "search all" handle
 	if ( handle == RTLD_DEFAULT ) {
-		if ( dyld::flatFindExportedSymbol(underscoredName, &sym, &image) ) {
+		if ( dyld::flatFindExportedSymbolMemo(underscoredName, &sym, &image) ) {
 			CRSetCrashLogMessage(NULL);
 			result = (void*)image->getExportedSymbolAddress(sym, dyld::gLinkContext, NULL, false, underscoredName);
 #if __has_feature(ptrauth_calls) || (defined(DARLING) && defined(__arm64__) && defined(__LP64__))
