@@ -2352,11 +2352,7 @@ bool _dyld_is_preoptimized_objc_image_loaded(uint16_t imageIndex)
 	return false;
 #else
 	const DyldSharedCache* cache = (DyldSharedCache*)dyld::imMemorySharedCacheHeader();
-	if ( cache == nullptr )
-		return false;
-	uint32_t imagesCount;
-	cache->imageTable(imagesCount);
-	if ( !dyld_cache_image_index_valid(imagesCount, imageIndex) )
+	if ( (cache == nullptr) || !dyld_cache_image_index_valid(cache->header.imagesCount, imageIndex) )
 		return false;
 	return dyld::findLoadedImageByInstallPath(cache->getIndexedImagePath(imageIndex)) != nullptr;
 #endif
