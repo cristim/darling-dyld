@@ -153,7 +153,7 @@ int main()
         strcpy(f.bytes + 0x800, "/usr/lib/a.dylib"); strcpy(f.bytes + 0x840, "/usr/lib/b.dylib");
         CHECK(!strcmp(f.cache()->getIndexedImagePath(1), "/usr/lib/b.dylib"));
         CHECK(!strcmp(f.cache()->getIndexedImagePath(0), "/usr/lib/a.dylib"));
-        // the fallback indexes an image array's images, which a split cache lacks, so it answers false without a lookup
+        // the fallback is bounded by header.imagesCount (the legacy image table), which is 0 on a split cache, so it answers false without a lookup
         gMapped = f.cache(); gLoadedPath = "/usr/lib/b.dylib"; gLoadedLookups = 0;
         CHECK(!_dyld_is_preoptimized_objc_image_loaded(0));
         CHECK(!_dyld_is_preoptimized_objc_image_loaded(1));
