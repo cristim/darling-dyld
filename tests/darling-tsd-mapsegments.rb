@@ -11,6 +11,7 @@ PROBES = [
   ['mask weakened', 'dyld3/DarlingTSDIslands.h', 'kMRSRegisterMask = 0xFFFFFFE0U', 'kMRSRegisterMask = 0xFFFFFC00U'],
   ['scan always true', 'dyld3/DarlingTSDIslands.cpp', 'return hit != 0;', 'return hit != 0 || true;'],
   ['clear_cache without rewrite', 'src/ImageLoaderMachO.cpp', 'if (rewritten > 0)', 'if (true)'],
+  ['read gate removed', 'src/ImageLoaderMachO.cpp', '(protection & PROT_READ) == 0 ||', 'false ||'],
   ['scan skipped', 'src/ImageLoaderMachO.cpp', 'dyld3::darling_tsd::containsTPIDRRORead((const uint32_t*)loadAddress, size / sizeof(uint32_t))', 'true'],
 ].freeze
 
@@ -35,9 +36,10 @@ def run_all(root, overrides)
       static int stubMprotect(void* a, size_t l, int p) { ++gMprotect; gLastProt = p; return ::mprotect(a, l, p); }
       static void stubClear(char*, char*) { ++gClear; }
       static bool gForceScan;
+      static int gScanCalls;
       namespace dyld3 { namespace darling_tsd {
         // lets a scenario reach the "scan said yes, nothing was rewritten" path, which real words cannot
-        [[maybe_unused]] static bool stubScan(const uint32_t* w, size_t c) { return gForceScan || containsTPIDRRORead(w, c); }
+        [[maybe_unused]] static bool stubScan(const uint32_t* w, size_t c) { ++gScanCalls; return gForceScan || containsTPIDRRORead(w, c); }
       } }
       #define containsTPIDRRORead stubScan
       #define mprotect stubMprotect
@@ -57,7 +59,7 @@ def run_all(root, overrides)
         for (size_t i = 0; i != page / 4; ++i) p[i] = 0xD503201FU;
         memcpy(p, first, n * 4);
         mprotect(p, page, PROT_READ | PROT_EXEC);
-        gMprotect = gClear = 0;
+        gMprotect = gClear = gScanCalls = 0;
         return p;
       }
       int main() {
@@ -75,6 +77,13 @@ def run_all(root, overrides)
           CHECK(gMprotect == 0 && gClear == 0); }
         { gForceScan = true; void* p = segment(page, nullptr, 0); f.run(rx, p, page); gForceScan = false;
           CHECK(gMprotect == 2 && gClear == 0 && gLastProt == rx); }
+        // execute-only: never read before the writable pass, which still runs
+        { uint32_t lone = dyld3::darling_tsd::kMRSTPIDRRO | 9; void* p = segment(page, &lone, 1); f.run(PROT_EXEC, p, page);
+          CHECK(gScanCalls == 0 && gMprotect == 2 && gClear == 1 && gLastProt == PROT_EXEC); }
+        { void* p = segment(page, nullptr, 0); f.run(PROT_EXEC, p, page);
+          CHECK(gScanCalls == 0 && gMprotect == 2 && gClear == 0 && gLastProt == PROT_EXEC); }
+        { void* p = segment(page, nullptr, 0); f.run(rx, p, page);
+          CHECK(gScanCalls == 1); }
         printf(failures == 0 ? "PASS\\n" : "FAIL\\n");
         return failures != 0;
       }

@@ -2830,8 +2830,9 @@ void ImageLoaderMachO::mapSegments(int fd, uint64_t offsetInFat, uint64_t lenInF
 			}
 #if defined(__aarch64__) || defined(__arm64__)
 			if ( (protection & PROT_EXEC) && loadAddress != MAP_FAILED && size > 0 ) {
-				// read-only scan first: most images have no TPIDRRO_EL0 read, and then need no mprotect or icache work
-				if (dyld3::darling_tsd::containsTPIDRRORead((const uint32_t*)loadAddress, size / sizeof(uint32_t))
+				// read-only scan first: most images have no TPIDRRO_EL0 read, and then need no mprotect or icache work;
+				// an execute-only segment cannot be read, so it goes straight to the writable pass
+				if ( ((protection & PROT_READ) == 0 || dyld3::darling_tsd::containsTPIDRRORead((const uint32_t*)loadAddress, size / sizeof(uint32_t)))
 				    && mprotect(loadAddress, size, PROT_READ | PROT_WRITE) == 0) {
 					size_t rewritten;
 					const bool complete = dyld3::darling_tsd::rewriteDiskTSDReads((uint32_t*)loadAddress, size / sizeof(uint32_t),
