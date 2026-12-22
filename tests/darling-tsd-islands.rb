@@ -4,6 +4,7 @@ require 'tmpdir'
 require 'open3'
 require 'fileutils'
 require 'yaml'
+Process.setrlimit(:CORE, 0)   # mutation probes crash on purpose; no core files (inherited by every child)
 
 root = File.realpath(ARGV.fetch(0))
 run_probes = ARGV.include?('--probes')

@@ -3,6 +3,7 @@
 # usage: ruby tests/darling-tsd-mapsegments.rb REPO [--probes]
 require 'tmpdir'
 require 'open3'
+Process.setrlimit(:CORE, 0)   # mutation probes crash on purpose; no core files (inherited by every child)
 
 root = File.realpath(ARGV.fetch(0))
 abort 'needs an ARM64 host' unless RbConfig::CONFIG['host_cpu'] =~ /aarch64|arm64/
