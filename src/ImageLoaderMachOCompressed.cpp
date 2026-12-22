@@ -49,6 +49,7 @@
 #endif
 #ifdef DARLING
 #include "DarlingCollectMissing.h"
+#include "DarlingBindLog.h"
 #endif
 
 #ifndef BIND_SUBOPCODE_THREADED_SET_JOP
@@ -827,6 +828,16 @@ uintptr_t ImageLoaderMachOCompressed::resolveTwolevel(const LinkContext& context
 }
 
 
+#ifdef DARLING
+static const char* darlingBindLogImageName(const ImageLoader* image)
+{
+	const char* name = image->getInstallPath();
+	if ( (name == NULL) || (name[0] == '\0') || (name[0] == '@') )
+		name = image->getPath();
+	return name;
+}
+#endif
+
 uintptr_t ImageLoaderMachOCompressed::resolve(const LinkContext& context, const char* symbolName, 
 													uint8_t symboFlags, long libraryOrdinal, const ImageLoader** targetImage,
 													DyldSharedCache::DataConstLazyScopedWriter& patcher,
@@ -899,6 +910,11 @@ uintptr_t ImageLoaderMachOCompressed::resolve(const LinkContext& context, const 
 		last->foundIn	= *targetImage;
 		last->result	= symbolAddress;
 	}
+#ifdef DARLING
+	// DARLING_DYLD_LOG_BINDS (dyld3/DarlingBindLog.h): every resolved bind, lazy, non-lazy, weak and chained, passes here
+	if ( dyld3::darling::bindLogEnabled() && (*targetImage != NULL) )
+		dyld3::darling::bindLogRecord(symbolName, darlingBindLogImageName(*targetImage), darlingBindLogImageName(this));
+#endif
 	
 	return symbolAddress;
 }

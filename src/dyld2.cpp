@@ -148,6 +148,7 @@ extern "C" int __fork();
 #endif
 #ifdef DARLING
 #include "DarlingCollectMissing.h"
+#include "DarlingBindLog.h"
 #endif
 #include "StringUtils.h"
 #include "Tracing.h"
@@ -2942,6 +2943,12 @@ static void checkEnvironmentVariables(const char* envp[])
 			ptrauthDisableDecided = true;
 			if ( gLinkContext.allowEnvVarsSharedCache && gLinkContext.allowEnvVarsPath && !issetugid() && !isAtSecureProcess() )
 				ptrauthDisableRequested = true;
+		}
+#endif
+#ifdef DARLING
+		// one line per distinct bind (dyld3/DarlingBindLog.h); same issetugid() reasoning as above
+		else if ( (strncmp(keyEqualsValue, "DARLING_DYLD_LOG_BINDS=", 23) == 0) && gLinkContext.allowEnvVarsPrint && !issetugid() ) {
+			dyld3::darling::bindLogEnable(&keyEqualsValue[23]);
 		}
 #endif
 		else if ( (strncmp(keyEqualsValue, "DARLING_DYLD_", 13) == 0) && gLinkContext.allowEnvVarsPrint ) {
