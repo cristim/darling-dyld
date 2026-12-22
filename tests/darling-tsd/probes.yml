@@ -70,3 +70,6 @@
 - {name: no reopen after a fork, file: DarlingTSDIslands.cpp, from: "(fd >= 0) && (owner != (int)::getpid())", to: "false"}
 # Not killable on the host, by design: a short pwrite on /proc/self/mem cannot be provoked, and this CPU runs the
 # translated code correctly without the `ic ivau` of procSync (its instruction fetch is coherent with the kernel's copy).
+- {name: pre-scan mask weakened, file: DarlingTSDIslands.h, from: "kMRSRegisterMask = 0xFFFFFFE0U", to: "kMRSRegisterMask = 0xFFFFFC00U"}
+- {name: pre-scan tail ignored, file: DarlingTSDIslands.cpp, from: "uint32_t hit = 0;\n    for ( ; k != count; ++k)", to: "uint32_t hit = 0;\n    for ( ; (k != count) && (count == (size_t)-1); ++k)"}
+- {name: pre-scan misses the first word of a chunk, file: DarlingTSDIslands.cpp, from: "for (size_t i = 0; i != chunk; ++i)", to: "for (size_t i = 1; i != chunk; ++i)"}

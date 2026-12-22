@@ -50,3 +50,28 @@ void testDiskRewrite() {
     diskSlot = nullptr;
     CHECK(((Read)code)() == nullptr);
 }
+
+// The read-only pre-scan: true exactly when rewriteDiskTSDReads would rewrite something.
+void testContainsTPIDRRORead() {
+    const uint32_t nop = 0xD503201FU, hit = kMRSTPIDRRO | 9;
+    CHECK(!containsTPIDRRORead(nullptr, 0));
+    for (size_t count : { (size_t)1, (size_t)63, (size_t)64, (size_t)65, (size_t)200 }) {
+        std::vector<uint32_t> clean(count, nop);
+        CHECK(!containsTPIDRRORead(clean.data(), count));
+        // first word, last word, and (past a whole 64-word chunk) the tail
+        for (size_t at : { (size_t)0, count - 1, count > 64 ? (size_t)64 : count - 1 }) {
+            std::vector<uint32_t> code(count, nop);
+            code[at] = hit;
+            CHECK(containsTPIDRRORead(code.data(), count));
+            size_t n = 0;
+            CHECK(rewriteDiskTSDReads(code.data(), count, 0x170, &n) && n == 1);
+            CHECK(!containsTPIDRRORead(code.data(), count));
+        }
+    }
+    // the count bounds the scan
+    { uint32_t code[2] = { nop, hit }; CHECK(!containsTPIDRRORead(code, 1)); }
+    // every register is a hit; one bit off in the opcode part is not (TPIDR_EL0, TPIDRRO_EL0 with a flipped bit)
+    for (uint32_t reg = 0; reg != 32; ++reg) { uint32_t w = kMRSTPIDRRO | reg; CHECK(containsTPIDRRORead(&w, 1)); }
+    for (int bit = 5; bit != 32; ++bit) { uint32_t w = kMRSTPIDRRO ^ (1U << bit); CHECK(!containsTPIDRRORead(&w, 1)); }
+    { std::vector<uint32_t> code(100, kMRSTPIDRRO ^ (1U << 6)); CHECK(!containsTPIDRRORead(code.data(), code.size())); }
+}

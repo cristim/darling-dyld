@@ -364,12 +364,29 @@ Memory ProcSelfMemory::memory()
     return { &fd, procRead, procWrite, procSync };
 }
 
+bool containsTPIDRRORead(const uint32_t* words, size_t count)
+{
+    const size_t chunk = 64;                       // no exit inside a chunk, so the inner loop vectorizes
+    size_t k = 0;
+    for ( ; count - k >= chunk; k += chunk ) {
+        uint32_t hit = 0;
+        for (size_t i = 0; i != chunk; ++i)
+            hit |= (uint32_t)((words[k + i] & kMRSRegisterMask) == kMRSTPIDRRO);
+        if ( hit != 0 )
+            return true;
+    }
+    uint32_t hit = 0;
+    for ( ; k != count; ++k)
+        hit |= (uint32_t)((words[k] & kMRSRegisterMask) == kMRSTPIDRRO);
+    return hit != 0;
+}
+
 bool rewriteDiskTSDReads(uint32_t* instructions, size_t count, unsigned long slotOffset, size_t* rewritten)
 {
     bool complete = true;
     *rewritten = 0;
     for (size_t k = 0; k != count; ++k) {
-        if ( (instructions[k] & 0xFFFFFFE0U) != kMRSTPIDRRO )
+        if ( (instructions[k] & kMRSRegisterMask) != kMRSTPIDRRO )
             continue;
         const uint32_t reg = instructions[k] & 0x1FU;
         instructions[k] = 0xD53BD040U | reg;                                    // mrs Xt, TPIDR_EL0

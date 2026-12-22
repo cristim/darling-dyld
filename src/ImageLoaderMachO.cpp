@@ -2830,7 +2830,9 @@ void ImageLoaderMachO::mapSegments(int fd, uint64_t offsetInFat, uint64_t lenInF
 			}
 #if defined(__aarch64__) || defined(__arm64__)
 			if ( (protection & PROT_EXEC) && loadAddress != MAP_FAILED && size > 0 ) {
-				if (mprotect(loadAddress, size, PROT_READ | PROT_WRITE) == 0) {
+				// read-only scan first: most images have no TPIDRRO_EL0 read, and then need no mprotect or icache work
+				if (dyld3::darling_tsd::containsTPIDRRORead((const uint32_t*)loadAddress, size / sizeof(uint32_t))
+				    && mprotect(loadAddress, size, PROT_READ | PROT_WRITE) == 0) {
 					size_t rewritten;
 					const bool complete = dyld3::darling_tsd::rewriteDiskTSDReads((uint32_t*)loadAddress, size / sizeof(uint32_t),
 					                                                              sys_thread_get_native_tsd_slot_offset(), &rewritten);
@@ -2839,7 +2841,8 @@ void ImageLoaderMachO::mapSegments(int fd, uint64_t offsetInFat, uint64_t lenInF
 					}
 					if (!complete)
 						dyld::throwf("'%s' reads its thread pointer from TPIDRRO_EL0 but the native loader names no TSD slot", this->getPath());
-					__builtin___clear_cache((char*)loadAddress, (char*)loadAddress + size);
+					if (rewritten > 0)
+						__builtin___clear_cache((char*)loadAddress, (char*)loadAddress + size);
 				}
 			}
 #endif

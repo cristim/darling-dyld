@@ -18,6 +18,7 @@ namespace darling_tsd {
 
 enum : uint32_t {
     kMRSTPIDRRO = 0xD53BD060U,      // mrs Xt, TPIDRRO_EL0 (Xt in bits 0-4)
+    kMRSRegisterMask = 0xFFFFFFE0U, // clears the destination register field of an MRS
     kVeneerBytes = 20,
 };
 
@@ -145,6 +146,10 @@ private:
 // reads the Linux thread pointer, not the TSD base, and reports nothing (known issue, not changed here).
 // Returns false, after rewriting everything else, when a read needs the slot and `slotOffset` is not usable.
 bool rewriteDiskTSDReads(uint32_t* instructions, size_t count, unsigned long slotOffset, size_t* rewritten);
+
+// True when any word is `mrs Xt, TPIDRRO_EL0`, i.e. when rewriteDiskTSDReads would rewrite something. Read-only, so
+// the caller can skip the mprotect and icache work on a clean image.
+bool containsTPIDRRORead(const uint32_t* words, size_t count);
 
 }
 }

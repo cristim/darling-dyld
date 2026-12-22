@@ -110,6 +110,7 @@ static void testEncoders() {
 void testPatcher();
 void testNativeRun();
 void testDiskRewrite();
+void testContainsTPIDRRORead();
 void testForkedChild();
 
 int main() {
@@ -119,6 +120,7 @@ int main() {
     testPatcher();
     testNativeRun();
     testDiskRewrite();
+    testContainsTPIDRRORead();
     testForkedChild();
     printf("%d checks, %d failures\n", checks, failures);
     return failures == 0 ? 0 : 1;
