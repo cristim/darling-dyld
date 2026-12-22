@@ -1,0 +1,4 @@
+# Known issues
+
+- `dyld3/APIs.cpp:1263` (`_dyld_is_preoptimized_objc_image_loaded`) bounds by `header.imagesCount` and maps through closure ImageNums, so it would answer false for a split cache. Unreachable today: a split cache forces `sClosureMode = ClosureMode::Off` (`src/dyld2.cpp:7649`), and `gUseDyld3` is set only by dyld3's `entry_setVars` (`dyld3/libdyldEntryVector.cpp:77`).
+- `src/dyldAPIs.cpp:2349` (dyld2 fallback of `_dyld_is_preoptimized_objc_image_loaded`) reads the argument as a cache image index, while libobjc passes an objc header table index (`src/dyldAPIsInLibSystem.cpp:2063-2066`). It is reached only when `gObjCHeaderTable` is null (`:2068`) and answers false for a split cache (`imagesCount` is 0). Do not make it split-aware without reading the index through the header table; tests/split-cache-no-image-array.py pins the false answer.

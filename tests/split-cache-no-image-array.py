@@ -92,9 +92,10 @@ static int gRegionWalks;
 class DyldSharedCache;
 static const DyldSharedCache* gMapped;
 static const char* gLoadedPath;
+static int gLoadedLookups;
 namespace dyld {
 const void* imMemorySharedCacheHeader() { return gMapped; }
-const void* findLoadedImageByInstallPath(const char* path) { return (gLoadedPath != nullptr && !strcmp(path, gLoadedPath)) ? path : nullptr; }
+const void* findLoadedImageByInstallPath(const char* path) { ++gLoadedLookups; return (gLoadedPath != nullptr && !strcmp(path, gLoadedPath)) ? path : nullptr; }
 }
 class DyldSharedCache {
 public:
@@ -152,11 +153,12 @@ int main()
         strcpy(f.bytes + 0x800, "/usr/lib/a.dylib"); strcpy(f.bytes + 0x840, "/usr/lib/b.dylib");
         CHECK(!strcmp(f.cache()->getIndexedImagePath(1), "/usr/lib/b.dylib"));
         CHECK(!strcmp(f.cache()->getIndexedImagePath(0), "/usr/lib/a.dylib"));
-        // libobjc's header-table fallback bounds the index by the table's count, not by the zero imagesCount of a split cache
-        gMapped = f.cache(); gLoadedPath = "/usr/lib/b.dylib";
-        CHECK(_dyld_is_preoptimized_objc_image_loaded(1));
+        // the fallback indexes an image array's images, which a split cache lacks, so it answers false without a lookup
+        gMapped = f.cache(); gLoadedPath = "/usr/lib/b.dylib"; gLoadedLookups = 0;
         CHECK(!_dyld_is_preoptimized_objc_image_loaded(0));
+        CHECK(!_dyld_is_preoptimized_objc_image_loaded(1));
         CHECK(!_dyld_is_preoptimized_objc_image_loaded(2));
+        CHECK(gLoadedLookups == 0);
     }
     // a cache with an image array: the same members read through it and walk the regions
     {
@@ -177,9 +179,14 @@ int main()
         f.cache()->changeDataConstPermissions(0, 3, nullptr);
         CHECK(gRegionWalks == 1 && gProtectCalls == 1);
         CHECK(!strcmp(f.cache()->getIndexedImagePath(0), "/usr/lib/legacy.dylib"));
-        gMapped = f.cache(); gLoadedPath = "/usr/lib/legacy.dylib";
+        gMapped = f.cache(); gLoadedPath = "/usr/lib/legacy.dylib"; gLoadedLookups = 0;
         CHECK(_dyld_is_preoptimized_objc_image_loaded(0));
+        CHECK(gLoadedLookups == 1);
         CHECK(!_dyld_is_preoptimized_objc_image_loaded(1));
+        CHECK(gLoadedLookups == 1);
+        gMapped = nullptr;
+        CHECK(!_dyld_is_preoptimized_objc_image_loaded(0));
+        CHECK(gLoadedLookups == 1);
     }
     if ( failures == 0 )
         printf("split-cache-no-image-array: all checks passed\n");
