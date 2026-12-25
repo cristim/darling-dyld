@@ -1634,11 +1634,22 @@ const uint8_t* DyldSharedCache::objcOptROContent(size_t* sectionSize) const {
     if ( sectionSize != nullptr )
         *sectionSize = 0;
 
-    // Find the objc image
+    // Find the objc image. A split cache has no dyld3 image array, so libobjc is located through
+    // its image table and the array is never read.
     const dyld3::MachOAnalyzer* objcMA = nullptr;
 
     uint32_t imageIndex;
-    if ( hasImagePath("/usr/lib/libobjc.A.dylib", imageIndex) ) {
+    if ( !hasImagePath("/usr/lib/libobjc.A.dylib", imageIndex) )
+        return nullptr;
+    if ( isSplitCache() ) {
+        // hasImagePath decodes the index from the dylibs trie, which is untrusted cache content
+        uint32_t imagesCount;
+        imageTable(imagesCount);
+        if ( imageIndex >= imagesCount )
+            return nullptr;
+        uint64_t mTime, inode;
+        objcMA = (const dyld3::MachOAnalyzer*)getIndexedImageEntry(imageIndex, mTime, inode);
+    } else {
         const dyld3::closure::ImageArray* images = cachedDylibsImageArray();
         if ( images == nullptr )
             return nullptr;     // a split cache has no image array: no objc tables yet
@@ -1646,9 +1657,9 @@ const uint8_t* DyldSharedCache::objcOptROContent(size_t* sectionSize) const {
         if ( image == nullptr )
             return nullptr;
         objcMA = (const dyld3::MachOAnalyzer*)((uintptr_t)this + image->cacheOffset());
-    } else {
-        return nullptr;
     }
+    if ( objcMA == nullptr )
+        return nullptr;
 
     // If we found the objc image, then try to find the read-only data inside.
     __block const uint8_t* objcROContent = nullptr;
@@ -1673,8 +1684,10 @@ const uint8_t* DyldSharedCache::objcOptROContent(size_t* sectionSize) const {
 }
 
 const objc_opt::objc_opt_t* DyldSharedCache::objcOpt() const {
-    const uint8_t* objcROContent = objcOptROContent(nullptr);
-    if (objcROContent == nullptr)
+    size_t objcROSize = 0;
+    const uint8_t* objcROContent = objcOptROContent(&objcROSize);
+    // the section must hold the whole version-16 objc_opt_t the caller will read
+    if ( (objcROContent == nullptr) || (objcROSize < sizeof(objc_opt::objc_opt_t)) )
         return nullptr;
 
     const objc_opt::objc_opt_t* optObjCHeader = (const objc_opt::objc_opt_t*)objcROContent;
@@ -1682,19 +1695,32 @@ const objc_opt::objc_opt_t* DyldSharedCache::objcOpt() const {
 }
 
 const void* DyldSharedCache::objcOptPtrs() const {
-    // Find the objc image
+    // Find the objc image. A split cache has no dyld3 image array, so libobjc is located through
+    // its image table and the array is never read.
     const dyld3::MachOAnalyzer* objcMA = nullptr;
 
     uint32_t imageIndex;
-    if ( hasImagePath("/usr/lib/libobjc.A.dylib", imageIndex) ) {
+    if ( !hasImagePath("/usr/lib/libobjc.A.dylib", imageIndex) )
+        return nullptr;
+    if ( isSplitCache() ) {
+        // hasImagePath decodes the index from the dylibs trie, which is untrusted cache content
+        uint32_t imagesCount;
+        imageTable(imagesCount);
+        if ( imageIndex >= imagesCount )
+            return nullptr;
+        uint64_t mTime, inode;
+        objcMA = (const dyld3::MachOAnalyzer*)getIndexedImageEntry(imageIndex, mTime, inode);
+    } else {
         const dyld3::closure::ImageArray* images = cachedDylibsImageArray();
         if ( images == nullptr )
-            return nullptr;     // a split cache has no image array: no objc tables yet
+            return nullptr;
         const dyld3::closure::Image* image = images->imageForNum(imageIndex+1);
+        if ( image == nullptr )
+            return nullptr;
         objcMA = (const dyld3::MachOAnalyzer*)((uintptr_t)this + image->cacheOffset());
-    } else {
-        return nullptr;
     }
+    if ( objcMA == nullptr )
+        return nullptr;
 
     // If we found the objc image, then try to find the read-only data inside.
     __block const void* objcPointersContent = nullptr;

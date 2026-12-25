@@ -29,7 +29,12 @@ names = [
     r"std::pair<const void\*, uint64_t> DyldSharedCache::getObjCConstantRange\(",
     r"void DyldSharedCache::changeDataConstPermissions\(",
     r"\s*const char\* DyldSharedCache::getIndexedImagePath\(",
+    r"const mach_header\* DyldSharedCache::getIndexedImageEntry\(",
 ]
+apis = open(f"{root}/src/dyldAPIs.cpp").read()
+loaded = re.search(r"^bool _dyld_is_preoptimized_objc_image_loaded\(.*?^\}", apis, re.S | re.M)
+if not loaded:
+    sys.exit("FAIL: _dyld_is_preoptimized_objc_image_loaded was not found in dyldAPIs.cpp")
 members = []
 for name in names:
     m = re.search(r"^" + name + r".*?^\}", src, re.S | re.M)
@@ -44,6 +49,7 @@ harness = r'''
 #include <string.h>
 #include <utility>
 #include "dyld_cache_format.h"
+#include "dyld_objc_queries.h"
 #define TARGET_OS_OSX 1
 #define VM_PROT_WRITE 2
 #define VM_PROT_COPY 0x10
@@ -52,6 +58,7 @@ typedef uintptr_t vm_address_t;
 typedef uintptr_t vm_size_t;
 typedef int kern_return_t;
 #define KERN_SUCCESS 0
+struct mach_header { uint32_t magic; };
 typedef void (*DataConstLogFunc)(const char* format, ...);
 static int gProtectCalls;
 static kern_return_t vm_protect(mach_port_t, vm_address_t, vm_size_t, bool, uint32_t) { ++gProtectCalls; return 0; }
@@ -82,6 +89,14 @@ struct MachOAnalyzer {
 }
 
 static int gRegionWalks;
+class DyldSharedCache;
+static const DyldSharedCache* gMapped;
+static const char* gLoadedPath;
+static int gLoadedLookups;
+namespace dyld {
+const void* imMemorySharedCacheHeader() { return gMapped; }
+const void* findLoadedImageByInstallPath(const char* path) { ++gLoadedLookups; return (gLoadedPath != nullptr && !strcmp(path, gLoadedPath)) ? path : nullptr; }
+}
 class DyldSharedCache {
 public:
     dyld_cache_header header;
@@ -94,13 +109,14 @@ public:
     std::pair<const void*, uint64_t> getObjCConstantRange() const;
     void changeDataConstPermissions(mach_port_t machTask, uint32_t permissions, DataConstLogFunc logFunc) const;
     const char* getIndexedImagePath(uint32_t index) const;
+    const mach_header* getIndexedImageEntry(uint32_t index, uint64_t& mTime, uint64_t& inode) const;
     bool hasImagePath(const char*, uint32_t& index) const { index = 0; return true; }   // the trie names every path image 0
     void forEachRegion(void (^handler)(const void*, uint64_t, uint64_t, uint32_t, uint32_t, uint64_t)) const {
         ++gRegionWalks;
         handler(this, 0x180000000ULL, 0x4000, 3, 3, DYLD_CACHE_MAPPING_CONST_DATA);
     }
 };
-''' + "\n\n".join(members) + r'''
+''' + "\n\n".join(members) + "\n" + loaded.group(0) + r'''
 
 static int failures;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); failures++; } } while (0)
@@ -119,8 +135,13 @@ int main()
         dyld_cache_header& h = f.cache()->header;
         h.mappingOffset = 0x1c8; h.imagesOffsetSplit = 0x400; h.imagesCountSplit = 2; h.dylibsImageArrayAddr = 0;
         CHECK(f.cache()->isSplitCache() && f.cache()->cachedDylibsImageArray() == nullptr);
+        // libobjc is found through the image table (the image array is never read), and an index the table does not hold is refused
+        CHECK(f.cache()->objcOpt() == &gOptContent);
+        CHECK(f.cache()->objcOptPtrs() == gPointerSection);
+        h.imagesCountSplit = 0;
         CHECK(f.cache()->objcOpt() == nullptr);
         CHECK(f.cache()->objcOptPtrs() == nullptr);
+        h.imagesCountSplit = 2;
         std::pair<const void*, uint64_t> r = f.cache()->getObjCConstantRange();
         CHECK(r.first == nullptr && r.second == 0);
         gRegionWalks = gProtectCalls = 0;
@@ -133,6 +154,12 @@ int main()
         strcpy(f.bytes + 0x800, "/usr/lib/a.dylib"); strcpy(f.bytes + 0x840, "/usr/lib/b.dylib");
         CHECK(!strcmp(f.cache()->getIndexedImagePath(1), "/usr/lib/b.dylib"));
         CHECK(!strcmp(f.cache()->getIndexedImagePath(0), "/usr/lib/a.dylib"));
+        // the fallback is bounded by header.imagesCount (the legacy image table), which is 0 on a split cache, so it answers false without a lookup
+        gMapped = f.cache(); gLoadedPath = "/usr/lib/b.dylib"; gLoadedLookups = 0;
+        CHECK(!_dyld_is_preoptimized_objc_image_loaded(0));
+        CHECK(!_dyld_is_preoptimized_objc_image_loaded(1));
+        CHECK(!_dyld_is_preoptimized_objc_image_loaded(2));
+        CHECK(gLoadedLookups == 0);
     }
     // a cache with an image array: the same members read through it and walk the regions
     {
@@ -153,6 +180,14 @@ int main()
         f.cache()->changeDataConstPermissions(0, 3, nullptr);
         CHECK(gRegionWalks == 1 && gProtectCalls == 1);
         CHECK(!strcmp(f.cache()->getIndexedImagePath(0), "/usr/lib/legacy.dylib"));
+        gMapped = f.cache(); gLoadedPath = "/usr/lib/legacy.dylib"; gLoadedLookups = 0;
+        CHECK(_dyld_is_preoptimized_objc_image_loaded(0));
+        CHECK(gLoadedLookups == 1);
+        CHECK(!_dyld_is_preoptimized_objc_image_loaded(1));
+        CHECK(gLoadedLookups == 1);
+        gMapped = nullptr;
+        CHECK(!_dyld_is_preoptimized_objc_image_loaded(0));
+        CHECK(gLoadedLookups == 1);
     }
     if ( failures == 0 )
         printf("split-cache-no-image-array: all checks passed\n");
