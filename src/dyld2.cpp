@@ -4058,7 +4058,8 @@ static void recordDiskOverrideOfCacheImage(const ImageLoader* image, const dyld3
 static const char* pathWithoutRoot(const char* path)
 {
 #if SUPPORT_ROOT_PATH
-	if ( gLinkContext.rootPaths != NULL ) {
+	// iOSMac's root, /System/iOSSupport, is a real directory the cache indexes: a path under it is already a cache path
+	if ( (gLinkContext.rootPaths != NULL) && !gLinkContext.iOSonMac ) {
 		for (const char* const* rootPath = gLinkContext.rootPaths; *rootPath != NULL; ++rootPath) {
 			const size_t rootLen = strlen(*rootPath);
 			if ( (strncmp(path, *rootPath, rootLen) == 0) && (path[rootLen] == '/') )
@@ -4068,6 +4069,47 @@ static const char* pathWithoutRoot(const char* path)
 #endif
 	return path;
 }
+
+
+// A Mac Catalyst process (iOSonMac) puts its root, /System/iOSSupport, in front of a path before it tries the path itself.
+// pathWithoutRoot keeps that root because the cache indexes the iOSSupport images by their full path; this strips it for a
+// caller that has found no such image. Returns path itself when there is no root to strip.
+static const char* pathWithoutIOSMacRoot(const char* path)
+{
+#if SUPPORT_ROOT_PATH
+	if ( (gLinkContext.rootPaths != NULL) && gLinkContext.iOSonMac ) {
+		for (const char* const* rootPath = gLinkContext.rootPaths; *rootPath != NULL; ++rootPath) {
+			const size_t rootLen = strlen(*rootPath);
+			if ( (strncmp(path, *rootPath, rootLen) == 0) && (path[rootLen] == '/') )
+				return &path[rootLen];
+		}
+	}
+#endif
+	return path;
+}
+
+#if !__ppc__ // the ppc dyld has no shared cache
+// The split cache's path table lists the canonical install name and the aliases its builder recorded; a path that reaches
+// a cache image only through directory symlinks (CoreServices.framework/Frameworks/LaunchServices.framework/LaunchServices
+// goes through two) is in neither. Every spelling of a cache image's path has to get the same decision from the policy,
+// so an absolute path that a split cache does not list is resolved through the file system and looked up again. A
+// relative path, a leaf name or an @rpath spelling is never a cache path, and realpath would resolve it against the
+// working directory, so it is looked up as it is. found is the cache's answer, canonical path included; resolved is scratch.
+static bool findInSharedCacheImageBySpelling(const char* path, char (&resolved)[PATH_MAX], dyld3::SharedCacheFindDylibResults& found)
+{
+	const char* const asCacheKnowsIt = pathWithoutRoot(path);
+	if ( dyld3::findInSharedCacheImage(sSharedCacheLoadInfo, asCacheKnowsIt, &found) )
+		return true;
+	if ( (sSharedCacheLoadInfo.loadAddress == nullptr) || !sSharedCacheLoadInfo.loadAddress->isSplitCache() || (path[0] != '/') )
+		return false;
+	if ( realpath(path, resolved) == NULL )
+		return false;
+	const char* const resolvedAsCacheKnowsIt = pathWithoutRoot(resolved);
+	if ( strcmp(resolvedAsCacheKnowsIt, asCacheKnowsIt) == 0 )
+		return false;
+	return dyld3::findInSharedCacheImage(sSharedCacheLoadInfo, resolvedAsCacheKnowsIt, &found);
+}
+#endif
 
 
 // try to open file
@@ -4106,7 +4148,8 @@ static ImageLoader* loadPhase5load(const char* path, const char* orgPath, const 
 #else
 
 	auto findSharedCacheImage = ^() {
-		return dyld3::findInSharedCacheImage(sSharedCacheLoadInfo, pathWithoutRoot(path), &shareCacheResults);
+		char resolved[PATH_MAX];
+		return findInSharedCacheImageBySpelling(path, resolved, shareCacheResults);
 	};
 
 #endif
@@ -4626,8 +4669,20 @@ static ImageLoader* loadPhase1(const char* path, const char* orgPath, const Load
 	bool pathIsInDyldCacheWhichCannotBeOverridden = false;
 #if !__ppc__ // no shared cache
 	if ( sSharedCacheLoadInfo.loadAddress != nullptr ) {
-		pathIsInDyldCacheWhichCannotBeOverridden = sSharedCacheLoadInfo.loadAddress->hasNonOverridablePath(path)
-												|| dyld3::pathIsPinnedToSharedCache(sSharedCacheLoadInfo, path);
+		char resolved[PATH_MAX];
+		dyld3::SharedCacheFindDylibResults found;
+		bool pathIsACachePath = findInSharedCacheImageBySpelling(path, resolved, found);
+		bool pinned = pathIsACachePath && dyld3::pathIsPinnedToSharedCache(sSharedCacheLoadInfo, found);
+		// A Mac Catalyst process tries /System/iOSSupport + path before path itself (loadPhase0). When the cache has no image at
+		// the prefixed spelling, the attempt is for the macOS image at the plain one: it gets the plain one's pin, or a
+		// DYLD_FRAMEWORK_PATH copy of a listed image would be loaded by this first attempt, before the pinned plain spelling is tried.
+		const char* const withoutIOSMacRoot = pathWithoutIOSMacRoot(path);
+		if ( !pathIsACachePath && (withoutIOSMacRoot != path) ) {
+			dyld3::SharedCacheFindDylibResults foundPlain;
+			pinned = findInSharedCacheImageBySpelling(withoutIOSMacRoot, resolved, foundPlain)
+				  && dyld3::pathIsPinnedToSharedCache(sSharedCacheLoadInfo, foundPlain);
+		}
+		pathIsInDyldCacheWhichCannotBeOverridden = sSharedCacheLoadInfo.loadAddress->hasNonOverridablePath(path) || pinned;
 	}
 #endif
 
