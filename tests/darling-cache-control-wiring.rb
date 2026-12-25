@@ -246,7 +246,7 @@ PROBES = [
   ['a FROM_CACHE exact name need not be in the cache', "if ( !dyld3::findInSharedCacheImage(sSharedCacheLoadInfo, entry, &found) )", "if ( false )", :wiring],
   ['a FROM_CACHE alias is accepted', "if ( strcmp(found.pathInCache, entry) != 0 )", "if ( false )", :wiring],
   ['a FROM_CACHE pattern may match nothing', "if ( !any )", "if ( false )", :wiring],
-  ['the start-up check ignores the root', "const char* root = ( gLinkContext.rootPaths != NULL ) ? gLinkContext.rootPaths[0] : \"\";", "const char* root = \"\";", :wiring],
+  ['the start-up check ignores the root', "const char* root = ( (gLinkContext.rootPaths != NULL) && (gLinkContext.rootPaths[0] != NULL) ) ? gLinkContext.rootPaths[0] : \"\";", "const char* root = \"\";", :wiring],
   ['a FROM_DARLING alias is accepted', "(strcmp(found.pathInCache, entry) != 0) )\n\t\t\thalt(mkstringf(\"DARLING_DYLD_FROM_DARLING: '%s' is an alias", "false )\n\t\t\thalt(mkstringf(\"DARLING_DYLD_FROM_DARLING: '%s' is an alias", :wiring],
   ['a FROM_DARLING prefix entry is looked up', "if ( (strchr(entry, '*') != nullptr) || (entry[strlen(entry) - 1] == '/') )\n\t\t\tcontinue;\n\t\t// the cache decides", "if ( (strchr(entry, '*') != nullptr) )\n\t\t\tcontinue;\n\t\t// the cache decides", :wiring],
   ['the pin looks up the rooted path', "bool pathIsACachePath = findInSharedCacheImageBySpelling(path, resolved, found);", "bool pathIsACachePath = dyld3::findInSharedCacheImage(sSharedCacheLoadInfo, path, &found);", :precedence],
@@ -260,7 +260,7 @@ PROBES = [
   ['a missing FROM_DARLING file falls back to the cache', "\tif ( source == dyld3::darling::ImageSource::DarlingFileMissing )\n\t\thalt(", "\tif ( false )\n\t\thalt(", :precedence],
   ['the search-path pin ignores the lists', "return dyld3::darling::imageIsPinnedToCache(dyld3::darling::cacheControl(), found.pathInCache, policyPins);", "return policyPins;", :precedence],
   ['the search-path pin looks at old caches too', "if ( !sSharedCacheLoadInfo.loadAddress->isSplitCache() )\n\t\treturn policyPins;", "if ( false )\n\t\treturn policyPins;", :precedence],
-  ['loadPhase1 ignores the lists', "|| cacheImageIsPinned(path);", "|| dyld3::pathIsPinnedToSharedCache(sSharedCacheLoadInfo, path);", :precedence],
+  ['loadPhase1 ignores the lists', "|| cacheImageIsPinned(path);", "|| false;", :precedence],
 ].freeze
 
 original = File.read("#{root}/src/dyld2.cpp")

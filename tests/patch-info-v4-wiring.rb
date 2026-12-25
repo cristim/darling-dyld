@@ -65,6 +65,7 @@ Dir.mktmpdir('patch-info-v4-wiring-') do |dir|
     static int failures = 0;
     #define CHECK(cond) do { if (!(cond)) { printf("FAIL line %d: %s\\n", __LINE__, #cond); ++failures; } } while (0)
     struct DyldSharedCache;
+    #include "#{root}/dyld3/DarlingCacheControl.cpp"
     namespace dyld3 {
       #{allow_decl}
       #{allow_list}
@@ -479,6 +480,18 @@ Dir.mktmpdir('patch-info-v4-wiring-') do |dir|
       cache.extraNames = {"_OBJC_CLASS_$_Pinned"};
       overrideSplitCacheGotSlots();
       CHECK(cache.lastAddress["_OBJC_CLASS_$_Pinned"] == 0x4200 && clsProv->neverUnload);
+
+      // --- DARLING_DYLD_FROM_DARLING overrides the allow-list skip in overrideSplitCacheGotSlots ---
+      reset(cache);
+      sAllImages.push_back(image("/usr/lib/libSystem.B.dylib", true));
+      shadow("/usr/lib/libz.1.dylib", 3);
+      overrideSplitCacheGotSlots();
+      CHECK(cache.calls.empty());
+      dyld3::darling::cacheControl() = dyld3::darling::CacheControl();
+      CHECK(dyld3::darling::parseImageSelectors("/usr/lib/libz.1.dylib", &dyld3::darling::cacheControl().fromDarling) == nullptr);
+      overrideSplitCacheGotSlots();
+      CHECK(cache.calls.size() == 1 && cache.calls[0] == 3);
+      dyld3::darling::cacheControl() = dyld3::darling::CacheControl();
 
       // --- a reader error halts, naming the exporter and the reason ---
       reset(cache);
