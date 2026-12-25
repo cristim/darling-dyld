@@ -1748,7 +1748,7 @@ const uint8_t* DyldSharedCache::objcOptROContent(size_t* sectionSize) const {
     } else {
         const dyld3::closure::ImageArray* images = cachedDylibsImageArray();
         if ( images == nullptr )
-            return nullptr;     // a split cache has no image array: no objc tables yet
+            return nullptr;
         const dyld3::closure::Image* image = images->imageForNum(imageIndex+1);
         if ( image == nullptr )
             return nullptr;
