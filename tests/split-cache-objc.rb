@@ -16,7 +16,6 @@ require_relative 'split-cache-harness'
 cache_src = File.read("#{root}/dyld3/shared-cache/DyldSharedCache.cpp")
 objc_ro_fn = cache_src[/^const uint8_t\* DyldSharedCache::objcOptROContent\(size_t\* sectionSize\) const \{.*?^\}/m] or abort 'objcOptROContent missing'
 objc_opt_fn = cache_src[/^const objc_opt::objc_opt_t\* DyldSharedCache::objcOpt\(\) const \{.*?^\}/m] or abort 'objcOpt missing'
-objc_ro_fn = cache_src[/^const uint8_t\* DyldSharedCache::objcOptROContent\(size_t\* sectionSize\) const \{.*?^\}/m] or abort 'objcOptROContent missing'
 objc_ptrs_fn = cache_src[/^const void\* DyldSharedCache::objcOptPtrs\(\) const \{.*?^\}/m] or abort 'objcOptPtrs missing'
 
 test_source = lambda do |opt_fn|

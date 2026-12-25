@@ -223,7 +223,7 @@ protected:
 
         bool isDuplicate() const { return duplicate.isDuplicate; }
         uint32_t duplicateCount() const { return (uint32_t)duplicate.count; }
-        uint32_t duplicateIndex() const { return (uint32_t)duplicate.index; }
+        uint64_t duplicateIndex() const { return duplicate.index; }
     };
 
     // objectOffsets[capacity], then the uint32_t duplicate count, then duplicateOffsets[]
@@ -254,7 +254,7 @@ protected:
         // The object appears in more than one header. The duplicates are one array for the whole table,
         // and the table declares its length; a range past that array is cache content contradicting itself.
         uint32_t count = data.duplicateCount();
-        uint32_t first = data.duplicateIndex();
+        uint64_t first = data.duplicateIndex();
         uint32_t total = duplicateCount();
         if ( (first > total) || (count > total - first) )
             return;
@@ -926,7 +926,10 @@ struct objc_headeropt_rw_view_t {
     bool isLoaded(uint32_t index) const {
         if ( (index >= count) || (entsize < sizeof(objc_rw_entry_view_t)) )
             return false;
-        return ((const objc_rw_entry_view_t*)((const uint8_t*)headers + index * entsize))->isLoaded;
+        const uint64_t offset = (uint64_t)index * entsize;
+        if ( offset > (uint64_t)SIZE_MAX )
+            return false;
+        return ((const objc_rw_entry_view_t*)((const uint8_t*)headers + (size_t)offset))->isLoaded;
     }
 };
 

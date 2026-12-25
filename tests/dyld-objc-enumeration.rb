@@ -353,9 +353,9 @@ DRIVER = <<~'CPP'
   }
 
   // Duplicate is isDuplicate:1, index:47, count:16.
-  static void setDuplicate(uint32_t count, uint32_t index)
+  static void setDuplicate(uint32_t count, uint64_t index)
   {
-      write64(tableBase() + kObjectArray, ((uint64_t)count << 48) | ((uint64_t)index << 1) | 1);
+      write64(tableBase() + kObjectArray, ((uint64_t)count << 48) | (index << 1) | 1);
       write32(tableBase() + kDuplicateCount, count);
   }
 
@@ -473,6 +473,15 @@ DRIVER = <<~'CPP'
       resetInvocation();
       enumerateClass("DupFar");
       expect("a duplicate index past the table's duplicate array makes no call", gInvocations == 0);
+
+      beginTable("DupHighIndex");
+      setDuplicate(1, 1ULL << 32);        // truncates to 0 if duplicateIndex() narrows from 47 bits to 32
+      setDuplicateEntry(0, 0x2900, 3);
+      setImages(8);
+      useFixtureTable(kTableOffset, 0);
+      resetInvocation();
+      enumerateClass("DupHighIndex");
+      expect("a duplicate index with high bits set makes no call", gInvocations == 0);
 
       beginTable("WideStride");
       setObject(0x1234, 2);
@@ -810,7 +819,8 @@ Dir.mktmpdir('dyld-objc-enumeration-') do |dir|
     ['a duplicate index past the array is refused',
      "if ( (first > total) || (count > total - first) )\n            return;",
      "if ( (count > total - first) )\n            return;", false],
-    ['the rw entries are spaced by the table stride', 'headers + index * entsize', 'headers + index * sizeof(objc_rw_entry_view_t)', false],
+    ['the rw entries are spaced by the table stride', 'const uint64_t offset = (uint64_t)index * entsize;', 'const uint64_t offset = (uint64_t)index * sizeof(objc_rw_entry_view_t);', false],
+    ['a duplicate index keeps its high bits', 'uint64_t duplicateIndex() const { return duplicate.index; }', 'uint32_t duplicateIndex() const { return (uint32_t)duplicate.index; }', false],
     ['a name must equal the stored string', 'if ( 0 != strcmp(key, result) )', 'if ( result == nullptr )', false],
     ['a duplicate stops when the block asks', "if ( stopObjects )\n                break;",
      "if ( false )\n                break;", false],
