@@ -78,7 +78,7 @@ GATE_PINS = {
                          t.include?("//\tDYLD_PRINT_CACHE_POLICY\t\t\t==> gLogCachePolicy (Darling only)") }],
   policy_extern: ['dyld2.h declares gLogCachePolicy', :hdr, ->(t) { t.match?(/extern bool\s+gLogCachePolicy;/) }],
   policy_gated: ['the cache policy line is printed only under gLogCachePolicy', :dyld2,
-                 ->(t) { t.match?(/\tif \( gLogCachePolicy \) \{\n(?:[^\n]*\n){0,2}\t\tdyld::log\("cache load source %s: policy=%s allow_list=%s\\n", found\.pathInCache \? found\.pathInCache : path,\n\t\t\t\t  source == dyld3::kSharedCacheLoadFromCache \? "cache" : "disk", allowListed \? "hit" : "miss"\);\n\t\}\n/) }],
+                 ->(t) { t.match?(/\tif \( gLogCachePolicy \) \{\n(?:[^\n]*\n){0,2}\t\tdyld::log\("cache load source %s: policy=%s allow_list=%s\\n", found\.pathInCache \? found\.pathInCache : path,\n\t\t\t\t  source == dyld3::darling::ImageSource::Cache \? "cache" : "disk", allowListed \? "hit" : "miss"\);\n\t\}\n/) }],
   policy_man: ['the man page documents DYLD_PRINT_CACHE_POLICY', :man,
                ->(t) { t.match?(/^\.B DYLD_PRINT_CACHE_POLICY$/) && t.match?(/^DYLD_PRINT_CACHE_POLICY$/) }],
   hooks_gated: ['dyldAPIs.cpp installs the notification and skip hooks only under the flag', :apis,
@@ -594,8 +594,8 @@ DRIVER = <<~'CPP'
         registerV4(big);
         resetRecorder();
         big.notifyMapped(130, manyPaths, many);
-        expect("a chunk of only plain images makes no call", mappedCalls == 2 && chunkCounts == 2 && chunkSizes[0] == 64 && chunkSizes[1] == 2);
-        expect("the delivered chunks omit exactly the plain run", recordedCount == 66 && recordedMhs[63] == many[63] && recordedMhs[64] == many[128]);
+        expect("a run of only plain images is omitted", mappedCalls == 1 && chunkCounts == 1 && chunkSizes[0] == 66);
+        expect("the delivered batch omits exactly the plain run", recordedCount == 66 && recordedMhs[63] == many[63] && recordedMhs[64] == many[128]);
     }
     {
         struct mach_header plain = {};
