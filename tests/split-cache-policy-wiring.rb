@@ -34,6 +34,9 @@ Dir.mktmpdir('split-cache-policy-wiring-') do |dir|
     static bool issetugid() { return gSetugid; }
     static const char* sSharedCacheSplitDir;
     static const char* sSharedCacheSplitPolicy;
+    static const char* sSharedCacheSplitRebasedDir;
+    static const char* const kSplitRebasedDefaultDir = "/private/var/db/dyld/split-rebased";
+    static uint8_t __dso_handle;
     bool gEnableSharedCacheDataConst = true;
     struct macho_header { uint32_t cputype, cpusubtype; };
     struct SharedCacheLoadInfo { char path[256]; };
@@ -44,6 +47,9 @@ Dir.mktmpdir('split-cache-policy-wiring-') do |dir|
     static void halt(const char* message) { throw std::string(message); }
     namespace dyld3 {
       struct SplitCacheMapStats {};
+      enum SplitCacheAuthMode { kSplitCacheAuthSign, kSplitCacheAuthLeaveAlone };
+      struct SplitCacheRebasedOptions { const char* dir; uint64_t policyHash; uint8_t dyldUuid[16]; bool optional; };
+      struct MachOFile { bool getUuid(uint8_t u[16]) const { memset(u, 0, 16); return false; } };
       struct SharedCacheFindDylibResults { const char* pathInCache; };
       struct SharedCacheAllowList { const char* const* paths; size_t count; };
       static const SharedCacheAllowList& sharedCacheAllowList() { static const SharedCacheAllowList l = { nullptr, 0 }; return l; }
@@ -54,7 +60,7 @@ Dir.mktmpdir('split-cache-policy-wiring-') do |dir|
       static struct { const char* error = nullptr; size_t line = 0; int calls = 0; std::string path; } policy;
       static const char* loadSplitCachePolicy(const char* path, size_t* line) { ++policy.calls; policy.path = path; *line = policy.line; return policy.error; }
       static struct { bool ok = true; int calls = 0; } mapper;
-      static bool mapSplitCachePrivate(const char*, bool, SharedCacheLoadInfo*, SplitCacheMapStats*) { ++mapper.calls; return mapper.ok; }
+      static bool mapSplitCachePrivate(const char*, bool, SharedCacheLoadInfo*, SplitCacheMapStats*, SplitCacheAuthMode = kSplitCacheAuthSign, const SplitCacheRebasedOptions* = nullptr) { ++mapper.calls; return mapper.ok; }
     }
     static int installCalls;
     static void installSharedCacheGlobalState(bool) { ++installCalls; }
