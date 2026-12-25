@@ -2064,6 +2064,9 @@ static struct { uint64_t patched, missing, unexplained, plainPatched, plainMissi
 // By cache image index: the images an earlier pass has seen in the process (they may have run, so their plain locations are never
 // patched later), and the exporters whose GOT is done.
 static std::vector<bool> sCacheImagesSeen, sCacheExportersDone;
+// By cache image index: the first stand-in that applied exports for that cache image, kept so a later direct override of an
+// already-inherited re-exported child cannot mix GOT slots from one stand-in with plain slots or class verdicts from another.
+static std::vector<const ImageLoader*> sCacheExporterStandIn;
 // By cache image index: 0 unchecked, 1 its stand-in leaves at least one export to the cache, 2 its stand-in covers every export.
 static std::vector<uint8_t> sReplacedKeepsExports;
 // The first verdict on each objc class of an exporter (address 0: no definer): an exporter is entered again for clients that appear later, and
@@ -2124,6 +2127,68 @@ static bool findClassInOtherImages(const ImageLoader* standIn, const char* symbo
 	return false;
 }
 
+struct EffectiveSplitCacheOverride {
+	const ImageLoader*	image;
+	uint32_t			cacheImageIndex;
+	bool				inherited;
+};
+
+static std::vector<EffectiveSplitCacheOverride> collectEffectiveSplitCacheOverrides(const DyldSharedCache* cache, bool verbose)
+{
+	std::vector<EffectiveSplitCacheOverride> result;
+	std::vector<bool> claimed;
+	auto markClaimed = [](std::vector<bool>& set, uint32_t index) {
+		if ( set.size() <= index )
+			set.resize(index + 1, false);
+		set[index] = true;
+	};
+	// Reserve every directly overridden cache image first so parent walks never hijack a child override regardless of order.
+	for (const DiskOverrideOfCacheImage& record : sDiskOverridesOfCacheImages)
+		markClaimed(claimed, record.cacheImageIndex);
+
+	auto* resultPtr = &result;
+	auto* claimedPtr = &claimed;
+	std::vector<uint32_t> worklist;
+	auto* worklistPtr = &worklist;
+	for (const DiskOverrideOfCacheImage& record : sDiskOverridesOfCacheImages) {
+		const char* indexedPath = cache->getIndexedImagePath(record.cacheImageIndex);
+		const bool policyAllowListed = dyld3::sharedCachePathIsAllowListed(indexedPath, dyld3::sharedCacheAllowList());
+		if ( dyld3::darling::imageIsPinnedToCache(dyld3::darling::cacheControl(), indexedPath, policyAllowListed) )
+			continue;
+
+		const ImageLoader* prevStandIn = (record.cacheImageIndex < sCacheExporterStandIn.size()) ? sCacheExporterStandIn[record.cacheImageIndex] : nullptr;
+		const ImageLoader* standIn = record.image;
+		if ( (prevStandIn != nullptr) && (prevStandIn != standIn) ) {
+			if ( verbose )
+				dyld::log("dyld: split cache override: %s keeps earlier stand-in %s (late override %s skipped)\n",
+						  indexedPath ? indexedPath : "(unknown)", prevStandIn->getInstallPath(), standIn->getInstallPath());
+			standIn = prevStandIn;
+		}
+
+		result.push_back({ standIn, record.cacheImageIndex, false });
+		worklist.clear();
+		worklist.push_back(record.cacheImageIndex);
+		for (size_t wi = 0; wi < worklist.size(); ++wi) {
+			cache->forEachReExportedImage(worklist[wi], ^(uint32_t childIndex) {
+				if ( (childIndex < claimedPtr->size()) && (*claimedPtr)[childIndex] )
+					return;
+				markClaimed(*claimedPtr, childIndex);
+
+				const char* childPath = cache->getIndexedImagePath(childIndex);
+				const bool childAllowListed = dyld3::sharedCachePathIsAllowListed(childPath, dyld3::sharedCacheAllowList());
+				if ( dyld3::darling::imageIsPinnedToCache(dyld3::darling::cacheControl(), childPath, childAllowListed) )
+					return;
+
+				const ImageLoader* childPrev = (childIndex < sCacheExporterStandIn.size()) ? sCacheExporterStandIn[childIndex] : nullptr;
+				const ImageLoader* childStandIn = (childPrev != nullptr) ? childPrev : standIn;
+				resultPtr->push_back({ childStandIn, childIndex, true });
+				worklistPtr->push_back(childIndex);
+			});
+		}
+	}
+	return result;
+}
+
 // The images of a split cache import through its coalesced GOT, whose slots the mapper has signed to the cache's own
 // exporters. For every cache exporter that this process provides from disk (the records loadPhase5 keeps of a disk
 // image standing in for a cache image), point the slots of the symbols it exports at the loaded image's definitions.
@@ -2170,12 +2235,9 @@ static void overrideSplitCacheGotSlots()
 	// definition), so its own pointers to replaced exporters (a __cfstring isa) must be Darling's too: it is a client like a loaded cache image.
 	// One whose stand-in defines every export is unreachable and costs nothing. An objc class the stand-in lacks does not count: it is nil or another image's.
 	std::vector<bool> replacedOnly(clientActions.size(), false);
-	for (const DiskOverrideOfCacheImage& record : sDiskOverridesOfCacheImages) {
+	const std::vector<EffectiveSplitCacheOverride> effectiveOverrides = collectEffectiveSplitCacheOverrides(cache, verbose);
+	for (const EffectiveSplitCacheOverride& record : effectiveOverrides) {
 		const uint32_t index = record.cacheImageIndex;
-		const char* indexedPath = cache->getIndexedImagePath(index);
-		const bool policyAllowListed = dyld3::sharedCachePathIsAllowListed(indexedPath, dyld3::sharedCacheAllowList());
-		if ( dyld3::darling::imageIsPinnedToCache(dyld3::darling::cacheControl(), indexedPath, policyAllowListed) )
-			continue;
 		if ( sReplacedKeepsExports.size() <= index )
 			sReplacedKeepsExports.resize(index + 1, 0);
 		if ( sReplacedKeepsExports[index] == 0 ) {
@@ -2220,13 +2282,10 @@ static void overrideSplitCacheGotSlots()
 	const size_t actionCount = clientActions.size();
 	int (^clientAction)(uint32_t) = ^(uint32_t client) { return (client < actionCount) ? (int)actions[client] : (int)DyldSharedCache::kPlainClientIgnore; };
 	int (^launchAction)(uint32_t) = ^(uint32_t client) { return (client < actionCount) ? (int)allActions[client] : (int)DyldSharedCache::kPlainClientIgnore; };
-	for (const DiskOverrideOfCacheImage& record : sDiskOverridesOfCacheImages) {
+	for (const EffectiveSplitCacheOverride& record : effectiveOverrides) {
 		const ImageLoader* image = record.image;
 		const char* installPath = image->getInstallPath();
-		const char* indexedPath = cache->getIndexedImagePath(record.cacheImageIndex);
-		const bool policyAllowListed = dyld3::sharedCachePathIsAllowListed(indexedPath, dyld3::sharedCacheAllowList());
-		if ( dyld3::darling::imageIsPinnedToCache(dyld3::darling::cacheControl(), indexedPath, policyAllowListed) )
-			continue;
+		const char* cachePath = record.inherited ? cache->getIndexedImagePath(record.cacheImageIndex) : nullptr;
 		DyldSharedCache::PatchOverrideStats stats;
 		__block std::vector<const ImageLoader*> siblings;
 		__block bool siblingsBuilt = false;
@@ -2306,28 +2365,48 @@ static void overrideSplitCacheGotSlots()
 				// cache GOT/plain slots (and class verdicts) keep pointing into foundIn for the life of the process
 				if ( foundIn != image )
 					const_cast<ImageLoader*>(foundIn)->setNeverUnload();
-				if ( verbose )
-					dyld::log("dyld: patched %s %s -> %s\n", installPath, symbol, foundIn->getPath());
+				if ( verbose ) {
+					if ( cachePath != nullptr )
+						dyld::log("dyld: patched %s (for %s) %s -> %s\n", installPath, cachePath, symbol, foundIn->getPath());
+					else
+						dyld::log("dyld: patched %s %s -> %s\n", installPath, symbol, foundIn->getPath());
+				}
 				return true;
 			}
-			if ( verbose )
-				dyld::log("dyld: split cache GOT override: %s does not export %s, the cache's pointer stays\n", installPath, symbol);
+			if ( verbose ) {
+				if ( cachePath != nullptr )
+					dyld::log("dyld: split cache GOT override: %s (for %s) does not export %s, the cache's pointer stays\n", installPath, cachePath, symbol);
+				else
+					dyld::log("dyld: split cache GOT override: %s does not export %s, the cache's pointer stays\n", installPath, symbol);
+			}
 			return false;
 		}, (done && !anyNewClient) ? (int (^)(uint32_t))nullptr : (gLinkContext.linkingMainExecutable && !done) ? launchAction : clientAction, verbose ? &dyld::log : nullptr, &stats);
 		if ( error != nullptr )
-			halt(mkstringf("split cache GOT override of '%s': %s\n", installPath, error));
+			halt(cachePath != nullptr ? mkstringf("split cache GOT override of '%s (for %s)': %s\n", installPath, cachePath, error)
+									  : mkstringf("split cache GOT override of '%s': %s\n", installPath, error));
 		if ( sCacheExportersDone.size() <= record.cacheImageIndex )
 			sCacheExportersDone.resize(record.cacheImageIndex + 1, false);
 		sCacheExportersDone[record.cacheImageIndex] = true;
+		if ( sCacheExporterStandIn.size() <= record.cacheImageIndex )
+			sCacheExporterStandIn.resize(record.cacheImageIndex + 1, nullptr);
+		if ( sCacheExporterStandIn[record.cacheImageIndex] == nullptr )
+			sCacheExporterStandIn[record.cacheImageIndex] = image;
 		sSplitCachePatchTotals.plainPatched += stats.plainPatched;
 		sSplitCachePatchTotals.plainMissing += stats.plainMissing;
 		sSplitCachePatchTotals.plainUnexplained += stats.plainUnexplained;
 		newUnexplained += stats.plainUnexplained;
 		plainWork += stats.plainSlots;
 		// dyld::log only, as below
-		if ( (stats.plainClientsRunning != 0) && verbose )
-			dyld::log("dyld: split cache plain override: %s: %llu cache image(s) seen by an earlier pass keep the cache's own pointers to its exports (the clients seen earlier: %llu loaded, %llu replaced)\n",
-					  installPath, (unsigned long long)stats.plainClientsRunning, (unsigned long long)(runningClients - runningReplaced), (unsigned long long)runningReplaced);
+		if ( (stats.plainClientsRunning != 0) && verbose ) {
+			if ( cachePath != nullptr )
+				dyld::log("dyld: split cache plain override: %s (for %s): %llu cache image(s) seen by an earlier pass keep the cache's own pointers to its exports (the clients seen earlier: %llu loaded, %llu replaced)\n",
+						  installPath, cachePath, (unsigned long long)stats.plainClientsRunning, (unsigned long long)(runningClients - runningReplaced), (unsigned long long)runningReplaced);
+			else
+				dyld::log("dyld: split cache plain override: %s: %llu cache image(s) seen by an earlier pass keep the cache's own pointers to its exports (the clients seen earlier: %llu loaded, %llu replaced)\n",
+						  installPath, (unsigned long long)stats.plainClientsRunning, (unsigned long long)(runningClients - runningReplaced), (unsigned long long)runningReplaced);
+		}
+		if ( stats.plainPatched != 0 )
+			const_cast<ImageLoader*>(image)->setNeverUnload();
 		if ( stats.alreadyApplied )
 			continue;
 		// the cache applies an exporter once: a reloaded copy at another address would find its slots already done

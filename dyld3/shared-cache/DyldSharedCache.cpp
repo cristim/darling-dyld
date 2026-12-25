@@ -511,6 +511,75 @@ const mach_header* DyldSharedCache::getIndexedImageEntry(uint32_t index, uint64_
     return (char*)this + dylibs[index].pathFileOffset;
 }
 
+void DyldSharedCache::forEachReExportedImage(uint32_t imageIndex, void (^handler)(uint32_t childImageIndex)) const
+{
+    uint32_t imagesCount = 0;
+    const dyld_cache_image_info* dylibs = imageTable(imagesCount);
+    if ( (dylibs == nullptr) || (imageIndex >= imagesCount) )
+        return;
+
+    bool readOnly = false;
+    if ( !inCache(&dylibs[imageIndex], sizeof(dyld_cache_image_info), readOnly) )
+        return;
+
+    uint64_t baseAddr = 0;
+    if ( dyld_cache_header_is_split(header) ) {
+        baseAddr = header.sharedRegionStart;
+    }
+    else {
+        if ( (header.mappingCount == 0) || (header.mappingOffset < 0x20) || (header.mappingOffset > 0x1000) )
+            return;
+        const dyld_cache_mapping_info* mappings = (const dyld_cache_mapping_info*)((const char*)this + header.mappingOffset);
+        if ( !inCache(mappings, sizeof(dyld_cache_mapping_info), readOnly) || (mappings[0].fileOffset != 0) )
+            return;
+        baseAddr = mappings[0].address;
+    }
+
+    const uint64_t imageAddr = dylibs[imageIndex].address;
+    if ( imageAddr < baseAddr )
+        return;
+    const mach_header* mh = (const mach_header*)((const uint8_t*)this + (imageAddr - baseAddr));
+    if ( (((uintptr_t)mh % alignof(uint32_t)) != 0) || !inCache(mh, sizeof(mach_header), readOnly) )
+        return;
+
+    size_t headerSize = 0;
+    if ( mh->magic == MH_MAGIC_64 )
+        headerSize = sizeof(mach_header_64);
+    else if ( mh->magic == MH_MAGIC )
+        headerSize = sizeof(mach_header);
+    else
+        return;
+
+    if ( !inCache(mh, headerSize, readOnly) )
+        return;
+    if ( (mh->sizeofcmds > (SIZE_MAX - headerSize)) || !inCache(mh, headerSize + mh->sizeofcmds, readOnly) )
+        return;
+
+    const uint8_t* cmdsStart = (const uint8_t*)mh + headerSize;
+    const uint8_t* cmdsEnd = cmdsStart + mh->sizeofcmds;
+    const uint8_t* p = cmdsStart;
+    for (uint32_t i = 0; i < mh->ncmds; ++i) {
+        if ( (size_t)(cmdsEnd - p) < sizeof(load_command) )
+            return;
+        const load_command* cmd = (const load_command*)p;
+        if ( (cmd->cmdsize < sizeof(load_command)) || ((cmd->cmdsize % alignof(uint32_t)) != 0) || (cmd->cmdsize > (size_t)(cmdsEnd - p)) )
+            return;
+        if ( (cmd->cmd == LC_REEXPORT_DYLIB) && (cmd->cmdsize >= sizeof(dylib_command)) ) {
+            const dylib_command* dylibCmd = (const dylib_command*)cmd;
+            const uint32_t nameOff = dylibCmd->dylib.name.offset;
+            if ( (nameOff >= sizeof(dylib_command)) && (nameOff < cmd->cmdsize) ) {
+                const char* loadPath = (const char*)cmd + nameOff;
+                if ( memchr(loadPath, '\0', cmd->cmdsize - nameOff) != nullptr ) {
+                    uint32_t childIndex = 0;
+                    if ( hasImagePath(loadPath, childIndex) && (childIndex < imagesCount) )
+                        handler(childIndex);
+                }
+            }
+        }
+        p += cmd->cmdsize;
+    }
+}
+
 void DyldSharedCache::forEachImageTextSegment(void (^handler)(uint64_t loadAddressUnslid, uint64_t textSegmentSize, const uuid_t dylibUUID, const char* installName, bool& stop)) const
 {
     // check for old cache without imagesText array

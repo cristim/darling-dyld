@@ -244,6 +244,11 @@ public:
     //
     const char*         getIndexedImagePath(uint32_t index) const;
 
+    //
+    // Calls handler with the cache image index of each cached LC_REEXPORT_DYLIB dependent.
+    //
+    void                forEachReExportedImage(uint32_t imageIndex, void (^handler)(uint32_t childImageIndex)) const;
+
 #if BUILDING_LIBDYLD
     //
     // Get the canonical (dylib) path for a given path, which may be a symlink to something in the cache
