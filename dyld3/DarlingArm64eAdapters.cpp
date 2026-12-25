@@ -378,11 +378,14 @@ static BlockLiteral* mirrorOfGlobalBlock(const BlockLiteral* block, uint64_t pla
 	}
 	if ( (entry == nullptr) && (sMirrorCount == sMirrorCapacity) ) {
 		const size_t capacity = sMirrorCapacity ? 2 * sMirrorCapacity : 64;
-		Mirror* grown = (Mirror*)realloc(sMirrors, capacity * sizeof(Mirror));
+		Mirror* grown = (Mirror*)malloc(capacity * sizeof(Mirror));
 		if ( grown == nullptr ) {
 			dyld::warn("arm64e adapters: no memory for the mirrors of %lu global blocks\n", (unsigned long)capacity);
 			__builtin_trap();
 		}
+		if ( (sMirrors != nullptr) && (sMirrorCount != 0) )
+			memcpy(grown, sMirrors, sMirrorCount * sizeof(Mirror));
+		free(sMirrors);
 		sMirrors = grown;
 		sMirrorCapacity = capacity;
 	}
