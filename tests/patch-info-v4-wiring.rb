@@ -88,10 +88,16 @@ Dir.mktmpdir('patch-info-v4-wiring-') do |dir|
       const char *archName() const { return arch.c_str(); }
       std::vector<std::string> images = {"/usr/lib/libSystem.B.dylib", "/usr/lib/system/libsystem_kernel.dylib", "/usr/lib/system/libsystem_c.dylib", "/usr/lib/libz.1.dylib", "/usr/lib/system/libsystem_malloc.dylib", "/usr/lib/system/libsystem_platform.dylib"};
       mutable std::vector<uint32_t> calls; mutable std::set<uint32_t> applied;
+      std::map<uint32_t, std::vector<uint32_t>> reExports;
       const char *error = nullptr;                 // what overridePatchGotSlots returns for index 2
       bool hasPatchInfoV4() const { return patchInfo; }
       const char *getIndexedImagePath(uint32_t i) const { return images[i].c_str(); }
       bool findMachHeaderImageIndex(const mach_header *mh, uint32_t &index) const { index = mh->cacheIndex; return true; }
+      void forEachReExportedImage(uint32_t i, void (^handler)(uint32_t)) const {
+        auto it = reExports.find(i);
+        if (it == reExports.end()) return;
+        for (uint32_t child : it->second) handler(child);
+      }
       // Every image of the cache is a client of every exporter, with one plain location per symbol. Symbols the exporter has in its GOT: two the loaded
       // image defines and one it does not; index 4 has two unexplained slots, and index 5 only a refused plain location, per client to patch.
       const char *overridePatchGotSlots(uint32_t index, bool (^resolve)(const char *symbol, uint64_t *address), int (^clientAction)(uint32_t), DataConstLogFunc logFunc, PatchOverrideStats *s) const {
@@ -115,7 +121,7 @@ Dir.mktmpdir('patch-info-v4-wiring-') do |dir|
           uint64_t address = 0;
           if (wasApplied && patchClients == 0) break;
           const bool found = resolve(name, &address);
-          if (found) lastAddress[name] = address; else failed.push_back(name);
+          if (found) { lastAddress[name] = address; lastAddressByIndex[index][name] = address; } else failed.push_back(name);
           if (!wasApplied) { ++s->exports; s->slots += 2; if (found) s->patched += 2; else { ++s->missingExports; s->missingSlots += 2; } }
           s->plainSlots += patchClients; (found ? s->plainPatched : s->plainMissing) += patchClients;
         }
@@ -131,7 +137,7 @@ Dir.mktmpdir('patch-info-v4-wiring-') do |dir|
       bool nonKind8Class = false;
       mutable unsigned coverageChecks = 0;
       mutable std::vector<std::vector<int>> actionsOf;   // per call: the verdict for every image of the cache
-      bool extraFirst = false; std::vector<std::string> extraNames; mutable std::vector<std::string> failed; bool failedHas(const char *n) const { for (const std::string &f : failed) if (f == n) return true; return false; } mutable std::map<std::string, uint64_t> lastAddress; mutable std::vector<bool> logOn, actionNull; mutable std::vector<uint64_t> patchedClients;
+      bool extraFirst = false; std::vector<std::string> extraNames; mutable std::vector<std::string> failed; bool failedHas(const char *n) const { for (const std::string &f : failed) if (f == n) return true; return false; } mutable std::map<std::string, uint64_t> lastAddress; mutable std::map<uint32_t, std::map<std::string, uint64_t>> lastAddressByIndex; mutable std::vector<bool> logOn, actionNull; mutable std::vector<uint64_t> patchedClients;
     };
     struct ImageLoader {
       struct LinkContext { bool verboseMapping = false; bool linkingMainExecutable = false; };
@@ -178,7 +184,7 @@ Dir.mktmpdir('patch-info-v4-wiring-') do |dir|
     }
     // a disk image standing in for cache image `index`, as loadPhase5 records it
     static void shadow(const char *install, uint32_t index) { ImageLoader *i = image(install); sAllImages.push_back(i); sDiskOverridesOfCacheImages.push_back({i, index}); }
-    static void reset(DyldSharedCache &cache) { sAllImages.clear(); sDiskOverridesOfCacheImages.clear(); cache.calls.clear(); cache.applied.clear(); cache.lastAddress.clear(); cache.failed.clear(); cache.extraNames.clear(); cache.extraFirst = false; sSplitCacheClassVerdicts.clear(); sGotOverrideVerdicts.clear(); processInfo.libSystemInitialized = false; gLinkContext.linkingMainExecutable = false; sNotifyObjCMapped = nullptr; cache.logOn.clear(); cache.actionNull.clear(); cache.patchedClients.clear(); cache.actionsOf.clear(); cache.coverageChecks = 0; cache.nonKind8Class = false; sReplacedKeepsExports.clear(); sCacheImagesSeen.clear(); sCacheExportersDone.clear(); cache.error = nullptr; cache.patchInfo = true; cache.arch = "arm64e"; logged.clear(); }
+    static void reset(DyldSharedCache &cache) { sAllImages.clear(); sDiskOverridesOfCacheImages.clear(); cache.calls.clear(); cache.applied.clear(); cache.reExports.clear(); cache.lastAddress.clear(); cache.lastAddressByIndex.clear(); cache.failed.clear(); cache.extraNames.clear(); cache.extraFirst = false; sSplitCacheClassVerdicts.clear(); sGotOverrideVerdicts.clear(); processInfo.libSystemInitialized = false; gLinkContext.linkingMainExecutable = false; sNotifyObjCMapped = nullptr; cache.logOn.clear(); cache.actionNull.clear(); cache.patchedClients.clear(); cache.actionsOf.clear(); cache.coverageChecks = 0; cache.nonKind8Class = false; sReplacedKeepsExports.clear(); sCacheImagesSeen.clear(); sCacheExportersDone.clear(); sCacheExporterStandIn.clear(); cache.error = nullptr; cache.patchInfo = true; cache.arch = "arm64e"; logged.clear(); }
     static unsigned summaries() { unsigned n = 0; for (const std::string &l : logged) n += l.find("split cache GOT override: patched=") != std::string::npos; return n; }
 
     int main() {
@@ -599,6 +605,153 @@ Dir.mktmpdir('patch-info-v4-wiring-') do |dir|
       { const std::vector<int> want = {DyldSharedCache::kPlainClientPatch, DyldSharedCache::kPlainClientIgnore, DyldSharedCache::kPlainClientIgnore, DyldSharedCache::kPlainClientPatch, DyldSharedCache::kPlainClientIgnore, DyldSharedCache::kPlainClientIgnore};
         CHECK(!cache.actionsOf.empty() && cache.actionsOf[0] == want); }
       dyld3::darling::cacheControl() = dyld3::darling::CacheControl();
+
+      // --- cached LC_REEXPORT_DYLIB children inherit the parent stand-in (transitive, cycles/diamonds, direct overrides, pins, dlopen clients) ---
+      // 1-level child: both parent (1) and child (2) are patched, and both are checked in sReplacedKeepsExports
+      reset(cache);
+      sAllImages.push_back(image("/usr/lib/libz.1.dylib", true));
+      cache.reExports[1] = {2};
+      shadow("/usr/lib/system/libsystem_kernel.dylib", 1);
+      overrideSplitCacheGotSlots();
+      CHECK((cache.calls == std::vector<uint32_t>{1, 2}));
+      CHECK(cache.coverageChecks == 2);
+      { const std::vector<int> want = {DyldSharedCache::kPlainClientIgnore, DyldSharedCache::kPlainClientPatch, DyldSharedCache::kPlainClientPatch, DyldSharedCache::kPlainClientPatch, DyldSharedCache::kPlainClientIgnore, DyldSharedCache::kPlainClientIgnore};
+        CHECK(cache.actionsOf.size() == 2 && cache.actionsOf[0] == want && cache.actionsOf[1] == want); }
+      // a dlopen bringing a new cache client patches plain locations for both parent and re-exported child
+      cache.calls.clear(); cache.patchedClients.clear();
+      sAllImages.push_back(image("/usr/lib/libSystem.B.dylib", true));
+      overrideSplitCacheGotSlots();
+      CHECK((cache.calls == std::vector<uint32_t>{1, 2}) && (cache.patchedClients == std::vector<uint64_t>{1, 1}));
+
+      // transitive chain (1 -> 2 -> 4 -> 5)
+      reset(cache);
+      sAllImages.push_back(image("/usr/lib/libz.1.dylib", true));
+      cache.reExports[1] = {2}; cache.reExports[2] = {4}; cache.reExports[4] = {5};
+      shadow("/usr/lib/system/libsystem_kernel.dylib", 1);
+      overrideSplitCacheGotSlots();
+      CHECK((cache.calls == std::vector<uint32_t>{1, 2, 4, 5}));
+
+      // cycles (1 -> 1, 1 -> 2 -> 1) and diamond (1 -> 2, 4; 2 -> 5; 4 -> 5) terminate and patch each once
+      reset(cache);
+      sAllImages.push_back(image("/usr/lib/libz.1.dylib", true));
+      cache.reExports[1] = {1, 2, 4};
+      cache.reExports[2] = {1, 5, 2};
+      cache.reExports[4] = {5, 2};
+      cache.reExports[5] = {1, 4};
+      shadow("/usr/lib/system/libsystem_kernel.dylib", 1);
+      overrideSplitCacheGotSlots();
+      CHECK((cache.calls == std::vector<uint32_t>{1, 2, 4, 5}));
+
+      // child (1) with its own direct disk override listed AFTER parent (0) is NOT hijacked and keeps its own subtree (2)
+      reset(cache);
+      sAllImages.push_back(image("/usr/lib/libz.1.dylib", true));
+      cache.reExports[0] = {1}; cache.reExports[1] = {2};
+      { ImageLoader *p = image("/usr/lib/libSystem.B.dylib"); p->exports = {{"_open", 0x1100}, {"_close", 0x1200}};
+        ImageLoader *c = image("/usr/lib/system/libsystem_kernel.dylib"); c->exports = {{"_open", 0x2100}, {"_close", 0x2200}};
+        sAllImages.push_back(p); sAllImages.push_back(c);
+        sDiskOverridesOfCacheImages.push_back({p, 0});
+        sDiskOverridesOfCacheImages.push_back({c, 1});
+        gLinkContext.verboseMapping = true;
+        overrideSplitCacheGotSlots();
+        gLinkContext.verboseMapping = false;
+        CHECK((cache.calls == std::vector<uint32_t>{0, 1, 2}));
+        CHECK(cache.lastAddressByIndex[0]["_open"] == (0x1100 | tk));
+        CHECK(cache.lastAddressByIndex[1]["_open"] == (0x2100 | tk));
+        CHECK(cache.lastAddressByIndex[2]["_open"] == (0x2100 | tk));
+        unsigned parentOpenLogs = 0; bool sawChildForSubtree = false;
+        for (const std::string &l : logged) {
+          parentOpenLogs += (l.find("dyld: patched /usr/lib/libSystem.B.dylib _open ->") != std::string::npos);
+          sawChildForSubtree |= (l.find("dyld: patched /usr/lib/system/libsystem_kernel.dylib (for /usr/lib/system/libsystem_c.dylib) _open -> /prefix/usr/lib/system/libsystem_kernel.dylib") != std::string::npos);
+        }
+        CHECK(parentOpenLogs == 1 && sawChildForSubtree); }
+
+      // direct override of a pinned child (2) prevents parent (1) from hijacking or recursing through it to (5)
+      reset(cache);
+      sAllImages.push_back(image("/usr/lib/libSystem.B.dylib", true));
+      cache.reExports[1] = {2}; cache.reExports[2] = {5};
+      shadow("/usr/lib/system/libsystem_kernel.dylib", 1);
+      shadow("/usr/lib/system/libsystem_c.dylib", 2);
+      dyld3::darling::cacheControl() = dyld3::darling::CacheControl();
+      CHECK(dyld3::darling::parseImageSelectors("/usr/lib/system/libsystem_c.dylib", &dyld3::darling::cacheControl().fromCache) == nullptr);
+      overrideSplitCacheGotSlots();
+      CHECK(cache.calls == std::vector<uint32_t>{1});
+      dyld3::darling::cacheControl() = dyld3::darling::CacheControl();
+
+      // pinned parent (1) with unpinned child (2): neither parent nor child is patched
+      reset(cache);
+      sAllImages.push_back(image("/usr/lib/libSystem.B.dylib", true));
+      cache.reExports[1] = {2};
+      shadow("/usr/lib/system/libsystem_kernel.dylib", 1);
+      dyld3::darling::cacheControl() = dyld3::darling::CacheControl();
+      CHECK(dyld3::darling::parseImageSelectors("/usr/lib/system/libsystem_kernel.dylib", &dyld3::darling::cacheControl().fromCache) == nullptr);
+      overrideSplitCacheGotSlots();
+      CHECK(cache.calls.empty());
+      dyld3::darling::cacheControl() = dyld3::darling::CacheControl();
+
+      // late direct override (B) of a child (2) already inherited by parent (P) keeps P as the stand-in (consistent GOT/plain/verdicts)
+      reset(cache);
+      sAllImages.push_back(image("/usr/lib/libz.1.dylib", true));
+      cache.reExports[1] = {2};
+      { ImageLoader *p = image("/usr/lib/system/libsystem_kernel.dylib"); p->exports = {{"_open", 0x1100}, {"_close", 0x1200}};
+        sAllImages.push_back(p); sDiskOverridesOfCacheImages.push_back({p, 1});
+        overrideSplitCacheGotSlots();
+        CHECK(cache.lastAddressByIndex[2]["_open"] == (0x1100 | tk));
+        cache.calls.clear(); cache.lastAddressByIndex.clear();
+        ImageLoader *b = image("/usr/lib/system/libsystem_c.dylib"); b->exports = {{"_open", 0x3100}, {"_close", 0x3200}};
+        sAllImages.push_back(b); sDiskOverridesOfCacheImages.push_back({b, 2});
+        sAllImages.push_back(image("/usr/lib/libSystem.B.dylib", true));
+        gLinkContext.verboseMapping = true;
+        overrideSplitCacheGotSlots();
+        gLinkContext.verboseMapping = false;
+        CHECK(cache.lastAddressByIndex[2]["_open"] == (0x1100 | tk));
+        bool sawSkip = false;
+        for (const std::string &l : logged)
+          sawSkip |= l.find("keeps earlier stand-in /usr/lib/system/libsystem_kernel.dylib (late override /usr/lib/system/libsystem_c.dylib skipped)") != std::string::npos;
+        CHECK(sawSkip); }
+
+      // pinned child (allow-listed index 3, or FROM_CACHE index 2) is skipped and NOT recursed through; FROM_DARLING unpins it
+      reset(cache);
+      sAllImages.push_back(image("/usr/lib/libSystem.B.dylib", true));
+      cache.reExports[1] = {3}; cache.reExports[3] = {2};
+      shadow("/usr/lib/system/libsystem_kernel.dylib", 1);
+      overrideSplitCacheGotSlots();
+      CHECK(cache.calls == std::vector<uint32_t>{1});
+      reset(cache);
+      sAllImages.push_back(image("/usr/lib/libSystem.B.dylib", true));
+      cache.reExports[1] = {3}; cache.reExports[3] = {2};
+      shadow("/usr/lib/system/libsystem_kernel.dylib", 1);
+      dyld3::darling::cacheControl() = dyld3::darling::CacheControl();
+      CHECK(dyld3::darling::parseImageSelectors("/usr/lib/libz.1.dylib", &dyld3::darling::cacheControl().fromDarling) == nullptr);
+      overrideSplitCacheGotSlots();
+      CHECK((cache.calls == std::vector<uint32_t>{1, 3, 2}));
+      dyld3::darling::cacheControl() = dyld3::darling::CacheControl();
+      reset(cache);
+      sAllImages.push_back(image("/usr/lib/libSystem.B.dylib", true));
+      cache.reExports[1] = {2}; cache.reExports[2] = {4};
+      shadow("/usr/lib/system/libsystem_kernel.dylib", 1);
+      dyld3::darling::cacheControl() = dyld3::darling::CacheControl();
+      CHECK(dyld3::darling::parseImageSelectors("/usr/lib/system/libsystem_c.dylib", &dyld3::darling::cacheControl().fromCache) == nullptr);
+      overrideSplitCacheGotSlots();
+      CHECK(cache.calls == std::vector<uint32_t>{1});
+      dyld3::darling::cacheControl() = dyld3::darling::CacheControl();
+
+      // separate sSplitCacheClassVerdicts per exporter index and memoized sGotOverrideVerdicts reused by inherited child
+      reset(cache);
+      processInfo.libSystemInitialized = true;
+      sAllImages.push_back(image("/usr/lib/libz.1.dylib", true));
+      cache.reExports[1] = {2};
+      cache.extraNames = {"_OBJC_CLASS_$_FromParent"};
+      { ImageLoader *p = image("/usr/lib/system/libsystem_kernel.dylib"); p->exports = {{"_open", 0x1000}, {"_close", 0x2000}};
+        sAllImages.push_back(p); sDiskOverridesOfCacheImages.push_back({p, 1});
+        overrideSplitCacheGotSlots();
+        CHECK(sSplitCacheClassVerdicts.count(1) == 1 && sSplitCacheClassVerdicts.count(2) == 1);
+        CHECK(sGotOverrideVerdicts.size() == 1 && sGotOverrideVerdicts[p].hits["_open"] == (0x1000 | tk));
+        // mutate p's export after pass 1 and add a new client: child (2) must reuse the memoized verdict from p
+        p->exports["_open"] = 0x9999;
+        cache.lastAddressByIndex.clear();
+        sAllImages.push_back(image("/usr/lib/libSystem.B.dylib", true));
+        overrideSplitCacheGotSlots();
+        CHECK(cache.lastAddressByIndex[2]["_open"] == (0x1000 | tk)); }
 
       // --- a reader error halts, naming the exporter and the reason ---
       reset(cache);
