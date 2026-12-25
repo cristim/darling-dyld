@@ -17,9 +17,9 @@ runtime = File.read("#{root}/dyld3/SharedCacheRuntime.cpp")
 runtime_h = File.read("#{root}/dyld3/SharedCacheRuntime.h")
 override_fn = dyld2[/^static struct \{[^}]*\} sSplitCachePatchTotals;.*?^static void overrideSplitCacheGotSlots\(\).*?^\}/m] or abort 'overrideSplitCacheGotSlots missing'
 record_struct = dyld2_h[/^\tstruct DiskOverrideOfCacheImage \{.*?^\t\};/m] or abort 'DiskOverrideOfCacheImage missing'
-verdicts_decl = dyld2[/^struct GotOverrideVerdicts \{.*?^static std::unordered_map<const ImageLoader\*, GotOverrideVerdicts> sGotOverrideVerdicts;/m] or abort 'GotOverrideVerdicts missing'
+verdicts_decl = dyld2[/^struct GotOverrideVerdicts \{.*?^static std::unordered_map<const ImageLoader\*, GotOverrideVerdicts>\* sGotOverrideVerdicts = nullptr;\nstatic std::unordered_map<const ImageLoader\*, GotOverrideVerdicts>& gotOverrideVerdicts\(\)\n\{.*?\n\}/m] or abort 'GotOverrideVerdicts missing'
 remove_fn = dyld2[/^void removeImage\(ImageLoader\* image\)\n\{.*?^\}/m] or abort 'removeImage missing'
-verdicts_clear = remove_fn[/^\tsGotOverrideVerdicts\.clear\(\);/] or abort 'removeImage does not clear the GOT override verdicts'
+verdicts_clear = remove_fn[/^\tif \( sGotOverrideVerdicts != nullptr \)\n\t\tsGotOverrideVerdicts->clear\(\);/] or abort 'removeImage does not clear the GOT override verdicts'
 allow_list = runtime[/^static const char\* const kSharedCacheServedOverDisk\[\].*?^bool sharedCachePathIsAllowListed\(.*?^\}/m] or abort 'allow-list code missing'
 allow_decl = runtime_h[/^struct SharedCacheAllowList \{.*?^\};/m] or abort 'SharedCacheAllowList missing'
 
@@ -42,6 +42,10 @@ run_init = dyld2[/^void runInitializers\(ImageLoader\* image\)\n\{.*?^\}/m] or a
 [['initializeMainExecutable', init_main], ['runInitializers', run_init]].each do |name, body|
   abort "#{name} calls overrideSplitCacheGotSlots without dyld's lock (dlopen releases it before the initializers)" if body.include?('overrideSplitCacheGotSlots')
 end
+# dyld has DYLD_INITIALIZER_SUPPORT=0 so file-scope std::{unordered_,}{map,set} constructors never run (max_load_factor stays 0.0f).
+static_hash_globals = dyld2.scan(/^(?:static\s+)?std::(?:unordered_)?(?:map|set)<[^;]*;/m).reject { |d| d.match?(/\)\s*(?:const\s*)?\{/) }
+abort "file-scope static std::(unordered_){map,set} by value in dyld2.cpp: #{static_hash_globals.inspect}" unless static_hash_globals.all? { |decl| decl.match?(/\*\s*s\w+\s*=\s*nullptr\s*;/) }
+abort 'expected sGotOverrideVerdicts and sSplitCacheClassVerdicts pointer declarations' unless static_hash_globals.any? { |d| d.include?('sGotOverrideVerdicts') } && static_hash_globals.any? { |d| d.include?('sSplitCacheClassVerdicts') }
 puts 'ok   the override runs in the bound notification, before the callbacks, at launch from the links of the main program, and in neither initializer pass'
 
 Dir.mktmpdir('patch-info-v4-wiring-') do |dir|
@@ -184,7 +188,7 @@ Dir.mktmpdir('patch-info-v4-wiring-') do |dir|
     }
     // a disk image standing in for cache image `index`, as loadPhase5 records it
     static void shadow(const char *install, uint32_t index) { ImageLoader *i = image(install); sAllImages.push_back(i); sDiskOverridesOfCacheImages.push_back({i, index}); }
-    static void reset(DyldSharedCache &cache) { sAllImages.clear(); sDiskOverridesOfCacheImages.clear(); cache.calls.clear(); cache.applied.clear(); cache.reExports.clear(); cache.lastAddress.clear(); cache.lastAddressByIndex.clear(); cache.failed.clear(); cache.extraNames.clear(); cache.extraFirst = false; sSplitCacheClassVerdicts.clear(); sGotOverrideVerdicts.clear(); processInfo.libSystemInitialized = false; gLinkContext.linkingMainExecutable = false; sNotifyObjCMapped = nullptr; cache.logOn.clear(); cache.actionNull.clear(); cache.patchedClients.clear(); cache.actionsOf.clear(); cache.coverageChecks = 0; cache.nonKind8Class = false; sReplacedKeepsExports.clear(); sCacheImagesSeen.clear(); sCacheExportersDone.clear(); sCacheExporterStandIn.clear(); cache.error = nullptr; cache.patchInfo = true; cache.arch = "arm64e"; logged.clear(); }
+    static void reset(DyldSharedCache &cache) { sAllImages.clear(); sDiskOverridesOfCacheImages.clear(); cache.calls.clear(); cache.applied.clear(); cache.reExports.clear(); cache.lastAddress.clear(); cache.lastAddressByIndex.clear(); cache.failed.clear(); cache.extraNames.clear(); cache.extraFirst = false; delete sSplitCacheClassVerdicts; sSplitCacheClassVerdicts = nullptr; delete sGotOverrideVerdicts; sGotOverrideVerdicts = nullptr; processInfo.libSystemInitialized = false; gLinkContext.linkingMainExecutable = false; sNotifyObjCMapped = nullptr; cache.logOn.clear(); cache.actionNull.clear(); cache.patchedClients.clear(); cache.actionsOf.clear(); cache.coverageChecks = 0; cache.nonKind8Class = false; sReplacedKeepsExports.clear(); sCacheImagesSeen.clear(); sCacheExportersDone.clear(); sCacheExporterStandIn.clear(); cache.error = nullptr; cache.patchInfo = true; cache.arch = "arm64e"; logged.clear(); }
     static unsigned summaries() { unsigned n = 0; for (const std::string &l : logged) n += l.find("split cache GOT override: patched=") != std::string::npos; return n; }
 
     int main() {
@@ -452,7 +456,7 @@ Dir.mktmpdir('patch-info-v4-wiring-') do |dir|
       memoCase(m1, m2, m3);
       m1->exports["_open"] = 0x9999;
       overrideSplitCacheGotSlots();
-      CHECK(cache.lastAddress["_open"] == (0x1000 | tk) && sGotOverrideVerdicts.size() == 1);
+      CHECK(cache.lastAddress["_open"] == (0x1000 | tk) && sGotOverrideVerdicts != nullptr && sGotOverrideVerdicts->size() == 1);
       // a miss is remembered too
       memoCase(m1, m2, m3);
       m1->exports["_nosuchsymbol"] = 0x3000;
@@ -474,12 +478,12 @@ Dir.mktmpdir('patch-info-v4-wiring-') do |dir|
       ImageLoader *other = image("/usr/lib/system/libsystem_kernel.dylib"); other->exports.clear(); sAllImages.push_back(other); sDiskOverridesOfCacheImages.push_back({other, 2});
       m1->exports["_open"] = 0x9999;                                  // a changed export tells a kept verdict from a new lookup
       overrideSplitCacheGotSlots();
-      CHECK(sGotOverrideVerdicts.size() == 2);
-      CHECK(cache.lastAddress["_open"] == (0x1000 | tk) && sGotOverrideVerdicts[m1].hits.size() == 2);   // m1's own verdicts survive
+      CHECK(sGotOverrideVerdicts != nullptr && sGotOverrideVerdicts->size() == 2);
+      CHECK(cache.lastAddress["_open"] == (0x1000 | tk) && (*sGotOverrideVerdicts)[m1].hits.size() == 2);   // m1's own verdicts survive
       // unloading an image clears every verdict
       cache.applied.clear(); cache.lastAddress.clear(); m1->exports["_open"] = 0x9999;
       removeImageVerdicts();
-      CHECK(sGotOverrideVerdicts.empty());
+      CHECK(sGotOverrideVerdicts == nullptr || sGotOverrideVerdicts->empty());
       overrideSplitCacheGotSlots();
       CHECK(cache.lastAddress["_open"] == (0x9999 | tk));
       // while launching (libSystem not initialized) nothing is kept: the next pass looks again
@@ -487,7 +491,7 @@ Dir.mktmpdir('patch-info-v4-wiring-') do |dir|
       sAllImages.push_back(image("/usr/lib/libz.1.dylib", true));
       ImageLoader *launched = image("/usr/lib/system/libsystem_malloc.dylib"); sAllImages.push_back(launched); sDiskOverridesOfCacheImages.push_back({launched, 1});
       overrideSplitCacheGotSlots();
-      CHECK(sGotOverrideVerdicts.empty());
+      CHECK(sGotOverrideVerdicts == nullptr || sGotOverrideVerdicts->empty());
       launched->exports["_open"] = 0x9999; cache.applied.clear();
       overrideSplitCacheGotSlots();
       CHECK(cache.lastAddress["_open"] == (0x9999 | tk));
@@ -744,8 +748,8 @@ Dir.mktmpdir('patch-info-v4-wiring-') do |dir|
       { ImageLoader *p = image("/usr/lib/system/libsystem_kernel.dylib"); p->exports = {{"_open", 0x1000}, {"_close", 0x2000}};
         sAllImages.push_back(p); sDiskOverridesOfCacheImages.push_back({p, 1});
         overrideSplitCacheGotSlots();
-        CHECK(sSplitCacheClassVerdicts.count(1) == 1 && sSplitCacheClassVerdicts.count(2) == 1);
-        CHECK(sGotOverrideVerdicts.size() == 1 && sGotOverrideVerdicts[p].hits["_open"] == (0x1000 | tk));
+        CHECK(sSplitCacheClassVerdicts != nullptr && sSplitCacheClassVerdicts->count(1) == 1 && sSplitCacheClassVerdicts->count(2) == 1);
+        CHECK(sGotOverrideVerdicts != nullptr && sGotOverrideVerdicts->size() == 1 && (*sGotOverrideVerdicts)[p].hits["_open"] == (0x1000 | tk));
         // mutate p's export after pass 1 and add a new client: child (2) must reuse the memoized verdict from p
         p->exports["_open"] = 0x9999;
         cache.lastAddressByIndex.clear();

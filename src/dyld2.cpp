@@ -1843,7 +1843,13 @@ struct GotOverrideVerdicts {
 	std::unordered_map<const char*, uint64_t> hits;		// keys point into the cache's string table, which stays mapped
 	std::unordered_set<const char*> misses;
 };
-static std::unordered_map<const ImageLoader*, GotOverrideVerdicts> sGotOverrideVerdicts;
+static std::unordered_map<const ImageLoader*, GotOverrideVerdicts>* sGotOverrideVerdicts = nullptr;
+static std::unordered_map<const ImageLoader*, GotOverrideVerdicts>& gotOverrideVerdicts()
+{
+	if ( sGotOverrideVerdicts == nullptr )
+		sGotOverrideVerdicts = new std::unordered_map<const ImageLoader*, GotOverrideVerdicts>();
+	return *sGotOverrideVerdicts;
+}
 
 //
 // Helper for std::remove_if
@@ -1933,7 +1939,8 @@ void removeImage(ImageLoader* image)
 		}
 	}
 
-	sGotOverrideVerdicts.clear();	// a verdict may name an address inside this image
+	if ( sGotOverrideVerdicts != nullptr )
+		sGotOverrideVerdicts->clear();	// a verdict may name an address inside this image
 
 	// a record of a cache image that this image stood in for must not outlive it
 	sDiskOverridesOfCacheImages.erase(std::remove_if(sDiskOverridesOfCacheImages.begin(), sDiskOverridesOfCacheImages.end(),
@@ -2073,7 +2080,13 @@ static std::vector<uint8_t> sReplacedKeepsExports;
 // the fallback to another image is gated on objc not having registered, so a second lookup could nil a class that the GOT slots point at.
 // The names point into the cache's string table, which stays mapped and hands out the same pointer for an export every time.
 // Keyed by exporter, then by that pointer (the callback gets the name, not the export index), so a lookup is one hash probe.
-static std::unordered_map<uint32_t, std::unordered_map<const char*, uintptr_t>> sSplitCacheClassVerdicts;
+static std::unordered_map<uint32_t, std::unordered_map<const char*, uintptr_t>>* sSplitCacheClassVerdicts = nullptr;
+static std::unordered_map<uint32_t, std::unordered_map<const char*, uintptr_t>>& splitCacheClassVerdicts()
+{
+	if ( sSplitCacheClassVerdicts == nullptr )
+		sSplitCacheClassVerdicts = new std::unordered_map<uint32_t, std::unordered_map<const char*, uintptr_t>>();
+	return *sSplitCacheClassVerdicts;
+}
 
 // An export can sit in another library of the libSystem family on Darling than in the cache: Apple's libsystem_malloc
 // exports reallocf, Darling's is in libsystem_c. The stand-in's clients reach both through the umbrella that re-exports
@@ -2293,7 +2306,7 @@ static void overrideSplitCacheGotSlots()
 		// Before libSystem is initialized dyld allocates from a bump allocator that never frees and halts on a block over 200 KB: the launch pass keeps
 		// no verdicts (the saving is in the later dlopen passes)
 		const bool memo = gProcessInfo->libSystemInitialized;
-		GotOverrideVerdicts* verdicts = memo ? &sGotOverrideVerdicts[image] : nullptr;
+		GotOverrideVerdicts* verdicts = memo ? &gotOverrideVerdicts()[image] : nullptr;
 		void (^ensureSiblings)() = ^{
 			if ( !siblingsBuilt ) {
 				siblings = collectReExportSiblings(image);
@@ -2314,9 +2327,9 @@ static void overrideSplitCacheGotSlots()
 			const ImageLoader* foundIn;
 			uintptr_t found;
 			const bool isClass = (strncmp(symbol, "_OBJC_CLASS_$_", 14) == 0) || (strncmp(symbol, "_OBJC_METACLASS_$_", 18) == 0);
-			if ( isClass ) {
-				const auto exporterVerdicts = sSplitCacheClassVerdicts.find(record.cacheImageIndex);
-				if ( exporterVerdicts != sSplitCacheClassVerdicts.end() ) {
+			if ( isClass && (sSplitCacheClassVerdicts != nullptr) ) {
+				const auto exporterVerdicts = sSplitCacheClassVerdicts->find(record.cacheImageIndex);
+				if ( exporterVerdicts != sSplitCacheClassVerdicts->end() ) {
 					const auto verdict = exporterVerdicts->second.find(symbol);
 					if ( verdict != exporterVerdicts->second.end() ) {
 						*address = verdict->second;
@@ -2354,7 +2367,7 @@ static void overrideSplitCacheGotSlots()
 					*address = dyld3::darling::adaptedTarget(symbol, found, dyld3::darling::cpusubtypeIsArm64e(foundIn->machHeader()->cpusubtype));
 			}
 			if ( isClass )
-				sSplitCacheClassVerdicts[record.cacheImageIndex][symbol] = resolved ? *address : 0;
+				splitCacheClassVerdicts()[record.cacheImageIndex][symbol] = resolved ? *address : 0;
 			else if ( memo ) {
 				if ( resolved )
 					verdicts->hits[symbol] = *address;
@@ -2429,9 +2442,11 @@ static void overrideSplitCacheGotSlots()
 	if ( (newUnexplained != 0) || (((exporters != 0) || (plainWork != 0)) && verbose) ) {
 		// each class once, however many passes and clients hit it: the verdicts are per exporter and symbol
 		uint64_t nilClasses = 0;
-		for (const auto& exporterVerdicts : sSplitCacheClassVerdicts)
-			for (const auto& verdict : exporterVerdicts.second)
-				nilClasses += (verdict.second == 0);
+		if ( sSplitCacheClassVerdicts != nullptr ) {
+			for (const auto& exporterVerdicts : *sSplitCacheClassVerdicts)
+				for (const auto& verdict : exporterVerdicts.second)
+					nilClasses += (verdict.second == 0);
+		}
 		dyld::log("dyld: split cache GOT override: patched=%llu missing=%llu unexplained=%llu nilClasses=%llu plain-patched=%llu plain-missing=%llu plain-unexplained=%llu (locations, but classes for nilClasses; all exporters so far)\n",
 				  (unsigned long long)sSplitCachePatchTotals.patched, (unsigned long long)sSplitCachePatchTotals.missing,
 				  (unsigned long long)sSplitCachePatchTotals.unexplained, (unsigned long long)nilClasses,
