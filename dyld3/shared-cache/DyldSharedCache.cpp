@@ -1601,7 +1601,7 @@ const char* DyldSharedCache::overridePatchGotSlots(uint32_t imageIndex, bool (^r
     return nullptr;
 }
 // Whether the exporter has an export that `covered` does not name: what a disk image standing in for the exporter leaves to the cache's own definition.
-const char* DyldSharedCache::patchExportsNotCovered(uint32_t imageIndex, bool (^covered)(const char* symbol), bool* anyKept) const
+const char* DyldSharedCache::patchExportsNotCovered(uint32_t imageIndex, bool (^covered)(const char* symbol, uint32_t kind), bool* anyKept) const
 {
     *anyKept = false;
     if ( imageIndex >= kMaxPatchableImages )
@@ -1617,7 +1617,8 @@ const char* DyldSharedCache::patchExportsNotCovered(uint32_t imageIndex, bool (^
         return error;
     const dyld_cache_image_patches_v4& p = t.patches[imageIndex];
     for (uint64_t i = p.exportsStartIndex; i != (uint64_t)p.exportsStartIndex + p.exportsCount; ++i) {
-        if ( !covered(t.names + (t.exports[i].nameKind & 0x0fffffffu)) ) {
+        const uint32_t nameKind = t.exports[i].nameKind;
+        if ( !covered(t.names + (nameKind & 0x0fffffffu), nameKind >> 28) ) {
             *anyKept = true;
             break;
         }

@@ -253,12 +253,18 @@ OVERRIDE_MAIN = <<~CPP
       patched(afterNonAdjacent, 1, 1, true);
       for (const Plain &p : f.plain) if (p.exporter == 1 && p.client == 2) CHECK(word(afterNonAdjacent, f, p.slot) == word(beforeNonAdjacent, f, p.slot));
     }
-    // direct checks of patchExportsNotCovered: uncovered export, fully covered exports, and invalid image index
+    // direct checks of patchExportsNotCovered: uncovered export, fully covered exports, export kind forwarding, and invalid image index
     {
       bool anyKept = false;
-      CHECK(cache->patchExportsNotCovered(1, ^bool(const char *sym) { return std::string(sym) != "_alpha"; }, &anyKept) == nullptr && anyKept);
-      CHECK(cache->patchExportsNotCovered(1, ^bool(const char *) { return true; }, &anyKept) == nullptr && !anyKept);
-      CHECK(cache->patchExportsNotCovered(9999, ^bool(const char *) { return true; }, &anyKept) != nullptr);
+      CHECK(cache->patchExportsNotCovered(1, ^bool(const char *sym, uint32_t) { return std::string(sym) != "_alpha"; }, &anyKept) == nullptr && anyKept);
+      CHECK(cache->patchExportsNotCovered(1, ^bool(const char *, uint32_t) { return true; }, &anyKept) == nullptr && !anyKept);
+      // mainClients sets _OBJC_CLASS_$_beta to kind 2 above; verify kind is forwarded unchanged
+      __block bool sawBetaKind2 = false;
+      CHECK(cache->patchExportsNotCovered(1, ^bool(const char *sym, uint32_t kind) {
+        if (std::string(sym) == "_OBJC_CLASS_$_beta" && kind == 2) sawBetaKind2 = true;
+        return true;
+      }, &anyKept) == nullptr && sawBetaKind2);
+      CHECK(cache->patchExportsNotCovered(9999, ^bool(const char *, uint32_t) { return true; }, &anyKept) != nullptr);
     }
     // 3. a stand-in that appears after client 3 ran: its GOT is done, client 3 keeps the cache's pointers and is counted, client 2 (new) is patched
     DyldSharedCache::PatchOverrideStats s4;

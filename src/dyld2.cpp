@@ -2181,10 +2181,11 @@ static void overrideSplitCacheGotSlots()
 		if ( sReplacedKeepsExports[index] == 0 ) {
 			const ImageLoader* standIn = record.image;
 			bool anyKept = false;
-			const char* error = cache->patchExportsNotCovered(index, ^bool(const char* symbol) {
+			const char* error = cache->patchExportsNotCovered(index, ^bool(const char* symbol, uint32_t kind) {
 				const ImageLoader* foundIn;
 				uintptr_t found;
-				return (strncmp(symbol, "_OBJC_CLASS_$_", 14) == 0) || (strncmp(symbol, "_OBJC_METACLASS_$_", 18) == 0)
+				// resolveExportOnce only nils missing _OBJC_CLASS_$_/_OBJC_METACLASS_$_ exports for kind 8 (objc class).
+				return ((kind == 8) && ((strncmp(symbol, "_OBJC_CLASS_$_", 14) == 0) || (strncmp(symbol, "_OBJC_METACLASS_$_", 18) == 0)))
 					|| standIn->findExportedSymbolAddress(gLinkContext, symbol, nullptr, -1, false, &foundIn, &found);   // no resolver runs for a presence check
 			}, &anyKept);
 			if ( error != nullptr )

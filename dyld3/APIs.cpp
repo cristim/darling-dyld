@@ -1547,7 +1547,15 @@ int dyld_shared_cache_find_iterate_text(const uuid_t cacheUuid, const char* extr
     if ( sharedCache == nullptr )
         return -1;
 
-    // get base address of cache
+    // get base address of cache (validate header fields before unslidLoadAddress indexes mappingOffset)
+    if ( ::strncmp(sharedCache->header.magic, "dyld_v1", 7) != 0
+      || sharedCache->header.mappingOffset > 1024
+      || sharedCache->header.mappingCount == 0
+      || sharedCache->header.mappingCount > 20 ) {
+        if ( sizeMapped != 0 )
+            ::munmap((void*)sharedCache, sizeMapped);
+        return -1;
+    }
     const uint64_t cacheUnslidBaseAddress = sharedCache->unslidLoadAddress();
 
     // iterate all images

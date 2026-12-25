@@ -121,12 +121,14 @@ Dir.mktmpdir('patch-info-v4-wiring-') do |dir|
         }
         return nullptr;
       }
-      const char *patchExportsNotCovered(uint32_t, bool (^covered)(const char *), bool *anyKept) const {
+      const char *patchExportsNotCovered(uint32_t, bool (^covered)(const char *, uint32_t), bool *anyKept) const {
         ++coverageChecks;
         *anyKept = false;
-        for (const char *name : {"_open", "_close", "_nosuchsymbol", "_OBJC_CLASS_$_Unseen"}) if (!covered(name)) { *anyKept = true; break; }
+        for (const char *name : {"_open", "_close", "_nosuchsymbol"}) if (!covered(name, 0)) { *anyKept = true; break; }
+        if (!*anyKept && !covered("_OBJC_CLASS_$_Unseen", nonKind8Class ? 0 : 8)) *anyKept = true;
         return nullptr;
       }
+      bool nonKind8Class = false;
       mutable unsigned coverageChecks = 0;
       mutable std::vector<std::vector<int>> actionsOf;   // per call: the verdict for every image of the cache
       bool extraFirst = false; std::vector<std::string> extraNames; mutable std::vector<std::string> failed; bool failedHas(const char *n) const { for (const std::string &f : failed) if (f == n) return true; return false; } mutable std::map<std::string, uint64_t> lastAddress; mutable std::vector<bool> logOn, actionNull; mutable std::vector<uint64_t> patchedClients;
@@ -176,7 +178,7 @@ Dir.mktmpdir('patch-info-v4-wiring-') do |dir|
     }
     // a disk image standing in for cache image `index`, as loadPhase5 records it
     static void shadow(const char *install, uint32_t index) { ImageLoader *i = image(install); sAllImages.push_back(i); sDiskOverridesOfCacheImages.push_back({i, index}); }
-    static void reset(DyldSharedCache &cache) { sAllImages.clear(); sDiskOverridesOfCacheImages.clear(); cache.calls.clear(); cache.applied.clear(); cache.lastAddress.clear(); cache.failed.clear(); cache.extraNames.clear(); cache.extraFirst = false; sSplitCacheClassVerdicts.clear(); sGotOverrideVerdicts.clear(); processInfo.libSystemInitialized = false; gLinkContext.linkingMainExecutable = false; sNotifyObjCMapped = nullptr; cache.logOn.clear(); cache.actionNull.clear(); cache.patchedClients.clear(); cache.actionsOf.clear(); cache.coverageChecks = 0; sReplacedKeepsExports.clear(); sCacheImagesSeen.clear(); sCacheExportersDone.clear(); cache.error = nullptr; cache.patchInfo = true; cache.arch = "arm64e"; logged.clear(); }
+    static void reset(DyldSharedCache &cache) { sAllImages.clear(); sDiskOverridesOfCacheImages.clear(); cache.calls.clear(); cache.applied.clear(); cache.lastAddress.clear(); cache.failed.clear(); cache.extraNames.clear(); cache.extraFirst = false; sSplitCacheClassVerdicts.clear(); sGotOverrideVerdicts.clear(); processInfo.libSystemInitialized = false; gLinkContext.linkingMainExecutable = false; sNotifyObjCMapped = nullptr; cache.logOn.clear(); cache.actionNull.clear(); cache.patchedClients.clear(); cache.actionsOf.clear(); cache.coverageChecks = 0; cache.nonKind8Class = false; sReplacedKeepsExports.clear(); sCacheImagesSeen.clear(); sCacheExportersDone.clear(); cache.error = nullptr; cache.patchInfo = true; cache.arch = "arm64e"; logged.clear(); }
     static unsigned summaries() { unsigned n = 0; for (const std::string &l : logged) n += l.find("split cache GOT override: patched=") != std::string::npos; return n; }
 
     int main() {
@@ -566,6 +568,16 @@ Dir.mktmpdir('patch-info-v4-wiring-') do |dir|
       CHECK(cache.coverageChecks == 2);                                                 // each record asked once, however many passes
       { const std::vector<int> want = {DyldSharedCache::kPlainClientIgnore, DyldSharedCache::kPlainClientIgnore, DyldSharedCache::kPlainClientPatch, DyldSharedCache::kPlainClientRunning, DyldSharedCache::kPlainClientIgnore, DyldSharedCache::kPlainClientIgnore};
         CHECK(cache.actionsOf.back() == want); }                                        // a second pass patches only the new client
+      // a missing _OBJC_CLASS_$_ export with non-kind-8 (0) is NOT nilled by resolveExportOnce, so it keeps the replaced image as a plain client
+      reset(cache);
+      cache.nonKind8Class = true;
+      sAllImages.push_back(image("/usr/lib/libz.1.dylib", true));
+      ImageLoader *coversNon8 = image("/usr/lib/system/libsystem_kernel.dylib"); coversNon8->exports["_nosuchsymbol"] = 0x3000;
+      sAllImages.push_back(coversNon8); sDiskOverridesOfCacheImages.push_back({coversNon8, 1});
+      overrideSplitCacheGotSlots();
+      { const std::vector<int> want = {DyldSharedCache::kPlainClientIgnore, DyldSharedCache::kPlainClientPatch, DyldSharedCache::kPlainClientIgnore, DyldSharedCache::kPlainClientPatch, DyldSharedCache::kPlainClientIgnore, DyldSharedCache::kPlainClientIgnore};
+        CHECK(!cache.actionsOf.empty() && cache.actionsOf[0] == want); }
+      cache.nonKind8Class = false;
       // #50 cache-control: a pinned image is skipped as a replaced plain client, while an unpinned allow-listed image (FROM_DARLING) is checked
       reset(cache);
       sAllImages.push_back(image("/usr/lib/libSystem.B.dylib", true));

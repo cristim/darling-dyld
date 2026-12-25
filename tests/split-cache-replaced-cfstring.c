@@ -24,7 +24,7 @@
 extern const void *_dyld_get_shared_cache_range(size_t *length);
 
 #define CG_PATH "/System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics"
-#define PTR_MASK 0x0000007fffffffffULL  // drops authentication and tag bits of a pointer
+#define PTR_MASK 0x0000ffffffffffffULL  // drops authentication and tag bits above the 48-bit VA range
 
 struct cfstr { uint64_t isa, flags, chars, len; };
 
@@ -63,50 +63,74 @@ static const struct cfstr *cfstring_section(const uint8_t *img, size_t *count) {
     return NULL;
 }
 
+static int read_uleb128(const uint8_t **p, const uint8_t *end, uint64_t *out) {
+    uint64_t val = 0;
+    for (unsigned sh = 0; sh < 64; sh += 7) {
+        if (*p >= end) return -1;
+        uint8_t b = *(*p)++;
+        if (sh == 63 && b > 1) return -1;
+        val |= (uint64_t)(b & 0x7f) << sh;
+        if (!(b & 0x80)) { *out = val; return 0; }
+    }
+    return -1;
+}
+
 // Counts the exports of the cache copy that the loaded stand-in does not define.
-static void walk_trie(const uint8_t *base, const uint8_t *p, char *name, size_t len, void *h,
-                      unsigned depth, size_t *total, size_t *missing) {
+static int walk_trie(const uint8_t *base, const uint8_t *trie_end, const uint8_t *p, char *name, size_t len, void *h,
+                     unsigned depth, size_t *total, size_t *missing) {
+    if (p < base || p >= trie_end) return -1;
     const uint8_t *end = p;
     uint64_t info = 0;
-    for (unsigned sh = 0; ; sh += 7) { uint8_t b = *end++; info |= (uint64_t)(b & 0x7f) << sh; if (!(b & 0x80)) break; }
+    if (read_uleb128(&end, trie_end, &info)) return -1;
+    if (info > (uint64_t)(trie_end - end)) return -1;
     if (info) {
         (*total)++;
         if (len > 1 && !dlsym(h, name + 1)) (*missing)++;  // exports carry a leading underscore
     }
     const uint8_t *c = end + info;
+    if (c >= trie_end) return -1;
     uint8_t kids = *c++;
-    for (uint8_t i = 0; i < kids && depth < 64; i++) {
+    for (uint8_t i = 0; i < kids; i++) {
+        if (depth >= 64) return -1;
         size_t l = len;
-        while (*c && l < 1023) name[l++] = (char)*c++;
+        while (c < trie_end && *c) {
+            if (l >= 1023) return -1;
+            name[l++] = (char)*c++;
+        }
+        if (c >= trie_end) return -1;
         c++;
         name[l] = 0;
         uint64_t off = 0;
-        for (unsigned sh = 0; ; sh += 7) { uint8_t b = *c++; off |= (uint64_t)(b & 0x7f) << sh; if (!(b & 0x80)) break; }
-        walk_trie(base, base + off, name, l, h, depth + 1, total, missing);
+        if (read_uleb128(&c, trie_end, &off)) return -1;
+        if (off >= (uint64_t)(trie_end - base)) return -1;
+        if (walk_trie(base, trie_end, base + off, name, l, h, depth + 1, total, missing)) return -1;
     }
     name[len] = 0;
+    return 0;
 }
 
 static int kept_exports(const uint8_t *img, void *h, size_t *total, size_t *missing) {
     const struct mach_header_64 *mh = (const void *)img;
     const uint8_t *lc = img + sizeof *mh;
     uint32_t trie_off = 0, trie_size = 0;
-    uint64_t le_vm = 0, le_fileoff = 0;
+    uint64_t le_vm = 0, le_fileoff = 0, le_size = 0;
     for (uint32_t i = 0; i < mh->ncmds; i++, lc += ((const struct load_command *)lc)->cmdsize) {
         uint32_t cmd = ((const struct load_command *)lc)->cmd;
         if (cmd == LC_SEGMENT_64 && !strncmp(((const struct segment_command_64 *)lc)->segname, "__LINKEDIT", 16)) {
             le_vm = ((const struct segment_command_64 *)lc)->vmaddr;
             le_fileoff = ((const struct segment_command_64 *)lc)->fileoff;
+            le_size = ((const struct segment_command_64 *)lc)->filesize;
         } else if (cmd == LC_DYLD_EXPORTS_TRIE) {
             trie_off = ((const struct linkedit_data_command *)lc)->dataoff;
             trie_size = ((const struct linkedit_data_command *)lc)->datasize;
         }
     }
-    if (!trie_size || !le_vm) return -1;
+    if (!trie_size || !le_vm || trie_off < le_fileoff) return -1;
+    uint64_t rel = (uint64_t)trie_off - le_fileoff;
+    if (rel > le_size || trie_size > le_size - rel) return -1;
     char name[1024] = "";
-    const uint8_t *trie = (const uint8_t *)(uintptr_t)(le_vm + (trie_off - le_fileoff) + gSlide);
-    walk_trie(trie, trie, name, 0, h, 0, total, missing);
-    return 0;
+    const uint8_t *trie = (const uint8_t *)(uintptr_t)(le_vm + rel + gSlide);
+    return walk_trie(trie, trie + trie_size, trie, name, 0, h, 0, total, missing);
 }
 
 int main(void) {
@@ -145,6 +169,7 @@ int main(void) {
     int bad = wrong != 0;
     for (size_t i = 0; i < n; i += n / 5 + 1) {
         pid_t pid = fork();
+        if (pid < 0) { printf("  string %zu: fork failed\n", i); bad = 1; continue; }
         if (pid == 0) {
             alarm(20);
             id o = (id)(uintptr_t)&s[i];
