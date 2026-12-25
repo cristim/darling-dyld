@@ -88,7 +88,7 @@ module SplitCacheHarness
     range_helper = 'static inline bool cacheRangeContains(uint64_t s, uint64_t l, uint64_t a, uint64_t z) { return dyld_cache_range_contains(s, l, a, z); }'
     # The one signing routine, taken from the dyld source rather than copied.
     sign_pointer = loaded_src[/^#if !__has_feature\(ptrauth_calls\) && \(defined\(__aarch64__\).*?^uint64_t MachOLoaded::ChainedFixupPointerOnDisk::Arm64e::signPointer\(uint64_t unsignedAddr.*?^\}/m] or abort 'signPointer missing'
-    split_code = runtime[/^static const uint32_t kDyldSplitMaxFileMappings.*?(?=^#endif \/\/ DARLING$)/m] or abort 'split mapper missing'
+    split_code = runtime[/^struct SplitCacheFiles \{.*?(?=^#endif \/\/ DARLING$)/m] or abort 'split mapper missing'
     stats_struct = (runtime_h[/enum SplitCacheAuthMode \{.*?^\};/m] or abort 'auth mode enum missing') + "\n" +
                    (runtime_h[/struct SplitCacheMapStats \{.*?^\};/m] or abort 'stats struct missing') + "\n" +
                    (runtime_h[/struct SplitCacheRebasedOptions \{.*?^\};/m] or abort 'rebased options struct missing') + "\n" +
@@ -97,7 +97,7 @@ module SplitCacheHarness
                      findMachHeaderImageIndex hasImagePath mappedSize unslidLoadAddress].map do |name|
       cache_src[/^[^\n]*\bDyldSharedCache::#{name}\(.*?^\}/m] or abort "#{name} missing"
     end
-    image_helper = cache_src[/^static const uint32_t kMaxSplitSubCaches.*?^static bool splitCacheTables\(.*?^\}/m] or abort 'split region walk missing'
+    image_helper = cache_src[/^static const uint64_t kMinMappingSize.*?^static bool splitCacheTables\(.*?^\}/m] or abort 'split region walk missing'
     cache_h = File.read("#{root}/dyld3/shared-cache/DyldSharedCache.h")
     # The version 4 patch info reader, taken from the sources.
     patch_decls = (cache_h[/^    \/\/ Version 4 patch info of a split macOS cache.*?(?=^#endif)/m] or abort 'patch info declarations missing')

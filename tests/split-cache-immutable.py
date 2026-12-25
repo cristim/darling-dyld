@@ -22,11 +22,11 @@ runtime_h = open(f"{root}/dyld3/SharedCacheRuntime.h").read()
 cache_src = open(f"{root}/dyld3/shared-cache/DyldSharedCache.cpp").read()
 
 reservation = re.search(r"^class DarlingCacheReservation \{.*?^\};", runtime, re.S | re.M)
-mapper = re.search(r"^static const uint32_t kDyldSplitMaxFileMappings.*?(?=^#endif // DARLING$)", runtime, re.S | re.M)
+mapper = re.search(r"^struct SplitCacheFiles \{.*?(?=^#endif // DARLING$)", runtime, re.S | re.M)
 stats = re.search(r"^struct SplitCacheMapStats \{.*?^\};", runtime_h, re.S | re.M)
 rebased_opts = re.search(r"^struct SplitCacheRebasedOptions \{.*?^\};", runtime_h, re.S | re.M)
 auth_mode = re.search(r"^enum SplitCacheAuthMode \{.*?^\};", runtime_h, re.S | re.M)
-helpers = re.search(r"^static const uint32_t kMaxSplitSubCaches.*?^static bool splitCacheTables\(.*?^\}", cache_src, re.S | re.M)
+helpers = re.search(r"^static const uint64_t kMinMappingSize.*?^static bool splitCacheTables\(.*?^\}", cache_src, re.S | re.M)
 functions = [re.search(rf"^[^\n]*\bDyldSharedCache::{name}\(.*?^\}}", cache_src, re.S | re.M)
              for name in ("isSplitCache", "forEachRegion", "inCache")]
 immutable = re.search(r"^bool _dyld_is_memory_immutable\(.*?^\}", open(f"{root}/src/dyldAPIs.cpp").read(), re.S | re.M)
