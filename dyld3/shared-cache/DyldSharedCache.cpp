@@ -50,6 +50,7 @@
 #include "ClosureFileSystemPhysical.h"
 #include "DyldSharedCache.h"
 #include "dyld_cache_ranges.h"
+#include "dyld_cache_split.h"
 #include "Trie.hpp"
 #include "StringUtils.h"
 
