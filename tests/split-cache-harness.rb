@@ -14,8 +14,72 @@ module SplitCacheHarness
           struct MachOFile { static uint64_t read_uleb128(Diagnostics&, const uint8_t*&p, const uint8_t*end) { uint64_t r = 0; int sh = 0; while (p < end) { uint8_t b = *p++; r |= (uint64_t)(b & 0x7f) << sh; sh += 7; if (!(b & 0x80)) break; } return r; } };
   STUB
 
+  # Optional support for the Objective-C cache accessors. The dyld3 Mach-O layer is not built for the
+  # host, so the section walk reads the LC_SEGMENT_64 table the fixture writes and exposes the fields
+  # forEachSection gives the accessor. cachedDylibsImageArray is null by construction: a split cache
+  # has no image array and reaching it is a test failure.
+  OBJC_TYPES = <<~'CPP'.strip
+    struct mach_header_64 { uint32_t magic, cputype, cpusubtype, filetype, ncmds, sizeofcmds, flags, reserved; };
+    struct load_command { uint32_t cmd, cmdsize; };
+    struct segment_command_64 { uint32_t cmd, cmdsize; char segname[16]; uint64_t vmaddr, vmsize, fileoff, filesize; uint32_t maxprot, initprot, nsects, flags; };
+    struct section_64 { char sectname[16], segname[16]; uint64_t addr, size; uint32_t offset, align, reloff, nreloc, flags, reserved1, reserved2, reserved3; };
+    namespace dyld3 { namespace closure {
+      struct Image { uint32_t cacheOffset() const { return 0; } };
+      struct ImageArray { const Image *imageForNum(uint32_t) const { return nullptr; } };
+    } }
+    namespace dyld3 {
+      struct MachOAnalyzer {
+        struct SegmentInfo { const char *segName; };
+        struct SectionInfo { SegmentInfo segInfo; const char *sectName; uint64_t sectAddr, sectSize; };
+        int64_t getSlide() const {
+          const mach_header_64 *mh = (const mach_header_64 *)this;
+          const uint8_t *p = (const uint8_t *)this + sizeof(mach_header_64);
+          for (uint32_t i = 0; i < mh->ncmds; ++i) {
+            const load_command *cmd = (const load_command *)p;
+            if ( cmd->cmd == 0x19 && !strcmp(((const segment_command_64 *)cmd)->segname, "__TEXT") )
+              return (int64_t)((uintptr_t)this - ((const segment_command_64 *)cmd)->vmaddr);
+            p += cmd->cmdsize;
+          }
+          return 0;
+        }
+        uint32_t pointerSize() const { return 8; }
+        void forEachSection(void (^cb)(const SectionInfo&, bool, bool&)) const {
+          const mach_header_64 *mh = (const mach_header_64 *)this;
+          const uint8_t *p = (const uint8_t *)this + sizeof(mach_header_64);
+          bool stop = false;
+          for (uint32_t i = 0; i < mh->ncmds && !stop; ++i) {
+            const load_command *cmd = (const load_command *)p;
+            if ( cmd->cmd == 0x19 ) {
+              const segment_command_64 *seg = (const segment_command_64 *)cmd;
+              const section_64 *sects = (const section_64 *)(seg + 1);
+              for (uint32_t j = 0; j < seg->nsects && !stop; ++j) {
+                SectionInfo info = { { seg->segname }, sects[j].sectname, sects[j].addr, sects[j].size };
+                bool malformed = (sects[j].addr < seg->vmaddr) || (sects[j].addr + sects[j].size > seg->vmaddr + seg->filesize);
+                cb(info, malformed, stop);
+              }
+            }
+            p += cmd->cmdsize;
+          }
+        }
+      };
+    }
+  CPP
+  OBJC_DECLS = <<~'CPP'.strip
+      const dyld3::closure::ImageArray *cachedDylibsImageArray() const;
+      const uint8_t *objcOptROContent(size_t *sectionSize) const;
+      const objc_opt::objc_opt_t *objcOpt() const;
+      const void *objcOptPtrs() const;
+  CPP
+  OBJC_DEFS = <<~'CPP'.strip
+    static unsigned gCachedDylibsImageArrayCalls = 0;
+    const dyld3::closure::ImageArray *DyldSharedCache::cachedDylibsImageArray() const {
+      ++gCachedDylibsImageArrayCalls;
+      return nullptr;
+    }
+  CPP
+
   # C++ source up to and including "using namespace dyld3;".
-  def self.prefix(root, real_trie: false)
+  def self.prefix(root, real_trie: false, objc: false)
     runtime = File.read("#{root}/dyld3/SharedCacheRuntime.cpp")
     loaded_src = File.read("#{root}/dyld3/MachOLoaded.cpp")
     cache_src = File.read("#{root}/dyld3/shared-cache/DyldSharedCache.cpp")
@@ -27,7 +91,8 @@ module SplitCacheHarness
     split_code = runtime[/^static const uint32_t kDyldSplitMaxFileMappings.*?(?=^#endif \/\/ DARLING$)/m] or abort 'split mapper missing'
     stats_struct = (runtime_h[/enum SplitCacheAuthMode \{.*?^\};/m] or abort 'auth mode enum missing') + "\n" +
                    (runtime_h[/struct SplitCacheMapStats \{.*?^\};/m] or abort 'stats struct missing') + "\n" +
-                   'bool mapSplitCachePrivate(const char*, bool, SharedCacheLoadInfo*, SplitCacheMapStats*, SplitCacheAuthMode);'
+                   (runtime_h[/struct SplitCacheRebasedOptions \{.*?^\};/m] or abort 'rebased options struct missing') + "\n" +
+                   'bool mapSplitCachePrivate(const char*, bool, SharedCacheLoadInfo*, SplitCacheMapStats*, SplitCacheAuthMode, const SplitCacheRebasedOptions* = nullptr);'
     image_funcs = %w[imageTable isSplitCache forEachRegion forEachImage getIndexedImageEntry getIndexedImagePath
                      findMachHeaderImageIndex hasImagePath mappedSize unslidLoadAddress].map do |name|
       cache_src[/^[^\n]*\bDyldSharedCache::#{name}\(.*?^\}/m] or abort "#{name} missing"
@@ -41,6 +106,10 @@ module SplitCacheHarness
     <<~CPP
     #include <sys/mman.h>
     #include <sys/stat.h>
+    #include <sys/file.h>
+    #include <sys/vfs.h>
+    #include <sys/resource.h>
+    #include <sys/syscall.h>
     #include <fcntl.h>
     #include <unistd.h>
     #include <stdint.h>
@@ -54,6 +123,7 @@ module SplitCacheHarness
     #include <string>
     #include <vector>
     #include <set>
+    #{objc ? '#include "objc-shared-cache.h"' : ''}
     #define DARLING 1
     #define TARGET_OS_SIMULATOR 0
     #define __offsetof offsetof
@@ -63,6 +133,13 @@ module SplitCacheHarness
     #define KERN_SUCCESS 0
     #define MACH_PORT_NULL 0
     static mach_port_t mach_task_self() { return 1; }
+    #define VM_FLAGS_ANYWHERE 1
+    static kern_return_t vm_allocate(mach_port_t, vm_address_t *address, vm_size_t size, int) {
+      void *p = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+      if ( p == MAP_FAILED ) return 1;
+      *address = (vm_address_t)p; return 0;
+    }
+    static kern_return_t vm_deallocate(mach_port_t, vm_address_t address, vm_size_t size) { return munmap((void *)address, size) == 0 ? 0 : 1; }
     bool gEnableSharedCacheDataConst = true;
     // Tests inject a failure: 1 fails making a mapping writable, 2 fails putting it back read-only (nothing is changed then).
     int gFailProtect = 0;
@@ -71,7 +148,9 @@ module SplitCacheHarness
       return mprotect((void *)address, size, prot & 7) == 0 ? 0 : 1;
     }
     #include "dyld_cache_split.h"
+    #include "dyld_cache_prerebased.h"
     #include "dyld_cache_ranges.h"
+    extern "C" int __linux_syscall(int nr, long a1, long a2, long a3, long a4, long a5, long a6) { return (int)syscall(nr, a1, a2, a3, a4, a5, a6); }
     #if !__GLIBC_PREREQ(2, 38)
     static size_t strlcpy(char *d, const char *s, size_t n) { size_t l=strlen(s); if (n) { size_t c=l<n-1?l:n-1; memcpy(d,s,c); d[c]=0; } return l; }
     #endif
@@ -85,6 +164,7 @@ module SplitCacheHarness
       #{real_trie ? REAL_TRIE : NO_TRIE}
       #{sign_pointer}
     }
+    #{objc ? OBJC_TYPES : ''}
     struct DyldSharedCache {
       dyld_cache_header header;
       const dyld_cache_image_info *imageTable(uint32_t&) const;
@@ -100,7 +180,9 @@ module SplitCacheHarness
       #{log_func}
       void changeDataConstPermissions(mach_port_t, uint32_t, DataConstLogFunc) const;
       #{patch_decls}
+      #{objc ? OBJC_DECLS : ''}
     };
+    #{objc ? OBJC_DEFS : ''}
     #{image_helper}
     #{image_funcs.join("\n")}
     #{patch_reader}

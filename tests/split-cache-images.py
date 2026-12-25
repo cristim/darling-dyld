@@ -23,16 +23,21 @@ cache_src = open(f"{root}/dyld3/shared-cache/DyldSharedCache.cpp").read()
 reservation = re.search(r"^class DarlingCacheReservation \{.*?^\};", runtime, re.S | re.M)
 mapper = re.search(r"^static const uint32_t kDyldSplitMaxFileMappings.*?(?=^#endif // DARLING$)", runtime, re.S | re.M)
 stats = re.search(r"^struct SplitCacheMapStats \{.*?^\};", runtime_h, re.S | re.M)
+rebased_opts = re.search(r"^struct SplitCacheRebasedOptions \{.*?^\};", runtime_h, re.S | re.M)
 auth_mode = re.search(r"^enum SplitCacheAuthMode \{.*?^\};", runtime_h, re.S | re.M)
 helpers = re.search(r"^static const uint32_t kMaxSplitSubCaches.*?^static bool splitCacheTables\(.*?^\}", cache_src, re.S | re.M)
 functions = [re.search(rf"^[^\n]*\bDyldSharedCache::{name}\(.*?^\}}", cache_src, re.S | re.M)
              for name in ("imageTable", "isSplitCache", "forEachRegion", "forEachImage", "getIndexedImageEntry", "getIndexedImagePath",
                           "findMachHeaderImageIndex", "hasImagePath", "mappedSize")]
-if not (reservation and mapper and stats and auth_mode and helpers and all(functions)):
+if not (reservation and mapper and stats and rebased_opts and auth_mode and helpers and all(functions)):
     sys.exit("FAIL: the code to test was not found in dyld3/SharedCacheRuntime.cpp or dyld3/shared-cache/DyldSharedCache.cpp")
 
 prefix = r'''#include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/file.h>
+#include <sys/vfs.h>
+#include <sys/resource.h>
+#include <sys/syscall.h>
 #include <fcntl.h>
 #include <unistd.h>
 #include <stdint.h>
@@ -41,12 +46,15 @@ prefix = r'''#include <sys/mman.h>
 #include <stdlib.h>
 #include <stdarg.h>
 #include <string.h>
+#include <errno.h>
 #include <string>
 #include <vector>
 #define DARLING 1
 #define __offsetof offsetof
 enum { VM_PROT_READ = 1, VM_PROT_WRITE = 2, VM_PROT_EXECUTE = 4 };
 #include "dyld_cache_split.h"
+#include "dyld_cache_prerebased.h"
+extern "C" int __linux_syscall(int nr, long a1, long a2, long a3, long a4, long a5, long a6) { return (int)syscall(nr, a1, a2, a3, a4, a5, a6); }
 #if !__GLIBC_PREREQ(2, 38)
 static size_t strlcpy(char* d, const char* s, size_t n) { size_t l = strlen(s); if (n) { size_t c = l < n - 1 ? l : n - 1; memcpy(d, s, c); d[c] = 0; } return l; }
 #endif
@@ -81,7 +89,7 @@ namespace dyld3 {
   struct SharedCacheLoadInfo { const DyldSharedCache* loadAddress; long slide; const char* errorMessage; char path[256]; };
   static int open(const char* path, int flags, int mode) { return ::open(path, flags, mode); }
   static inline bool cacheRangeContains(uint64_t s, uint64_t l, uint64_t a, uint64_t z) { return dyld_cache_range_contains(s, l, a, z); }
-''' + auth_mode.group(0) + "\n" + stats.group(0) + "\n" + reservation.group(0) + "\n" + mapper.group(0) + r'''
+''' + auth_mode.group(0) + "\n" + stats.group(0) + "\n" + rebased_opts.group(0) + "\nbool mapSplitCachePrivate(const char*, bool, SharedCacheLoadInfo*, SplitCacheMapStats*, SplitCacheAuthMode, const SplitCacheRebasedOptions* = nullptr);\n" + reservation.group(0) + "\n" + mapper.group(0) + r'''
 }
 using namespace dyld3;
 '''
