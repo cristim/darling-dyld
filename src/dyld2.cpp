@@ -158,6 +158,7 @@ extern "C" int __fork();
 #include "SharedCacheRuntime.h"
 #ifdef DARLING
 #include "DarlingCollectMissing.h"
+#include "DarlingArm64eAdapters.h"
 #endif
 #include "DarlingCacheControl.h"
 #include "StringUtils.h"
@@ -2142,6 +2143,8 @@ static void overrideSplitCacheGotSlots()
 	if ( !cacheImageLoaded )
 		return;
 	const bool verbose = gLinkContext.verboseMapping;
+	// the importers are the cache's images, so the cache's architecture says whether they sign the pointers they pass
+	const bool cacheIsArm64e = (strcmp(cache->archName(), "arm64e") == 0);
 	uint64_t exporters = 0, newUnexplained = 0, plainWork = 0;
 	// what to do with the plain locations of each cache image of the process: patch the new ones, leave the ones seen before
 	std::vector<uint8_t> clientActions;
@@ -2233,11 +2236,18 @@ static void overrideSplitCacheGotSlots()
 			}
 			if ( !resolved && mayMoveClass )
 				resolved = findClassInOtherImages(image, symbol, &foundIn, &found);
+			if ( resolved ) {
+				// the importer is a cache image; in an arm64e cache a callback-taking export of a plain image gets a thunk. found is
+				// the exporter's own definition, so unlike a resolved bind it can never be an interposer's address
+				*address = found;
+				if ( cacheIsArm64e && !isClass )
+					*address = dyld3::darling::adaptedTarget(symbol, found, dyld3::darling::cpusubtypeIsArm64e(foundIn->machHeader()->cpusubtype));
+			}
 			if ( isClass )
-				sSplitCacheClassVerdicts[record.cacheImageIndex][symbol] = resolved ? found : 0;
+				sSplitCacheClassVerdicts[record.cacheImageIndex][symbol] = resolved ? *address : 0;
 			else if ( memo ) {
 				if ( resolved )
-					verdicts->hits[symbol] = found;
+					verdicts->hits[symbol] = *address;
 				else
 					verdicts->misses.insert(symbol);
 			}
@@ -2245,7 +2255,6 @@ static void overrideSplitCacheGotSlots()
 				// cache GOT/plain slots (and class verdicts) keep pointing into foundIn for the life of the process
 				if ( foundIn != image )
 					const_cast<ImageLoader*>(foundIn)->setNeverUnload();
-				*address = found;
 				if ( verbose )
 					dyld::log("dyld: patched %s %s -> %s\n", installPath, symbol, foundIn->getPath());
 				return true;
@@ -2841,6 +2850,11 @@ void processDyldEnvironmentVariable(const char* key, const char* value, const ch
 	else if ( (strcmp(key, "DYLD_SHARED_CACHE_SPLIT_REBASED_DIR") == 0) && gLinkContext.allowEnvVarsSharedCache && gLinkContext.allowEnvVarsPath && !issetugid() ) {
 		if ( value[0] != '\0' )
 			sSharedCacheSplitRebasedDir = value;
+	}
+	// gated like DYLD_SHARED_CACHE_SPLIT_DIR: a restricted process must not choose how its imports are bound
+	else if ( (strcmp(key, "DYLD_DARLING_ARM64E_ADAPTERS") == 0) && gLinkContext.allowEnvVarsSharedCache && gLinkContext.allowEnvVarsPath ) {
+		// "off" binds the raw targets to arm64e importers again, to show what the adapters change; "report" also names the imports with no row
+		dyld3::darling::setAdapterMode(strcmp(value, "off") == 0 ? dyld3::darling::AdapterMode::Off : (strcmp(value, "report") == 0 ? dyld3::darling::AdapterMode::Report : dyld3::darling::AdapterMode::On));
 	}
 #endif
 #endif

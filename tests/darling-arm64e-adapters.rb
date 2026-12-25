@@ -1,8 +1,8 @@
 # The arm64e adapter table and thunks of dyld3/DarlingArm64eAdapters.cpp, on this host (arm64 Linux with pointer
 # authentication, SKIP otherwise): table validation, the table against the Darwin prototypes (independent spec below),
-# every thunk's bytes against llvm-mc, a native run with real PAC instructions (strip of signed, unsigned, NULL, -1, 1 and
-# a garbage high-bit pointer; re-sign of signal() and Block_copy results; blocks and sigaction), and mutation probes: each
-# mutant of the source must make this test fail.
+# every thunk's bytes against llvm-mc, a native run with real PAC instructions (authentication of signed, unsigned, corrupted, NULL, -1, 1
+# and garbage pointers; signing of signal() and Block_copy results; blocks and sigaction), and mutation probes: each mutant
+# of the source must make this test fail. The hooks in src/ are tested by tests/darling-arm64e-adapters-hooks.rb.
 # Env: REQUIRED_SYMBOLS=<file with one Mach-O symbol per line, e.g. the callback-taking imports of the T0 facts scan>:
 # each must have a row, supported or explicitly unsupported (a missing row is a failure).
 # Usage: ruby tests/darling-arm64e-adapters.rb [checkout]
@@ -45,12 +45,13 @@ HAND = {
   '_dispatch_once' => [0x0, 2, 0, 0, 2, 0],                # (predicate*, block)
   '_sigaction' => [0x0, 0, 2, 0, 3, 0],                    # (sig, const struct sigaction* act, struct sigaction* oact)
   '_signal' => [0x2, 0, 0, 1, 2, 0],                       # sig_t signal(int, sig_t)
+  '___platform_sigaction' => [0x0, 0, 2, 0, 3, 1],         # libplatform sigaction.c:47 (sig, const struct sigaction* nsv, struct sigaction* osv): the shape of sigaction
   '__Block_copy' => [0x0, 0, 0, 2, 1, 0],                  # void* _Block_copy(const void*)
   '__tlv_atexit' => [0x1, 0, 0, 0, 2, 1],                  # (void (*termFunc)(void*), void* objAddr); not in the T0 lists
 }.freeze
 # The callback-taking imports of the C++ runtime, ObjC and Foundation closures from the T0 facts scan: class, public prototype note.
 FIXTURE = File.readlines(File.join(root, 'tests/darling-arm64e-callback-imports.tsv'), chomp: true).drop(1).map { |l| l.split("\t") }
-              .to_h { |sym, cls, note, present| [sym, [cls, note, present]] }
+              .to_h { |sym, cls, note, present, source| [sym, [cls, note, present, source]] }
 UNWIND = %w[__Unwind_RaiseException __Unwind_Resume __Unwind_DeleteException].freeze
 
 # What the facts say a symbol needs, derived here from the prototype note and not from the table
@@ -63,51 +64,20 @@ def derived(sym, cls, note)
 end
 
 SPEC = HAND.dup
-FIXTURE.each { |sym, (cls, note, present)| SPEC[sym] ||= derived(sym, cls, note) if present == 'OK' }
+FIXTURE.each { |sym, (cls, note, present, _source)| SPEC[sym] ||= derived(sym, cls, note) if present == 'OK' }
 SPEC.freeze
 # the symbols the L4 set and the L2 probe import
 L4_AND_L2 = %w[___cxa_atexit _atexit _pthread_key_create _pthread_create _pthread_once __tlv_atexit _qsort _dispatch_async
                _dispatch_once __dyld_register_func_for_add_image _signal _sigaction __Block_copy].freeze
 
-def extract_sign_pointer(source)
-  text = source[/^#if !__has_feature\(ptrauth_calls\)[^\n]*\n__attribute__\(\(target\("arch=armv8\.3-a"\)\)\)\n#endif\nuint64_t MachOLoaded::ChainedFixupPointerOnDisk::Arm64e::signPointer\(uint64_t unsignedAddr.*?^\}\n/m]
-  abort 'signPointer not found in dyld3/MachOLoaded.cpp' unless text
-  text
-end
-
-SHIM_LOADED = <<~H
-  #pragma once
-  #include <stdint.h>
-  namespace dyld3 { struct MachOLoaded { struct ChainedFixupPointerOnDisk { struct Arm64e {
-    static uint64_t signPointer(uint64_t unsignedAddr, void* loc, bool addrDiv, uint16_t diversity, uint8_t key);
-  }; }; }; }
-H
-SHIM_MACHINE = <<~H
-  #pragma once
-  #include <stdint.h>
-  typedef int cpu_subtype_t;
-  #define CPU_SUBTYPE_MASK 0xff000000
-  #define CPU_SUBTYPE_ARM64E ((cpu_subtype_t) 2)
-H
+require_relative 'darling-arm64e-adapters-support'
 
 def build(root, dir, name, adapters_text: nil, rows_text: nil)
-  work = File.join(dir, name)
-  FileUtils.mkdir_p(File.join(work, 'mach'))
-  File.write(File.join(work, 'MachOLoaded.h'), SHIM_LOADED)
-  File.write(File.join(work, 'mach', 'machine.h'), SHIM_MACHINE)
-  FileUtils.cp(File.join(root, 'dyld3/DarlingArm64eAdapters.h'), work)
-  File.write(File.join(work, 'DarlingArm64eAdapterRows.inc'), rows_text || File.read(File.join(root, 'dyld3/DarlingArm64eAdapterRows.inc')))
-  File.write(File.join(work, 'DarlingArm64eAdapters.cpp'), adapters_text || File.read(File.join(root, 'dyld3/DarlingArm64eAdapters.cpp')))
-  File.write(File.join(work, 'sign.cpp'), "#include <stdint.h>\n#include <assert.h>\n#include \"MachOLoaded.h\"\nusing namespace dyld3;\n#{extract_sign_pointer(File.read(File.join(root, 'dyld3/MachOLoaded.cpp')))}")
-  exe = File.join(work, 'host')
-  _o, e, st = Open3.capture3('clang++', '-std=c++17', '-O1', '-g', '-Wall', '-Wno-unused-function', '-I', work, File.join(root, 'tests/darling-arm64e-adapters-host.cpp'),
-                             File.join(work, 'DarlingArm64eAdapters.cpp'), File.join(work, 'sign.cpp'), '-o', exe)
-  [st.success? ? exe : nil, e]
+  AdapterSupport.build(root, dir, name, File.join(root, 'tests/darling-arm64e-adapters-host.cpp'), adapters_text: adapters_text, rows_text: rows_text)
 end
 
 def run(exe, *args)
-  o, e, st = Open3.capture3(exe, *args)
-  [o + e, st]
+  AdapterSupport.run(exe, *args)
 end
 
 Dir.mktmpdir('darling-arm64e-adapters-') do |dir|
@@ -160,10 +130,10 @@ Dir.mktmpdir('darling-arm64e-adapters-') do |dir|
       row, helper = head[1].to_i(16), head[3].to_i(16)
       got = o.map { |w| w.to_i(16) }
       listing = ['stp x29, x30, [sp, #-80]!', 'mov x29, sp', 'stp x0, x1, [sp, #16]', 'stp x2, x3, [sp, #32]', 'stp x4, x5, [sp, #48]', 'stp x6, x7, [sp, #64]',
-                 'add x0, sp, #16', 'ldr x1, #28', 'ldr x2, #32', 'ldr x16, #36', 'blr x16', 'ldp x29, x30, [sp], #80', 'ret', 'nop']
+                 'add x0, sp, #16', 'ldr x1, #28', 'ldr x2, #32', 'ldr x3, #36', 'ldr x16, #40', 'blr x16', 'ldp x29, x30, [sp], #80', 'ret']
       want = mc_words(listing.join("\n"))
       lit = ->(v) { [v & 0xffffffff, v >> 32] }
-      check "call thunk of #{sym} is what llvm-mc assembles", want && got == want + lit[row] + lit[0x1122334455667788] + lit[helper], got.map { |w| format('%08x', w) }.join(' ')[0, 200]
+      check "call thunk of #{sym} is what llvm-mc assembles", want && got == want + lit[row] + lit[0x1122334455667788] + lit[0] + lit[helper], got.map { |w| format('%08x', w) }.join(' ')[0, 200]
     end
   else
     puts 'SKIP thunk bytes: llvm-mc not found'
@@ -189,11 +159,14 @@ Dir.mktmpdir('darling-arm64e-adapters-') do |dir|
     'an auth thunk names the wrong register' => ['0xDAC133E0 | i', '0xDAC133E0 | (i + 1)'],
     'an auth thunk strips (xpaci) instead of authenticating' => ['0xDAC133E0 | i', '0xDAC143E0 | i'],
     'an auth thunk authenticates 0, 1 and -1 too' => ['0x54000049;', '0xD503201F;'],
-    'an auth thunk loses its branch' => ['words[n++] = 0xD61F0200;', 'words[n++] = kNop;'],
-    'the call thunk strips instead of authenticating a code pointer' => ['a[i] = authenticateFunction(a[i]);', 'a[i] = stripCode(a[i]);'],
-    'a code pointer of 0, 1 or -1 is authenticated' => ['return isSpecialHandler(pointer) ? pointer : authenticateIA(pointer, 0);', 'return authenticateIA(pointer, 0);'],
+    'an auth thunk loses its branch' => ['words[n++] = 0xD61F0200;', 'words[n++] = 0xD503201F;'],
+    'the call thunk strips instead of authenticating a code pointer' => ['const HandlerArg arg = authenticateHandler(a[i]);', 'const HandlerArg arg = { stripCode(a[i]), true };'],
+    'a code pointer of 0, 1 or -1 is authenticated' => [/if \( isSpecialHandler\(pointer\) \)\s+return \{ pointer, false \};/, ''],
     'a block invoke is stripped instead of authenticated' => ['const uint64_t plainInvoke = authenticateIA((uint64_t)block->invoke, (uint64_t)&block->invoke);', 'const uint64_t plainInvoke = stripCode((uint64_t)block->invoke);'],
     'a block invoke is authenticated with discriminator 0 instead of its address' => ['const uint64_t plainInvoke = authenticateIA((uint64_t)block->invoke, (uint64_t)&block->invoke);', 'const uint64_t plainInvoke = authenticateIA((uint64_t)block->invoke, 0);'],
+    'a heap block is rewritten in place instead of refused' => [/if \( \(\(block->flags & kBlockIsGlobal\) == 0\) && \(block->flags & kBlockNeedsFree\) \)\s+refuseBlock\(row, "a heap block"\);/, ''],
+    'a block with copy and dispose helpers is passed on' => [/if \( \(\(block->flags & kBlockIsGlobal\) == 0\) && \(block->flags & kBlockHasCopyDispose\) \)\s+refuseBlock\(row, "a block with copy and dispose helpers"\);\n\t\tif/, 'if'],
+    'Block_copy takes a block with helpers' => [/if \( \(block->flags & kBlockHasCopyDispose\) && \(\(block->flags & kBlockIsGlobal\) == 0\) \)\s+refuseBlock\(row, "a block with copy and dispose helpers"\);/, ''],
     'a stack block does not get its signature back' => ['*restoreSlot = restoreValue;', '(void)restoreValue;'],
     'a stack block is never restored (slot not recorded)' => ['restoreSlot = &block->invoke;', 'restoreSlot = nullptr;'],
     'a global block is authenticated in place' => ['a[row->blockArg - 1] = (uint64_t)mirrorOfGlobalBlock(block, plainInvoke);', 'block->invoke = (void*)plainInvoke;'],
@@ -202,28 +175,52 @@ Dir.mktmpdir('darling-arm64e-adapters-') do |dir|
     'Block_copy signs the copy after a failed authentication' => ['&& authenticated(originalInvoke) ) {', ') {'],
     'Block_copy rewrites a block that was only retained' => ['&& (result != originalBlock)', ''],
     'Block_copy re-signs without address diversity' => ['&copy->invoke, true, 0, 0)', 'nullptr, false, 0, 0)'],
-    'signal signs a handler that nobody installed through an adapter' => ['if ( !isSpecialHandler(result) && wasInstalledHere(a[0], result) )', 'if ( !isSpecialHandler(result) )'],
-    'signal signs SIG_IGN and SIG_ERR' => ['if ( !isSpecialHandler(result) && wasInstalledHere(a[0], result) )', 'if ( wasInstalledHere(a[0], result) || (result == 1) || (result == ~0ULL) )'],
-    'signal does not remember the handler it installed' => ['recordInstalledHandler(a[0], a[1]);', ''],
-    'signal remembers a handler whose installation failed' => ['if ( result != ~0ULL )', 'if ( true )'],
-    'a handler that failed authentication is remembered' => ['|| !authenticated(plainHandler) )', ') '],
-    'sigaction does not remember the handler it installed' => ['recordInstalledHandler(a[0], structCopy[0]);', ''],
-    'sigaction judges its int result by the whole register' => ['((int)result == 0)', '(result == 0)'],
-    'sigaction strips the handler instead of authenticating it' => ['structCopy[0] = authenticateFunction(structCopy[0]);', 'structCopy[0] = stripCode(structCopy[0]);'],
+    'signal signs a handler that nobody installed through an adapter' => ['if ( wasInstalledHere(sig, result) )', 'if ( true )'],
+    'signal does not remember the handler it installed' => ['recordInstalledHandler(sig, ((genuine >> 1) & 1) ? a[1] : 0);', ''],
+    'signal remembers a handler whose installation failed' => ['if ( !failed )', 'if ( true )'],
+    'a handler that failed authentication counts as genuine' => ['return { result, false };', 'return { result, true };'],
+    'sigaction does not remember the handler it installed' => ['recordInstalledHandler(sig, structGenuine ? structCopy[0] : 0);', ''],
+    'sigaction judges its int result by the whole register' => ['if ( (row->structArg != 0) && ((int)result == 0) ) {', 'if ( (row->structArg != 0) && (result == 0) ) {'],
+    'sigaction strips the handler instead of authenticating it' => ['const HandlerArg arg = authenticateHandler(structCopy[0]);', 'const HandlerArg arg = { stripCode(structCopy[0]), true };'],
+    'a pointer that was never handed out is accepted when it fails authentication' => ['if ( wasHandedOut(pointer) )', 'if ( true )'],
+    'a signal() result that plain code installed is not remembered as handed out' => [/else\s+recordHandedOut\(result\);/, ''],
+    'a sigaction old action is not remembered as handed out' => ['recordHandedOut(oldCopy[0]);', ''],
+    'signal records a handler that the ring accepted as installed by arm64e code' => ['recordInstalledHandler(sig, ((genuine >> 1) & 1) ? a[1] : 0);', 'recordInstalledHandler(sig, a[1]);'],
+    'every handler argument counts as genuinely signed' => ['genuine |= (uint8_t)(arg.genuine << i);', 'genuine |= (uint8_t)(1 << i);'],
+    'sigaction records a handler that the ring accepted as installed' => ['recordInstalledHandler(sig, structGenuine ? structCopy[0] : 0);', 'recordInstalledHandler(sig, structCopy[0]);'],
+    'sigaction gives the callee the caller\'s old-action memory' => ['a[row->structArg] = (uint64_t)oldCopy;', ''],
+    'sigaction does not copy the old action out' => ['memcpy(callerOld, oldCopy, sizeof(oldCopy));', ''],
+    'the handed out ring is one slot too long' => ['% kRingCount;', '% (kRingCount + 1);'],
+    'the handed out ring is one slot too short' => ['% kRingCount;', '% (kRingCount - 1);'],
+    'sigaction copies the old action out after a failed call' => ['if ( (row->structArg != 0) && ((int)result == 0) ) {', 'if ( row->structArg != 0 ) {'],
+    'the old action is signed whatever it is' => ['if ( wasInstalledHere(sig, oldCopy[0]) )', 'if ( true )'],
+    'the old action is never signed' => ['if ( wasInstalledHere(sig, oldCopy[0]) )', 'if ( false )'],
+    'a sigaction query (no act) clears the installed handler' => ['if ( actCopied )', 'if ( true )'],
+    'the handed out ring keeps one entry' => ['__atomic_fetch_add(&ring.next, 1, __ATOMIC_RELAXED) % kRingCount', '0'],
+    'the signal number is the whole register' => ['return (int32_t)reg;', 'return (reg >> 32) ? 0 : (int32_t)reg;'],
+    'the last signal number is out of range' => ['(sig < kSignalCount)', '(sig <= kSignalCount)'],
+    'signal number 0 is valid' => ['(sig > 0)', '(sig >= 0)'],
     'sigaction hands the caller\'s struct to the callee' => ['a[row->structArg - 1] = (uint64_t)structCopy;', ''],
     'a thunk page is left read-write-execute by the seal' => ['PROT_READ | PROT_EXEC) == 0', 'PROT_READ | PROT_WRITE | PROT_EXEC) == 0'],
     'a thunk page is mapped writable and executable' => ['mmap(nullptr, kThunkPageSize, PROT_READ | PROT_WRITE,', 'mmap(nullptr, kThunkPageSize, PROT_READ | PROT_WRITE | PROT_EXEC,'],
     'a thunk page is never sealed' => ['if ( !sealExecutablePage(page, kThunkPageSize) ) {', 'if ( false ) {'],
-    'a thunk is made again for the same row and target' => ['(sThunks[i].real == real) )', '(sThunks[i].real == real) && false )'],
-    'an unsupported row is bound as if supported' => [/if \( row->status == AdapterStatus::Unsupported \) \{(\s+dyld::warn)/, 'if ( false ) {\1'],
+    'a thunk is made again for the same row and target' => ['(sThunks[i].real == real) && (sThunks[i].aux == aux) )', '(sThunks[i].real == real) && (sThunks[i].aux == aux) && false )'],
+    'an unsupported row is bound as if supported' => [/if \( row->status == AdapterStatus::Unsupported \) \{(\s+dyld::warn\("arm64e adapters: %s is imported by)/, 'if ( false ) {\1'],
     'a handled-elsewhere row warns or is thunked' => [/if \( row->status == AdapterStatus::HandledElsewhere \)\s+return target;\n/, ''],
-    'an arm64e target is thunked' => ['if ( !sEnabled || targetIsArm64e )', 'if ( !sEnabled )'],
-    'the kill switch does nothing' => ['if ( !sEnabled || targetIsArm64e )', 'if ( targetIsArm64e )'],
+    'an arm64e target is thunked' => ['if ( (sMode == AdapterMode::Off) || targetIsArm64e )', 'if ( sMode == AdapterMode::Off )'],
+    'the kill switch does nothing' => ['if ( (sMode == AdapterMode::Off) || targetIsArm64e )', 'if ( targetIsArm64e )'],
+    'report mode names a symbol every time' => [/if \( sReported\[i\] == hash \)\s+return false;/, ''],
+    'report mode is always on' => [/if \( sMode == AdapterMode::Report \)\s+reportMissingRow\(symbol, "an arm64e image"/, 'reportMissingRow(symbol, "an arm64e image"'],
     'the validator accepts a nine-argument row' => ['(r.argCount > 8)', '(r.argCount > 9)'],
     'the validator accepts a duplicate symbol' => ['return "a symbol has two rows";', ''],
     'the row of _atexit authenticates the wrong argument' => ['{ "_atexit", 0x1,', '{ "_atexit", 0x2,', :rows],
     'the row of _pthread_create authenticates the wrong argument' => ['{ "_pthread_create", 0x4,', '{ "_pthread_create", 0x2,', :rows],
     'the row of _signal has no return fix' => ['0x2, 0, 0, ReturnFix::SignInstalledHandler,', '0x2, 0, 0, ReturnFix::None,', :rows],
+    'the row of __os_alloc_once authenticates the wrong argument' => ['{ "__os_alloc_once", 0x4,', '{ "__os_alloc_once", 0x2,', :rows],
+    'the row of _mach_msg_server_once is dropped' => [/^\t\{ "_mach_msg_server_once",.*\n/, '', :rows],
+    'the row of __pthread_workqueue_init authenticates the wrong argument' => ['{ "__pthread_workqueue_init", 0x1,', '{ "__pthread_workqueue_init", 0x2,', :rows],
+    'the row of __pthread_workqueue_init is dropped' => [/^\t\{ "__pthread_workqueue_init",.*\n/, '', :rows],
+    'the row of ___platform_sigaction has no struct argument' => ['{ "___platform_sigaction", 0x0, 0, 2,', '{ "___platform_sigaction", 0x0, 0, 0,', :rows],
     'the row of _qsort is dropped' => [/^\t\{ "_qsort",.*\n/, '', :rows],
     'a row of the facts (_glob) is dropped' => [/^\t\{ "_glob",.*\n/, '', :rows],
     'a row of the facts (_dispatch_after_f) has the wrong argument' => ['{ "_dispatch_after_f", 0x8,', '{ "_dispatch_after_f", 0x4,', :rows],
@@ -252,6 +249,7 @@ Dir.mktmpdir('darling-arm64e-adapters-') do |dir|
     end
     mutated = from.is_a?(Regexp) ? text.sub(from, to) : text.sub(from) { to }
     mexe, merr = build(root, dir, "mutant#{i}", adapters_text: (where == :rows ? nil : mutated), rows_text: (where == :rows ? mutated : nil))
+    mout = nil
     dead = mexe.nil? || begin
       mout, mst = run(mexe)
       !mst.success? || mout =~ /^FAIL/
@@ -268,8 +266,11 @@ Dir.mktmpdir('darling-arm64e-adapters-') do |dir|
       end
       bytes_dead = bad
     end
-    killed += 1 if dead || spec_dead || bytes_dead
-    check "mutation probe killed: #{desc}", dead || spec_dead || bytes_dead, merr[0, 200]
+    dies = dead || spec_dead || bytes_dead
+    killed += 1 if dies
+    # a surviving mutant has no FAIL line: report what the driver did print, so the probe is not just a bare count
+    detail = !dies && mout ? (mout.lines.grep(/^FAIL/).first || mout.lines.last || 'the driver printed no FAIL line').strip : merr[0, 200]
+    check "mutation probe killed: #{desc}", dies, detail
   end
   puts "probes killed #{killed}/#{mutants.size}"
 end

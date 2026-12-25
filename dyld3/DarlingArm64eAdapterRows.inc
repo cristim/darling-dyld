@@ -1,10 +1,18 @@
 // The rows of the arm64e adapter table (DarlingArm64eAdapters.cpp includes this inside the table's initializer).
 // symbol, authMask, blockArg, structArg, return fix, argCount, status, evidence. Argument numbers count from 0.
 // Provenance: the probed rows are the checks of the L2 ABI probe, an arm64e test program run under Darling; every other
-// row follows from the public prototype of a callback-taking import observed in the macOS shared cache's C++ runtime,
-// ObjC and Foundation closures: a code pointer argument in a register is ShapeOnly, anything the
+// row follows from the public prototype of a callback-taking import observed in the macOS shared cache's C++ runtime, ObjC
+// and Foundation closures, plus exports found later by review and by the report mode (tests/darling-arm64e-callback-imports.tsv
+// lists every row but the probed ones and __tlv_atexit, and the test fails if the table and the file differ): a code pointer
+// argument in a register is ShapeOnly, anything the
 // probe did not run (blocks beyond dispatch_async and dispatch_once, structs that hold code pointers, callbacks passed on the
 // stack) is Unsupported and warns when an arm64e image imports it.
+//
+// What this means for programs: dispatch_async and dispatch_once with a block that captures an object or a __block
+// variable (copy and dispose helpers, which arm64e signs), and with any heap block, stop with SIGTRAP and a message that
+// names the symbol and the arm64e shim. Most Objective-C dispatch_async calls are in that group. Only blocks with plain
+// captures on the stack, and global blocks, run. That is deliberate (the alternative corrupts shared blocks) and is the
+// evidence that the shim (decision Q3 option B) is needed from L5.
 #define BLK "a block argument: only dispatch_async and dispatch_once are shown (L2 checks 07-09)"
 #define STACKARG "the callback is not passed in a register, which the thunks do not handle"
 #define STRUCT "a struct that holds a code pointer: only the sigaction handler is shown (L2 check 18)"
@@ -15,12 +23,32 @@
 	{ "_pthread_once", 0x2, 0, 0, ReturnFix::None, 2, AdapterStatus::Probed, "L2 check 05" },
 	{ "_qsort", 0x8, 0, 0, ReturnFix::None, 4, AdapterStatus::Probed, "L2 check 06" },
 	{ "__dyld_register_func_for_add_image", 0x1, 0, 0, ReturnFix::None, 1, AdapterStatus::Probed, "L2 check 10" },
-	{ "_dispatch_async", 0x0, 2, 0, ReturnFix::None, 2, AdapterStatus::Probed, "L2 checks 07 and 08 (stack and global block); a block with helpers aborts with a message (needs the arm64e shim)" },
-	{ "_dispatch_once", 0x0, 2, 0, ReturnFix::None, 2, AdapterStatus::Probed, "L2 check 09; a block with helpers aborts with a message (needs the arm64e shim)" },
+	{ "_dispatch_async", 0x0, 2, 0, ReturnFix::None, 2, AdapterStatus::Probed, "L2 checks 07 and 08 (stack and global block); a heap block or a block with helpers aborts with a message (needs the arm64e shim)" },
+	{ "_dispatch_once", 0x0, 2, 0, ReturnFix::None, 2, AdapterStatus::Probed, "L2 check 09; a heap block or a block with helpers aborts with a message (needs the arm64e shim)" },
 	{ "_sigaction", 0x0, 0, 2, ReturnFix::None, 3, AdapterStatus::Probed, "L2 check 18 (act only; the old action oact is returned as plain code has it, not shown)" },
 	{ "_signal", 0x2, 0, 0, ReturnFix::SignInstalledHandler, 2, AdapterStatus::Probed, "L2 check 19" },
 	{ "__Block_copy", 0x0, 0, 0, ReturnFix::ResignCopiedBlock, 1, AdapterStatus::Probed, "L2 check 17; a block with helpers aborts with a message (needs the arm64e shim)" },
 	{ "__tlv_atexit", 0x1, 0, 0, ReturnFix::None, 2, AdapterStatus::ShapeOnly, "the shape of L2 checks 01 and 03; imported by test programs, not in the T0 lists" },
+	{ "___cxa_throw", 0x4, 0, 0, ReturnFix::None, 3, AdapterStatus::ShapeOnly, "cxxabi.h: dest is argument 2, the destructor that __cxa_throw stores (the shape of L2 check 20, which passes with that pointer stripped and still faults here for the unwinder, T1); found by the report mode" },
+	{ "___cxa_thread_atexit", 0x1, 0, 0, ReturnFix::None, 1, AdapterStatus::ShapeOnly, "libcxxabi cxxabi.h: dtor is argument 0; the shape of L2 check 02" },
+	{ "_heapsort", 0x8, 0, 0, ReturnFix::None, 4, AdapterStatus::ShapeOnly, "stdlib.h: compar is argument 3; the shape of L2 check 06" },
+	{ "_psort", 0x8, 0, 0, ReturnFix::None, 4, AdapterStatus::ShapeOnly, "stdlib.h: compar is argument 3; the shape of L2 check 06" },
+	{ "_tsearch", 0x4, 0, 0, ReturnFix::None, 3, AdapterStatus::ShapeOnly, "search.h: compar is argument 2; called during the call only" },
+	{ "_tfind", 0x4, 0, 0, ReturnFix::None, 3, AdapterStatus::ShapeOnly, "search.h: compar is argument 2; called during the call only" },
+	{ "_tdelete", 0x4, 0, 0, ReturnFix::None, 3, AdapterStatus::ShapeOnly, "search.h: compar is argument 2; called during the call only" },
+	{ "_twalk", 0x2, 0, 0, ReturnFix::None, 2, AdapterStatus::ShapeOnly, "search.h: the action is argument 1; called during the call only" },
+	{ "_lfind", 0x10, 0, 0, ReturnFix::None, 5, AdapterStatus::ShapeOnly, "search.h: compar is argument 4; called during the call only" },
+	{ "_lsearch", 0x10, 0, 0, ReturnFix::None, 5, AdapterStatus::ShapeOnly, "search.h: compar is argument 4; called during the call only" },
+	{ "_ftw", 0x2, 0, 0, ReturnFix::None, 2, AdapterStatus::ShapeOnly, "ftw.h: fn is argument 1; called during the call only" },
+	{ "_nftw", 0x2, 0, 0, ReturnFix::None, 2, AdapterStatus::ShapeOnly, "ftw.h: fn is argument 1; called during the call only" },
+	{ "_dispatch_barrier_async_f", 0x4, 0, 0, ReturnFix::None, 3, AdapterStatus::ShapeOnly, "dispatch/queue.h: work is argument 2; the shape of _dispatch_async_f" },
+	{ "_dispatch_barrier_sync_f", 0x4, 0, 0, ReturnFix::None, 3, AdapterStatus::ShapeOnly, "dispatch/queue.h: work is argument 2; the shape of _dispatch_sync_f" },
+	{ "_dispatch_async_and_wait_f", 0x4, 0, 0, ReturnFix::None, 3, AdapterStatus::ShapeOnly, "dispatch/queue.h: work is argument 2; the shape of _dispatch_async_f" },
+	{ "_dispatch_group_notify_f", 0x8, 0, 0, ReturnFix::None, 4, AdapterStatus::ShapeOnly, "dispatch/group.h: work is argument 3; the shape of _dispatch_group_async_f" },
+	{ "_heapsort_b", 0, 0, 0, ReturnFix::None, 0, AdapterStatus::Unsupported, BLK" (stdlib.h)" },
+	{ "_psort_b", 0, 0, 0, ReturnFix::None, 0, AdapterStatus::Unsupported, BLK" (stdlib.h)" },
+	{ "_sigset", 0, 0, 0, ReturnFix::None, 0, AdapterStatus::Unsupported, "returns the previous disposition and takes SIG_HOLD: not shown (L2 check 19 shows signal only)" },
+	{ "_objc_retainBlock", 0, 0, 0, ReturnFix::None, 0, AdapterStatus::Unsupported, "returns a stored block to arm64e code: not shown (L2 README, Not verified)" },
 	{ "_DNSServiceBrowse", 0x20, 0, 0, ReturnFix::None, 6, AdapterStatus::ShapeOnly, "T0 header rule, dns_sd.h: code pointer in argument 5; the shape of L2 checks 01-06" },
 	{ "_DNSServiceEnumerateDomains", 0x8, 0, 0, ReturnFix::None, 4, AdapterStatus::ShapeOnly, "T0 header rule, dns_sd.h: code pointer in argument 3; the shape of L2 checks 01-06" },
 	{ "_DNSServiceQueryRecord", 0x40, 0, 0, ReturnFix::None, 7, AdapterStatus::ShapeOnly, "T0 header rule, dns_sd.h: code pointer in argument 6; the shape of L2 checks 01-06" },
@@ -38,7 +66,11 @@
 	{ "__dyld_register_for_bulk_image_loads", 0x1, 0, 0, ReturnFix::None, 1, AdapterStatus::ShapeOnly, "T0 header rule, mach-o/dyld_priv.h: code pointer in argument 0; the shape of L2 checks 01-06" },
 	{ "__dyld_register_func_for_remove_image", 0x1, 0, 0, ReturnFix::None, 1, AdapterStatus::ShapeOnly, "T0 header rule, mach-o/dyld.h: code pointer in argument 0; the shape of L2 checks 01-06" },
 	{ "__os_activity_initiate", 0x0, 0, 0, ReturnFix::None, 0, AdapterStatus::Unsupported, BLK" (os/activity.h)" },
+	{ "__os_alloc_once", 0x4, 0, 0, ReturnFix::None, 3, AdapterStatus::ShapeOnly, "libplatform/private/os/alloc_once_impl.h:59, os_function_t init is argument 2 and is called during the call; arm64e libsystem_notify reaching plain _os_alloc_once faulted in a guest with the signed init (the shape of L2 checks 01-06)" },
+	{ "_mach_msg_server_once", 0x1, 0, 0, ReturnFix::None, 1, AdapterStatus::ShapeOnly, "mach/mach.h: the demux function is argument 0 (mach_msg_server_once(demux, max_size, rcv_name, options)); the shape of L2 checks 01-06; imported by arm64e liblaunch" },
+	{ "___platform_sigaction", 0x0, 0, 2, ReturnFix::None, 3, AdapterStatus::ShapeOnly, "libplatform setjmp/generic/sigaction.c:47: (sig, nsv, osv) with sa_handler first, the shape of _sigaction (L2 check 18); arm64e libsystem_c sigaction forwards to it" },
 	{ "__os_once", 0x4, 0, 0, ReturnFix::None, 3, AdapterStatus::ShapeOnly, "T0 header rule, os/once_private.h: code pointer in argument 2; the shape of L2 checks 01-06" },
+	{ "__pthread_workqueue_init", 0x1, 0, 0, ReturnFix::None, 1, AdapterStatus::ShapeOnly, "libpthread private/pthread/workqueue_private.h:95, _pthread_workqueue_init(func, offset, flags): func is argument 0 and plain libpthread stores it (__libdispatch_workerfunction) and calls it with a plain blr from _pthread_wqthread; arm64e libdispatch registers _dispatch_worker_thread2 signed (queue.c:7846, the only workqueue registration its imports hold), so a fresh workqueue thread faulted in a guest (the shape of L2 checks 01-06)" },
 	{ "_aio_error", 0x0, 0, 0, ReturnFix::None, 0, AdapterStatus::Unsupported, STRUCT" (sys/aio.h arg0:aiocbp:struct sigevent.sigev_notify_function)" },
 	{ "_aio_read", 0x0, 0, 0, ReturnFix::None, 0, AdapterStatus::Unsupported, STRUCT" (sys/aio.h arg0:aiocbp:struct sigevent.sigev_notify_function)" },
 	{ "_aio_return", 0x0, 0, 0, ReturnFix::None, 0, AdapterStatus::Unsupported, STRUCT" (sys/aio.h arg0:aiocbp:struct sigevent.sigev_notify_function)" },

@@ -22,6 +22,10 @@ static const AdapterRow kRows[] = {
 #include "DarlingArm64eAdapterRows.inc"
 };
 
+static const ReverseRow kReverseRows[] = {
+#include "DarlingArm64eReverseRows.inc"
+};
+
 // A Block_literal_1. flags: 1<<24 BLOCK_NEEDS_FREE (heap), 1<<28 BLOCK_IS_GLOBAL.
 struct BlockLiteral {
 	void*		isa;
@@ -82,17 +86,11 @@ static inline bool isSpecialHandler(uint64_t value)
 	return (value == 0) || (value == 1) || (value == ~0ULL);
 }
 
-// a function pointer: key IA, discriminator 0 (what paciza makes, and the compiler for a C function pointer)
-static inline uint64_t authenticateFunction(uint64_t pointer)
-{
-	return isSpecialHandler(pointer) ? pointer : authenticateIA(pointer, 0);
-}
+static AdapterMode sMode = AdapterMode::On;
 
-static bool sEnabled = true;
-
-void setAdaptersEnabled(bool enabled)
+void setAdapterMode(AdapterMode mode)
 {
-	sEnabled = enabled;
+	sMode = mode;
 }
 
 const AdapterRow* adapterRows(size_t* count)
@@ -133,22 +131,20 @@ const char* validateAdapterRows(const AdapterRow* rows, size_t count)
 		if ( (r.argCount == 0) || (r.argCount > 8) )
 			return "a row takes no register argument or more than eight";
 		if ( (r.authMask >> r.argCount) != 0 )
-			return "a strip mask names an argument the row does not have";
-		if ( (r.blockArg > r.argCount) || (r.structArg > r.argCount) )
-			return "a block or struct argument is out of range";
+			return "an auth mask names an argument the row does not have";
+		if ( (r.blockArg > r.argCount) || (r.structArg >= r.argCount) )
+			return "a block argument is out of range, or a struct argument has no old-action argument after it";
 		if ( (r.blockArg != 0) && (r.structArg != 0) )
 			return "a row has both a block and a struct argument";
 		if ( (r.blockArg != 0) && ((r.authMask >> (r.blockArg - 1)) & 1) )
-			return "the block argument is also in the strip mask";
+			return "the block argument is also in the auth mask";
 		if ( (r.structArg != 0) && ((r.authMask >> (r.structArg - 1)) & 1) )
-			return "the struct argument is also in the strip mask";
+			return "the struct argument is also in the auth mask";
 	}
 	return nullptr;
 }
 
 // ------------------------------------------------------------------------------------------ thunks
-
-static const uint32_t kNop = 0xD503201F;
 
 static void putLiteral(uint32_t* words, uint64_t value)
 {
@@ -182,8 +178,10 @@ uint64_t callThunkHelperAddress()
 	return (uint64_t)&callRow;
 }
 
-// Saves x0-x7 below a frame record, then callRow(regs, row, real) does the work and returns the result in x0.
-size_t emitCallThunk(uint32_t* words, const AdapterRow* row, uint64_t real)
+// Saves x0-x7 below a frame record, then helper(regs, row, real, aux) does the work and returns the result in x0. Both
+// directions use this template; the row is whichever table the helper reads, and aux is the reverse direction's entry
+// predicate (0 forward, where the helper does not read x3).
+static size_t emitCallThunkWith(uint32_t* words, const void* row, uint64_t real, uint64_t aux, uint64_t helper)
 {
 	static const uint32_t kTemplate[14] = {
 		0xA9BB7BFD,		// stp x29, x30, [sp, #-80]!
@@ -195,17 +193,76 @@ size_t emitCallThunk(uint32_t* words, const AdapterRow* row, uint64_t real)
 		0x910043E0,		// add x0, sp, #16
 		0x580000E1,		// ldr x1, row
 		0x58000102,		// ldr x2, real
-		0x58000130,		// ldr x16, helper
+		0x58000123,		// ldr x3, aux
+		0x58000150,		// ldr x16, helper
 		0xD63F0200,		// blr x16
 		0xA8C57BFD,		// ldp x29, x30, [sp], #80
 		0xD65F03C0,		// ret
-		0xD503201F,		// nop (the literals are 8 aligned)
 	};
 	memcpy(words, kTemplate, sizeof(kTemplate));
 	putLiteral(&words[14], (uint64_t)row);
 	putLiteral(&words[16], real);
-	putLiteral(&words[18], callThunkHelperAddress());
-	return 20;
+	putLiteral(&words[18], aux);
+	putLiteral(&words[20], helper);
+	return 22;
+}
+
+size_t emitCallThunk(uint32_t* words, const AdapterRow* row, uint64_t real)
+{
+	return emitCallThunkWith(words, row, real, 0, callThunkHelperAddress());
+}
+
+// The same save and helper call, but the helper only rewrites the saved arguments; the thunk then reloads them, pops its
+// frame and branches to the real function with the caller's link register. The thunk page has no unwind information, so
+// a C++ exception thrown by the real function (___cxa_throw throws by design) must not find the thunk's frame on the stack:
+// after the branch there is none.
+static size_t emitTailCallThunkWith(uint32_t* words, const void* row, uint64_t real, uint64_t aux, uint64_t helper)
+{
+	static const uint32_t kTemplate[20] = {
+		0xA9BB7BFD,		// stp x29, x30, [sp, #-80]!
+		0x910003FD,		// mov x29, sp
+		0xA90107E0,		// stp x0, x1, [sp, #16]
+		0xA9020FE2,		// stp x2, x3, [sp, #32]
+		0xA90317E4,		// stp x4, x5, [sp, #48]
+		0xA9041FE6,		// stp x6, x7, [sp, #64]
+		0x910043E0,		// add x0, sp, #16
+		0x580001A1,		// ldr x1, row
+		0x580001C2,		// ldr x2, real
+		0x580001E3,		// ldr x3, aux
+		0x58000210,		// ldr x16, helper
+		0xD63F0200,		// blr x16
+		0xA94107E0,		// ldp x0, x1, [sp, #16]
+		0xA9420FE2,		// ldp x2, x3, [sp, #32]
+		0xA94317E4,		// ldp x4, x5, [sp, #48]
+		0xA9441FE6,		// ldp x6, x7, [sp, #64]
+		0xA8C57BFD,		// ldp x29, x30, [sp], #80
+		0x580000B0,		// ldr x16, real
+		0xD61F0200,		// br x16
+		0xD503201F,		// nop: the literals are 8 aligned
+	};
+	memcpy(words, kTemplate, sizeof(kTemplate));
+	putLiteral(&words[20], (uint64_t)row);
+	putLiteral(&words[22], real);
+	putLiteral(&words[24], aux);
+	putLiteral(&words[26], helper);
+	return 28;
+}
+
+static uint64_t callReverseRow(uint64_t* regs, const ReverseRow* row, uint64_t real, FunctionEntryPredicate isEntry);
+static uint64_t signReverseArguments(uint64_t* regs, const ReverseRow* row, uint64_t real, FunctionEntryPredicate isEntry);
+
+// A row with nothing to do after the call (no handler or out argument to authenticate on the way back, no struct copy that
+// must outlive the helper) is a tail call, so exceptions cross it.
+static bool reverseRowIsTailCall(const ReverseRow* row)
+{
+	return !row->authReturn && (row->structArg == 0) && (row->outCodeArg == 0);
+}
+
+size_t emitReverseThunk(uint32_t* words, const ReverseRow* row, uint64_t real, FunctionEntryPredicate isEntry)
+{
+	if ( reverseRowIsTailCall(row) )
+		return emitTailCallThunkWith(words, row, real, (uint64_t)isEntry, (uint64_t)&signReverseArguments);
+	return emitCallThunkWith(words, row, real, (uint64_t)isEntry, (uint64_t)&callReverseRow);
 }
 
 // Thunks are never in a page that is writable and executable at once. Each new thunk gets its own page: mapped read-write,
@@ -215,10 +272,15 @@ size_t emitCallThunk(uint32_t* words, const AdapterRow* row, uint64_t real)
 // holds the lock; it only ever grows, and a hit reads an entry that is complete and a sealed page.
 static const size_t kThunkPageSize = 16384;		// the largest page size of the hosts (Asahi has 16 KiB)
 
-struct ThunkEntry { const AdapterRow* row; uint64_t real; uint64_t thunk; };
+// row is a row of either table; the two tables are distinct arrays, so the pointer alone tells them apart. aux is the
+// reverse direction's entry predicate, part of the key because the thunk carries it: a thunk made for one predicate is
+// never reused for another.
+struct ThunkEntry { const void* row; uint64_t real; uint64_t aux; uint64_t thunk; };
 static ThunkEntry sThunks[128];
 static size_t sThunkCount;
-// dyld's lock is held by every caller; this one also keeps a bind from another thread out of the cache and the page
+// Thunks are made by a bind or by dlsym, neither of which is async-signal-safe, so no signal handler can arrive on a thread
+// that holds this lock and make one; it keeps concurrent binds and dlsym calls on other threads out of the cache. The
+// calls that run through a thunk never touch it.
 static volatile int sThunkLock;
 
 static void flushInstructionCache(void* start, size_t length)
@@ -242,18 +304,27 @@ bool sealExecutablePage(void* page, size_t length)
 	return mprotect(page, length, PROT_READ | PROT_EXEC) == 0;
 }
 
+enum class Direction : uint8_t { ArmToPlain, PlainToArm };
+
 // 0 when no page can be had
-static uint64_t emitThunkLocked(const AdapterRow* row, uint64_t real)
+static uint64_t emitThunkLocked(const void* row, Direction direction, uint64_t real, uint64_t aux)
 {
 	for (size_t i = 0; i != sThunkCount; ++i) {
-		if ( (sThunks[i].row == row) && (sThunks[i].real == real) )
+		if ( (sThunks[i].row == row) && (sThunks[i].real == real) && (sThunks[i].aux == aux) )
 			return sThunks[i].thunk;
 	}
 	if ( sThunkCount == sizeof(sThunks) / sizeof(sThunks[0]) )
 		return 0;
 	uint32_t words[40];
-	const bool simple = (row->blockArg == 0) && (row->structArg == 0) && (row->ret == ReturnFix::None);
-	const size_t count = simple ? emitAuthThunk(words, row->authMask, real) : emitCallThunk(words, row, real);
+	size_t count;
+	if ( direction == Direction::PlainToArm ) {
+		count = emitReverseThunk(words, (const ReverseRow*)row, real, (FunctionEntryPredicate)aux);
+	}
+	else {
+		const AdapterRow* adapterRow = (const AdapterRow*)row;
+		const bool simple = (adapterRow->blockArg == 0) && (adapterRow->structArg == 0) && (adapterRow->ret == ReturnFix::None);
+		count = simple ? emitAuthThunk(words, adapterRow->authMask, real) : emitCallThunk(words, adapterRow, real);
+	}
 	void* page = mmap(nullptr, kThunkPageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
 	if ( page == MAP_FAILED )
 		return 0;
@@ -262,14 +333,14 @@ static uint64_t emitThunkLocked(const AdapterRow* row, uint64_t real)
 		munmap(page, kThunkPageSize);
 		return 0;
 	}
-	sThunks[sThunkCount++] = { row, real, (uint64_t)page };
+	sThunks[sThunkCount++] = { row, real, aux, (uint64_t)page };
 	return (uint64_t)page;
 }
 
-static uint64_t emitThunk(const AdapterRow* row, uint64_t real)
+static uint64_t emitThunk(const void* row, Direction direction, uint64_t real, uint64_t aux)
 {
 	while ( __sync_lock_test_and_set(&sThunkLock, 1) ) { }
-	const uint64_t thunk = emitThunkLocked(row, real);
+	const uint64_t thunk = emitThunkLocked(row, direction, real, aux);
 	__sync_lock_release(&sThunkLock);
 	return thunk;
 }
@@ -331,35 +402,111 @@ static BlockLiteral* mirrorOfGlobalBlock(const BlockLiteral* block, uint64_t pla
 	return copy;
 }
 
-// The handler that each signal was last given through a signal or sigaction row (already authenticated, so plain code
-// has it as it is), so that signal() can sign what it hands back only when arm64e code installed it. A signal() that
-// races another one can leave a stale entry; the effect is an unsigned result, which faults when it is called.
-static const unsigned kSignalCount = 32;
-static uint64_t sInstalledHandlers[kSignalCount];
-static volatile int sHandlerLock;
+// The tables below are lock free: sigaction() is async-signal-safe, so a handler that calls signal() or sigaction() on a
+// thread that is inside an adapter must not meet a lock that thread holds. Every slot is one aligned word, read and
+// written with relaxed atomics, and a stale or lost entry only makes a pointer come back unsigned or be refused.
 
-static void recordInstalledHandler(uint64_t signalNumber, uint64_t plainHandler)
+// The handler that each signal was last given through a signal or sigaction row, as plain code has it, and only when
+// that handler really authenticated (a signature that arm64e code made); 0 when the last install was anything else. It
+// is the one thing signal() signs on the way back.
+//
+// Every value this module signs gets signed by one of two paths, and each needs a real signature first:
+//   1. signal() result R: signed only when R equals the table entry of its signal, which only a successful
+//      authentication ever wrote (so R is a pointer that arm64e code signed itself, re-signed for the same code);
+//   2. _Block_copy copy: its invoke is signed from the original's invoke, only when that authenticated at the original's
+//      own address.
+// A pointer that the ring below accepted (plain code's own value) is never recorded, so it is never signed. dlsym, the GOT
+// override and the fixups sign or bind addresses that dyld itself resolved, not values that a caller supplies.
+static const int32_t kSignalCount = 32;
+static uint64_t sInstalledHandlers[kSignalCount];
+
+// A signal number is an int: the upper half of its register is not part of it
+static inline int32_t signalNumber(uint64_t reg)
 {
-	if ( (signalNumber == 0) || (signalNumber >= kSignalCount) || !authenticated(plainHandler) )
-		return;
-	while ( __sync_lock_test_and_set(&sHandlerLock, 1) ) { }
-	sInstalledHandlers[signalNumber] = plainHandler;
-	__sync_lock_release(&sHandlerLock);
+	return (int32_t)reg;
 }
 
-static bool wasInstalledHere(uint64_t signalNumber, uint64_t handler)
+static inline bool validSignal(int32_t sig)
 {
-	if ( (signalNumber == 0) || (signalNumber >= kSignalCount) )
+	return (sig > 0) && (sig < kSignalCount);
+}
+
+// plainHandler is 0 for an install that did not authenticate (a ring-accepted value, SIG_DFL, SIG_IGN, garbage): the
+// handler that was recorded before is no longer the installed one
+static void recordInstalledHandler(int32_t sig, uint64_t plainHandler)
+{
+	if ( validSignal(sig) )
+		__atomic_store_n(&sInstalledHandlers[sig], plainHandler, __ATOMIC_RELAXED);
+}
+
+static bool wasInstalledHere(int32_t sig, uint64_t handler)
+{
+	return validSignal(sig) && (__atomic_load_n(&sInstalledHandlers[sig], __ATOMIC_RELAXED) == handler);
+}
+
+// The plain handlers this module handed out unsigned (signal() results and sigaction old actions that arm64e code did
+// not install through an adapter). Arm64e code that saves one and restores it passes it back as it got it, which does not
+// authenticate; an exact match is accepted, nothing else that fails is, so this is no way to make a forged pointer pass.
+// A ring: when it is full the oldest entry goes, and that handler can no longer be restored.
+//
+// The ring is lock free: one aligned word per slot, read and written with relaxed atomics. The two directions each keep their own.
+static const unsigned kRingCount = 64;
+struct PointerRing {
+	uint64_t	slots[kRingCount];
+	uint32_t	next;
+};
+
+static bool ringHolds(const PointerRing& ring, uint64_t pointer)
+{
+	if ( pointer == 0 )
 		return false;
-	while ( __sync_lock_test_and_set(&sHandlerLock, 1) ) { }
-	const bool same = (sInstalledHandlers[signalNumber] == handler);
-	__sync_lock_release(&sHandlerLock);
-	return same;
+	for (unsigned i = 0; i != kRingCount; ++i) {
+		if ( __atomic_load_n(&ring.slots[i], __ATOMIC_RELAXED) == pointer )
+			return true;
+	}
+	return false;
+}
+
+static void ringAdd(PointerRing& ring, uint64_t pointer)
+{
+	const uint32_t slot = __atomic_fetch_add(&ring.next, 1, __ATOMIC_RELAXED) % kRingCount;
+	__atomic_store_n(&ring.slots[slot], pointer, __ATOMIC_RELAXED);
+}
+
+static PointerRing sHandedOut;
+
+static bool wasHandedOut(uint64_t pointer)
+{
+	return ringHolds(sHandedOut, pointer);
+}
+
+static void recordHandedOut(uint64_t plainHandler)
+{
+	if ( isSpecialHandler(plainHandler) || wasHandedOut(plainHandler) )
+		return;
+	ringAdd(sHandedOut, plainHandler);
+}
+
+// A handler argument: key IA, discriminator 0 (what paciza makes, and the compiler for a C function pointer). What does
+// not authenticate stays unusable unless it is exactly a plain handler handed out above. genuine says that the signature
+// was real: only then may the handler be remembered as one that arm64e code installed.
+struct HandlerArg { uint64_t value; bool genuine; };
+
+static HandlerArg authenticateHandler(uint64_t pointer)
+{
+	if ( isSpecialHandler(pointer) )
+		return { pointer, false };
+	const uint64_t result = authenticateIA(pointer, 0);
+	if ( authenticated(result) )
+		return { result, true };
+	if ( wasHandedOut(pointer) )
+		return { pointer, false };
+	return { result, false };
 }
 
 // An arm64e image signs a block's copy and dispose helpers (IA, address diversified) and the plain blocks runtime calls
-// them unsigned, so such a block cannot be handed to plain code: until the arm64e shim exists the call stops here, with
-// the reason.
+// them unsigned, and rewriting a shared block would corrupt it for its other users; the proxy block that would serve both
+// needs an arm64e compiled shim: until then the call stops here, with the reason.
 static void refuseBlock(const AdapterRow* row, const char* what)
 {
 	dyld::warn("arm64e adapters: %s was passed %s by an arm64e image; plain code cannot call it and rewriting it in place would corrupt it for its other users: this needs the arm64e shim (decision Q3 option B)\n", row->symbol, what);
@@ -405,17 +552,22 @@ static uint64_t callRow(uint64_t* regs, const AdapterRow* row, uint64_t real)
 {
 	uint64_t a[8];
 	memcpy(a, regs, sizeof(a));
+	uint8_t genuine = 0;	// bit i: argument i was a real signature
 	for (unsigned i = 0; i != 8; ++i) {
-		if ( (row->authMask >> i) & 1 )
-			a[i] = authenticateFunction(a[i]);
+		if ( (row->authMask >> i) & 1 ) {
+			const HandlerArg arg = authenticateHandler(a[i]);
+			a[i] = arg.value;
+			genuine |= (uint8_t)(arg.genuine << i);
+		}
 	}
 
-	// An address-diversified invoke is authenticated with the address of its own field. A stack block that the callee
-	// copies or runs before it returns gets its signature back afterwards; a heap block stays authenticated, so arm64e
-	// code that calls that same object itself later faults (not shown by the probe: L2 checks 07-09 use stack and global blocks).
-	// A block with copy or dispose helpers is refused, since plain code would call its signed helpers. A block that plain
-	// code made goes through as it is, and an invoke that fails authentication is never written into the caller's block: it
-	// stays signed, so plain code that calls it faults. The descriptor pointer is stripped and restored with the invoke.
+	// An address-diversified invoke is authenticated with the address of its own field. A stack block is rewritten for the
+	// call only (the callee copies it or runs it before it returns) and gets its signature back afterwards. A heap block
+	// is shared: plain code needs its invoke unsigned and arm64e code needs it signed, and no rewrite serves both, so it
+	// is refused. So is any block with copy or dispose helpers, whose pointers arm64e signs and plain code calls unsigned.
+	// A block that plain code made goes through as it is, and an invoke that fails authentication is never written into the
+	// caller's block: it stays signed, so plain code that calls it faults. The descriptor pointer is stripped and restored with
+	// the invoke.
 	void** restoreSlot = nullptr;
 	void* restoreValue = nullptr;
 	void* restoreDescriptor = nullptr;
@@ -424,29 +576,44 @@ static uint64_t callRow(uint64_t* regs, const AdapterRow* row, uint64_t real)
 		// refused before any authentication, which with FPAC would stop the process without the message
 		if ( ((block->flags & kBlockIsGlobal) == 0) && (block->flags & kBlockHasCopyDispose) )
 			refuseBlock(row, "a block with copy and dispose helpers");
+		if ( ((block->flags & kBlockIsGlobal) == 0) && (block->flags & kBlockNeedsFree) )
+			refuseBlock(row, "a heap block");
 		const uint64_t plainInvoke = authenticateIA((uint64_t)block->invoke, (uint64_t)&block->invoke);
 		if ( block->flags & kBlockIsGlobal ) {
 			a[row->blockArg - 1] = (uint64_t)mirrorOfGlobalBlock(block, plainInvoke);
 		}
 		else {
 			if ( authenticated(plainInvoke) ) {
-				if ( (block->flags & kBlockNeedsFree) == 0 ) {
-					restoreSlot = &block->invoke;
-					restoreValue = block->invoke;
-					restoreDescriptor = block->descriptor;
-				}
+				restoreSlot = &block->invoke;
+				restoreValue = block->invoke;
+				restoreDescriptor = block->descriptor;
 				block->invoke = (void*)plainInvoke;
 				block->descriptor = (void*)stripData((uint64_t)block->descriptor);
 			}
 		}
 	}
 
-	// the callee reads the struct during the call only, and the caller's can be read-only
+	// The callee gets private copies of both structs: the caller's can be read-only, and another thread can write to the
+	// caller's memory while the call runs, so nothing is read from it again after the copy. The old action goes back to
+	// the caller only when the call succeeded (a failed call leaves it as it was). The copies are plain memcpy: under
+	// Darling an invalid act or old action faults in the caller's own sigaction too (libplatform's sigaction.c reads
+	// act->sa_handler, the emulated syscall writes the old action directly), so there is no EFAULT to preserve.
 	uint64_t structCopy[2];
+	uint64_t oldCopy[2];
+	bool actCopied = false, structGenuine = false;
+	void* callerOld = nullptr;
 	if ( (row->structArg != 0) && (a[row->structArg - 1] != 0) ) {
 		memcpy(structCopy, (const void*)a[row->structArg - 1], sizeof(structCopy));
-		structCopy[0] = authenticateFunction(structCopy[0]);
+		const HandlerArg arg = authenticateHandler(structCopy[0]);
+		structCopy[0] = arg.value;
+		structGenuine = arg.genuine;
+		actCopied = true;
 		a[row->structArg - 1] = (uint64_t)structCopy;
+	}
+	if ( (row->structArg != 0) && (a[row->structArg] != 0) ) {
+		callerOld = (void*)a[row->structArg];
+		oldCopy[0] = oldCopy[1] = 0;
+		a[row->structArg] = (uint64_t)oldCopy;
 	}
 
 	// Block_copy: the original's signature is checked before anything is signed for the copy
@@ -484,20 +651,40 @@ static uint64_t callRow(uint64_t* regs, const AdapterRow* row, uint64_t real)
 	}
 	if ( originalDescriptor != 0 )
 		((BlockLiteral*)originalBlock)->descriptor = (void*)originalDescriptor;
-	if ( row->structArg != 0 ) {
-		// sigaction returned 0: the handler in act is the one installed
-		if ( ((int)result == 0) && (a[row->structArg - 1] != 0) )
-			recordInstalledHandler(a[0], structCopy[0]);
+	const int32_t sig = signalNumber(a[0]);
+	if ( (row->structArg != 0) && ((int)result == 0) ) {
+		// sigaction succeeded. The old action holds the handler that was installed before. Like signal(), it is signed
+		// only when it is the one that arm64e code installed with a real signature; any other (plain code's) goes back as it
+		// is, and is remembered so that arm64e code can pass it back. This looks at the table before the new handler is
+		// recorded in it.
+		if ( callerOld != nullptr ) {
+			if ( !isSpecialHandler(oldCopy[0]) ) {
+				if ( wasInstalledHere(sig, oldCopy[0]) )
+					oldCopy[0] = AdapterSign::signPointer(oldCopy[0], nullptr, false, 0, 0);
+				else
+					recordHandedOut(oldCopy[0]);
+			}
+			memcpy(callerOld, oldCopy, sizeof(oldCopy));
+		}
+		// the handler in act is the one installed, remembered only when its signature was real
+		if ( actCopied )
+			recordInstalledHandler(sig, structGenuine ? structCopy[0] : 0);
 	}
 	switch ( row->ret ) {
 		case ReturnFix::None:
 			break;
-		case ReturnFix::SignInstalledHandler:
-			if ( !isSpecialHandler(result) && wasInstalledHere(a[0], result) )
-				result = AdapterSign::signPointer(result, nullptr, false, 0, 0);
-			if ( result != ~0ULL )
-				recordInstalledHandler(a[0], a[1]);
+		case ReturnFix::SignInstalledHandler: {
+			const bool failed = (result == ~0ULL);
+			if ( !isSpecialHandler(result) ) {
+				if ( wasInstalledHere(sig, result) )
+					result = AdapterSign::signPointer(result, nullptr, false, 0, 0);
+				else
+					recordHandedOut(result);
+			}
+			if ( !failed )
+				recordInstalledHandler(sig, ((genuine >> 1) & 1) ? a[1] : 0);
 			break;
+		}
 		case ReturnFix::ResignCopiedBlock:
 			// a copy was made when the result is another block than the argument (a global or heap block comes back as it is, and is not written); a failed authentication signs nothing
 			if ( (originalBlock != 0) && (result != 0) && (result != originalBlock) && authenticated(originalInvoke) ) {
@@ -513,13 +700,49 @@ static uint64_t callRow(uint64_t* regs, const AdapterRow* row, uint64_t real)
 
 // ------------------------------------------------------------------------------------------ bind time
 
+// report mode: a symbol is named once per direction, by a 64-bit FNV-1a hash (a name pointer may not outlive its image; a
+// collision only loses a line of a diagnostic). dlsym reaches this without dyld's lock, so the list is guarded by the
+// thunk cache's lock.
+static uint64_t sReported[2048];
+static unsigned sReportedCount;
+
+static bool firstReport(uint64_t hash)
+{
+	for (unsigned i = 0; i != sReportedCount; ++i) {
+		if ( sReported[i] == hash )
+			return false;
+	}
+	if ( sReportedCount == sizeof(sReported) / sizeof(sReported[0]) )
+		return false;
+	sReported[sReportedCount++] = hash;
+	return true;
+}
+
+static void reportMissingRow(const char* symbol, const char* binder, const char* bound)
+{
+	uint64_t hash = 1469598103934665603ULL;
+	for (const char* c = binder; *c != '\0'; ++c)
+		hash = (hash ^ (uint8_t)*c) * 1099511628211ULL;
+	for (const char* c = symbol; *c != '\0'; ++c)
+		hash = (hash ^ (uint8_t)*c) * 1099511628211ULL;
+	while ( __sync_lock_test_and_set(&sThunkLock, 1) ) { }
+	const bool first = firstReport(hash);
+	__sync_lock_release(&sThunkLock);
+	if ( !first )
+		return;
+	dyld::warn("arm64e adapters: %s is bound by %s to %s and has no row\n", symbol, binder, bound);
+}
+
 uint64_t adaptedTarget(const char* symbol, uint64_t target, bool targetIsArm64e)
 {
-	if ( !sEnabled || targetIsArm64e )
+	if ( (sMode == AdapterMode::Off) || targetIsArm64e )
 		return target;
 	const AdapterRow* row = findAdapterRow(symbol);
-	if ( row == nullptr )
+	if ( row == nullptr ) {
+		if ( sMode == AdapterMode::Report )
+			reportMissingRow(symbol, "an arm64e image", "a plain function");
 		return target;
+	}
 	if ( row->status == AdapterStatus::HandledElsewhere )
 		return target;
 	if ( row->status == AdapterStatus::Unsupported ) {
@@ -527,9 +750,236 @@ uint64_t adaptedTarget(const char* symbol, uint64_t target, bool targetIsArm64e)
 				   symbol, row->evidence);
 		return target;
 	}
-	const uint64_t thunk = emitThunk(row, target);
+	const uint64_t thunk = emitThunk(row, Direction::ArmToPlain, target, 0);
 	if ( thunk == 0 ) {
 		dyld::warn("arm64e adapters: no room for a thunk for %s; it is bound unadapted and calls with a signed pointer fault\n", symbol);
+		return target;
+	}
+	return thunk;
+}
+
+// ------------------------------------------------------------------------------------------ the opposite direction
+
+// The handlers that this module authenticated and handed back raw to plain code (the results of get_terminate and of the old
+// handler of set_terminate). Plain code that passes one back gets it signed again: arm64e code signed it first, so this
+// restores a signature that was verified and creates no new one. Only a value that authenticated is ever recorded. A lost
+// entry only makes a restore fail closed.
+static PointerRing sHandedBack;
+
+static bool wasHandedBack(uint64_t pointer)
+{
+	return ringHolds(sHandedBack, pointer);
+}
+
+static void recordHandedBack(uint64_t plainHandler)
+{
+	if ( wasHandedBack(plainHandler) )
+		return;
+	ringAdd(sHandedBack, plainHandler);
+}
+
+bool functionStartsContain(const uint8_t* blob, size_t size, uint64_t offset)
+{
+	uint64_t address = 0;
+	size_t i = 0;
+	while ( i < size ) {
+		uint64_t delta = 0;
+		unsigned shift = 0;
+		bool more;
+		do {
+			if ( (i >= size) || (shift > 63) )
+				return false;
+			const uint8_t byte = blob[i++];
+			delta |= (uint64_t)(byte & 0x7f) << shift;
+			shift += 7;
+			more = (byte & 0x80) != 0;
+		} while ( more );
+		if ( delta == 0 )
+			break;
+		if ( delta > UINT64_MAX - address )
+			return false;
+		address += delta;
+		if ( address == offset )
+			return true;
+		if ( address > offset )
+			return false;
+	}
+	return false;
+}
+
+const ReverseRow* reverseRows(size_t* count)
+{
+	*count = sizeof(kReverseRows) / sizeof(kReverseRows[0]);
+	return kReverseRows;
+}
+
+const ReverseRow* findReverseRow(const char* symbol)
+{
+	for (const ReverseRow& row : kReverseRows) {
+		if ( strcmp(row.symbol, symbol) == 0 )
+			return &row;
+	}
+	return nullptr;
+}
+
+const char* validateReverseRows(const ReverseRow* rows, size_t count)
+{
+	for (size_t i = 0; i != count; ++i) {
+		const ReverseRow& r = rows[i];
+		if ( (r.symbol == nullptr) || (r.symbol[0] != '_') )
+			return "a symbol is missing the Mach-O underscore";
+		for (size_t j = 0; j != i; ++j) {
+			if ( strcmp(rows[j].symbol, r.symbol) == 0 )
+				return "a symbol has two reverse rows";
+		}
+		if ( (r.evidence == nullptr) || (r.evidence[0] == '\0') )
+			return "a row has no evidence";
+		const bool acts = (r.signMask != 0) || r.authReturn || (r.structArg != 0) || (r.outCodeArg != 0);
+		if ( (r.structArg == 0) && ((r.structWords != 0) || (r.structSignMask != 0) || (r.structLastWordVersion != 0)) )
+			return "a row without a struct argument describes a struct";
+		if ( r.status == AdapterStatus::Unsupported ) {
+			if ( acts )
+				return "a row without an adapter has an action";
+			continue;
+		}
+		if ( r.status == AdapterStatus::HandledElsewhere )
+			return "the opposite direction has no HandledElsewhere rows";
+		if ( r.indirectResult || r.fpArgs )
+			return "a reverse thunk does not keep x8 or v0-v7 across its helper call";
+		if ( (r.fpReturn || r.wideReturn) && !reverseRowIsTailCall(&r) )
+			return "the call thunk returns only x0, so a result in v0 or x0:x1 needs a row that tail-calls";
+		if ( !acts )
+			return "a row does nothing";
+		if ( r.argCount > 8 )
+			return "a row takes more than eight register arguments";
+		if ( (r.argCount < 8) && ((r.signMask >> r.argCount) != 0) )
+			return "a sign mask names an argument the row does not have";
+		if ( (r.outCodeArg > r.argCount) || (r.outCodeArg == r.structArg && r.outCodeArg != 0) || ((r.outCodeArg != 0) && ((r.signMask >> (r.outCodeArg - 1)) & 1)) )
+			return "an out argument is out of range, is the struct argument, or is also in the sign mask";
+		if ( r.structArg != 0 ) {
+			if ( r.structArg > r.argCount )
+				return "a struct argument is out of range";
+			if ( (r.structWords == 0) || (r.structWords > 8) || (r.structSignMask == 0) || ((r.structSignMask >> r.structWords) != 0) )
+				return "a struct has no words, more than eight, or a sign mask outside them";
+			if ( (r.structLastWordVersion != 0) && (r.structWords < 2) )
+				return "a versioned struct has no word besides its version";
+			if ( (r.signMask >> (r.structArg - 1)) & 1 )
+				return "the struct argument is also in the sign mask";
+		}
+	}
+	return nullptr;
+}
+
+// Plain code is the source of every masked argument, so a signature is made only for what the predicate vouches for (a
+// function entry of a plain image) or for a handler that was authenticated and handed back before. Everything else goes through
+// unchanged and the arm64e callee that authenticates it fails. Without a predicate only handed-back handlers are signed. A
+// handler that comes back must authenticate under IA/0: one that does not stops the process. The non-hint authentication is
+// fine here: a reverse thunk only exists in a process that has an arm64e cache image, which runs on PAC hardware.
+//
+// isEntry is the predicate the caller of reverseAdaptedTarget gave when this thunk was made; it travels in the thunk's own
+// literals, so two predicates never see each other's thunks.
+static uint64_t signPlainCode(uint64_t value, FunctionEntryPredicate isEntry)
+{
+	if ( (value != 0) && (((isEntry != nullptr) && isEntry(value)) || wasHandedBack(value)) )
+		return AdapterSign::signPointer(value, nullptr, false, 0, 0);
+	return value;
+}
+
+// signs the masked arguments in place; the tail-call thunk reloads them from regs
+static uint64_t signReverseArguments(uint64_t* regs, const ReverseRow* row, uint64_t, FunctionEntryPredicate isEntry)
+{
+	for (unsigned i = 0; i != 8; ++i) {
+		if ( (row->signMask >> i) & 1 )
+			regs[i] = signPlainCode(regs[i], isEntry);
+	}
+	return 0;
+}
+
+// A code pointer that comes back must authenticate under IA/0: one that does not stops the process. The non-hint authentication
+// is fine here: a reverse thunk only exists in a process that has an arm64e cache image, which runs on PAC hardware.
+static uint64_t authenticateForPlain(const ReverseRow* row, uint64_t value)
+{
+	const uint64_t authenticatedValue = authenticateIA(value, 0);
+	if ( !authenticated(authenticatedValue) ) {
+		dyld::warn("arm64e adapters: %s returned a code pointer that does not authenticate (IA, discriminator 0); it is not handed to plain code\n", row->symbol);
+		__builtin_trap();
+	}
+	return authenticatedValue;
+}
+
+static uint64_t callReverseRow(uint64_t* regs, const ReverseRow* row, uint64_t real, FunctionEntryPredicate isEntry)
+{
+	uint64_t a[8];
+	memcpy(a, regs, sizeof(a));
+	signReverseArguments(a, row, real, isEntry);
+	uint64_t calleeStruct[8] = {};
+	if ( (row->structArg != 0) && (a[row->structArg - 1] != 0) ) {
+		// a plain memcpy: the callee reads the same struct itself, so a pointer that cannot be read faults there anyway
+		const uint64_t* callerStruct = (const uint64_t*)a[row->structArg - 1];
+		// an older caller's struct ends before the word its version does not have yet: reading it would read past its end
+		const bool shortStruct = (row->structLastWordVersion != 0) && (callerStruct[0] < row->structLastWordVersion);
+		const unsigned words = shortStruct ? row->structWords - 1u : row->structWords;
+		memcpy(calleeStruct, callerStruct, words * sizeof(uint64_t));
+		for (unsigned i = 0; i != words; ++i) {
+			if ( (row->structSignMask >> i) & 1 )
+				calleeStruct[i] = signPlainCode(calleeStruct[i], isEntry);
+		}
+		a[row->structArg - 1] = (uint64_t)calleeStruct;
+	}
+	uint64_t result = ((Call8)real)(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]);
+	if ( row->authReturn && !isSpecialHandler(result) ) {
+		result = authenticateForPlain(row, result);
+		recordHandedBack(result);
+	}
+	if ( (row->outCodeArg != 0) && ((int)result != 0) && (a[row->outCodeArg - 1] != 0) ) {
+		uint64_t* out = (uint64_t*)a[row->outCodeArg - 1];
+		if ( !isSpecialHandler(*out) )
+			*out = authenticateForPlain(row, *out);
+	}
+	return result;
+}
+
+// The table is validated once, before the first reverse thunk is bound. A table that fails binds no reverse row at all, and
+// one warning names the first bad row and the reason; the process goes on with the raw targets.
+static bool reverseTableIsUsable()
+{
+	static enum { Unchecked, Usable, Refused } sState = Unchecked;
+	if ( sState == Unchecked ) {
+		size_t count = 0;
+		const ReverseRow* rows = reverseRows(&count);
+		const char* error = validateReverseRows(rows, count);
+		sState = (error == nullptr) ? Usable : Refused;
+		if ( error != nullptr ) {
+			size_t bad = 1;
+			while ( (bad < count) && (validateReverseRows(rows, bad) == nullptr) )
+				++bad;
+			const char* symbol = rows[bad - 1].symbol;
+			dyld::warn("arm64e adapters: the reverse table is refused at %s (%s); no reverse row is bound\n", (symbol != nullptr) ? symbol : "a row with no symbol", error);
+		}
+	}
+	return sState == Usable;
+}
+
+uint64_t reverseAdaptedTarget(const char* symbol, uint64_t target, bool targetIsArm64e, FunctionEntryPredicate isEntry)
+{
+	if ( (sMode == AdapterMode::Off) || !targetIsArm64e )
+		return target;
+	if ( !reverseTableIsUsable() )
+		return target;
+	const ReverseRow* row = findReverseRow(symbol);
+	if ( row == nullptr ) {
+		if ( sMode == AdapterMode::Report )
+			reportMissingRow(symbol, "a plain image", "an arm64e function");
+		return target;
+	}
+	if ( row->status == AdapterStatus::Unsupported ) {
+		dyld::warn("arm64e adapters: %s is bound by a plain image to an arm64e image and has no adapter (%s); a code pointer it passes or receives is not converted\n",
+				   symbol, row->evidence);
+		return target;
+	}
+	const uint64_t thunk = emitThunk(row, Direction::PlainToArm, target, (uint64_t)isEntry);
+	if ( thunk == 0 ) {
+		dyld::warn("arm64e adapters: no room for a thunk for %s; it is bound unadapted\n", symbol);
 		return target;
 	}
 	return thunk;
@@ -538,11 +988,18 @@ uint64_t adaptedTarget(const char* symbol, uint64_t target, bool targetIsArm64e)
 #else // not arm64: arm64e importers do not exist, so nothing is ever adapted
 
 static const AdapterRow kRows[] = { { "_unused", 0, 0, 0, ReturnFix::None, 0, AdapterStatus::Unsupported, "not arm64" } };
-void setAdaptersEnabled(bool) { }
+void setAdapterMode(AdapterMode) { }
 const AdapterRow* adapterRows(size_t* count) { *count = 0; return kRows; }
 const AdapterRow* findAdapterRow(const char*) { return nullptr; }
 const char* validateAdapterRows(const AdapterRow*, size_t) { return nullptr; }
 uint64_t adaptedTarget(const char*, uint64_t target, bool) { return target; }
+static const ReverseRow kReverseRows[] = { { "_unused", 0, false, 0, AdapterStatus::Unsupported, "not arm64" } };
+const ReverseRow* reverseRows(size_t* count) { *count = 0; return kReverseRows; }
+const ReverseRow* findReverseRow(const char*) { return nullptr; }
+const char* validateReverseRows(const ReverseRow*, size_t) { return nullptr; }
+uint64_t reverseAdaptedTarget(const char*, uint64_t target, bool, FunctionEntryPredicate) { return target; }
+bool functionStartsContain(const uint8_t*, size_t, uint64_t) { return false; }
+size_t emitReverseThunk(uint32_t*, const ReverseRow*, uint64_t, FunctionEntryPredicate) { return 0; }
 size_t emitAuthThunk(uint32_t*, uint8_t, uint64_t) { return 0; }
 size_t emitCallThunk(uint32_t*, const AdapterRow*, uint64_t) { return 0; }
 uint64_t callThunkHelperAddress() { return 0; }

@@ -70,14 +70,22 @@ Dir.mktmpdir('patch-info-v4-wiring-') do |dir|
       #{allow_decl}
       #{allow_list}
       struct SharedCacheLoadInfo { const struct ::DyldSharedCache* loadAddress; };
+      // The adapters themselves are tested in darling-arm64e-adapters*.rb; here only what the override hands them and what it stores.
+      namespace darling {
+        const uint64_t kThunkBit = 1ull << 40;
+        inline bool cpusubtypeIsArm64e(int subtype) { return subtype == 2; }
+        inline uint64_t adaptedTarget(const char *symbol, uint64_t target, bool targetIsArm64e) { return targetIsArm64e ? target : target | kThunkBit; }
+      }
     }
-    struct mach_header { uint32_t cacheIndex = 0; };   // cacheIndex: where the cache lists the image, for the images that are in it
+    struct mach_header { uint32_t cacheIndex = 0; int cpusubtype = 1; };   // cacheIndex: where the cache lists the image; cpusubtype: 2 = arm64e
     // The cache: which images it has, whether it has version 4 patch info, and what overridePatchGotSlots does.
     struct DyldSharedCache {
       struct PatchOverrideStats { uint64_t exports, slots, patched, unexplained, missingExports, missingSlots, nilClasses, plainSlots, plainPatched, plainUnexplained, plainMissing, plainClientsRunning; bool alreadyApplied; };
       enum { kPlainClientIgnore = 0, kPlainClientPatch = 1, kPlainClientRunning = 2 };
       typedef void (*DataConstLogFunc)(const char*, ...);
       bool patchInfo = true;
+      std::string arch = "arm64e";
+      const char *archName() const { return arch.c_str(); }
       std::vector<std::string> images = {"/usr/lib/libSystem.B.dylib", "/usr/lib/system/libsystem_kernel.dylib", "/usr/lib/system/libsystem_c.dylib", "/usr/lib/libz.1.dylib", "/usr/lib/system/libsystem_malloc.dylib", "/usr/lib/system/libsystem_platform.dylib"};
       mutable std::vector<uint32_t> calls; mutable std::set<uint32_t> applied;
       const char *error = nullptr;                 // what overridePatchGotSlots returns for index 2
@@ -117,19 +125,20 @@ Dir.mktmpdir('patch-info-v4-wiring-') do |dir|
     struct ImageLoader {
       struct LinkContext { bool verboseMapping = false; bool linkingMainExecutable = false; };
       std::string install, path; bool inCache = false; bool neverUnload = false; mach_header header;
-      const mach_header *machHeader() const { return &header; }
-      std::map<std::string, uintptr_t> exports;
+      std::map<std::string, uintptr_t> exports; std::map<std::string, const ImageLoader*> reexportedFrom;
       void setNeverUnload() { neverUnload = true; }
       std::vector<const ImageLoader*> reExports;
       void forEachReExportDependent(void (^callback)(const ImageLoader*, bool&)) const { bool stop = false; for (const ImageLoader* d : reExports) { callback(d, stop); if (stop) break; } }
       const char *getInstallPath() const { return install.c_str(); }
       const char *getPath() const { return path.c_str(); }
       bool inSharedCache() const { return inCache; }
+      const mach_header *machHeader() const { return &header; }
       // the real lookup is ImageLoader::findExportedSymbolAddress (searchReExports, resolvers run for a GOT pointer)
       bool findExportedSymbolAddress(const LinkContext &, const char *name, const ImageLoader *requestor, int ordinal, bool runResolver, const ImageLoader **foundIn, uintptr_t *address) const {
         if (requestor != nullptr || ordinal != -1 || !runResolver) return false;
         auto it = exports.find(name); if (it == exports.end()) return false;
-        *foundIn = this; *address = it->second; return true;
+        auto via = reexportedFrom.find(name);
+        *foundIn = via == reexportedFrom.end() ? this : via->second; *address = it->second; return true;
       }
     };
     namespace dyld {
@@ -158,7 +167,7 @@ Dir.mktmpdir('patch-info-v4-wiring-') do |dir|
     }
     // a disk image standing in for cache image `index`, as loadPhase5 records it
     static void shadow(const char *install, uint32_t index) { ImageLoader *i = image(install); sAllImages.push_back(i); sDiskOverridesOfCacheImages.push_back({i, index}); }
-    static void reset(DyldSharedCache &cache) { sAllImages.clear(); sDiskOverridesOfCacheImages.clear(); cache.calls.clear(); cache.applied.clear(); cache.lastAddress.clear(); cache.failed.clear(); cache.extraNames.clear(); cache.extraFirst = false; sSplitCacheClassVerdicts.clear(); sGotOverrideVerdicts.clear(); processInfo.libSystemInitialized = false; gLinkContext.linkingMainExecutable = false; sNotifyObjCMapped = nullptr; cache.logOn.clear(); cache.actionNull.clear(); cache.patchedClients.clear(); sCacheImagesSeen.clear(); sCacheExportersDone.clear(); cache.error = nullptr; cache.patchInfo = true; logged.clear(); }
+    static void reset(DyldSharedCache &cache) { sAllImages.clear(); sDiskOverridesOfCacheImages.clear(); cache.calls.clear(); cache.applied.clear(); cache.lastAddress.clear(); cache.failed.clear(); cache.extraNames.clear(); cache.extraFirst = false; sSplitCacheClassVerdicts.clear(); sGotOverrideVerdicts.clear(); processInfo.libSystemInitialized = false; gLinkContext.linkingMainExecutable = false; sNotifyObjCMapped = nullptr; cache.logOn.clear(); cache.actionNull.clear(); cache.patchedClients.clear(); sCacheImagesSeen.clear(); sCacheExportersDone.clear(); cache.error = nullptr; cache.patchInfo = true; cache.arch = "arm64e"; logged.clear(); }
     static unsigned summaries() { unsigned n = 0; for (const std::string &l : logged) n += l.find("split cache GOT override: patched=") != std::string::npos; return n; }
 
     int main() {
@@ -184,7 +193,7 @@ Dir.mktmpdir('patch-info-v4-wiring-') do |dir|
       shadow("/usr/lib/libz.1.dylib", 3);
       overrideSplitCacheGotSlots();
       CHECK(cache.calls == std::vector<uint32_t>{1});
-      CHECK(cache.lastAddress.size() == 2 && cache.lastAddress["_open"] == 0x1000 && cache.lastAddress["_close"] == 0x2000);   // the loaded image's addresses
+      CHECK(cache.lastAddress.size() == 2 && cache.lastAddress["_open"] == (0x1000 | dyld3::darling::kThunkBit) && cache.lastAddress["_close"] == (0x2000 | dyld3::darling::kThunkBit));   // the loaded image's addresses, through the adapters for a plain exporter
       CHECK(logged.empty());                                              // a symbol Darling lacks is normal: no line without the verbose mapping option
 
       // --- a second pass (the next link) does not count the same exporter twice, a new one is added ---
@@ -339,10 +348,11 @@ Dir.mktmpdir('patch-info-v4-wiring-') do |dir|
         sDiskOverridesOfCacheImages.push_back({standIn, 1});
         overrideSplitCacheGotSlots();
       };
+      const uint64_t tk = dyld3::darling::kThunkBit;
       auto sibling = [&](const char *install, uintptr_t close) { ImageLoader *i = image(install); i->exports = {{"_close", close}}; return i; };
       familyCase(false, sibling("/usr/lib/system/libsystem_c.dylib", 0x5000), image("/usr/lib/system/libsystem_info.dylib"));
-      CHECK(cache.lastAddress.size() == 2 && cache.lastAddress["_open"] == 0x1000);
-      CHECK(cache.lastAddress["_close"] == 0x5000);                                           // the sibling's definition
+      CHECK(cache.lastAddress.size() == 2 && cache.lastAddress["_open"] == (0x1000 | tk));
+      CHECK(cache.lastAddress["_close"] == (0x5000 | tk));                                    // the sibling's definition
       CHECK(logged.empty());
       gLinkContext.verboseMapping = true;
       familyCase(false, sibling("/usr/lib/system/libsystem_c.dylib", 0x5000), image("/usr/lib/system/libsystem_info.dylib"));
@@ -352,14 +362,14 @@ Dir.mktmpdir('patch-info-v4-wiring-') do |dir|
       // the stand-in's own definition wins over a sibling's
       { familyCase(false, sibling("/usr/lib/system/libsystem_c.dylib", 0x5000), image("/usr/lib/system/libsystem_info.dylib"));
         sAllImages.back()->exports["_close"] = 0x2222; cache.applied.clear(); cache.lastAddress.clear(); overrideSplitCacheGotSlots();
-        CHECK(cache.lastAddress["_close"] == 0x2222); }
+        CHECK(cache.lastAddress["_close"] == (0x2222 | tk)); }
       // two siblings define the symbol: the first in the umbrella's re-export order wins, as in dyld's own override
       { familyCase(false, sibling("/usr/lib/system/libsystem_c.dylib", 0x5000), image("/usr/lib/system/libsystem_info.dylib"));
         ImageLoader *umbrella = nullptr, *first = nullptr; for (ImageLoader *i : sAllImages) { if (i->install == "/usr/lib/libSystem.B.dylib") umbrella = i; if (i->install == "/usr/lib/system/libsystem_info.dylib") first = i; }
         first->exports["_close"] = 0x6000; cache.applied.clear(); cache.lastAddress.clear(); overrideSplitCacheGotSlots();
-        CHECK(cache.lastAddress["_close"] == 0x6000);                                         // libsystem_info is listed before libsystem_c
+        CHECK(cache.lastAddress["_close"] == (0x6000 | tk));                                  // libsystem_info is listed before libsystem_c
         std::swap(umbrella->reExports[0], umbrella->reExports[2]); cache.applied.clear(); cache.lastAddress.clear(); overrideSplitCacheGotSlots();
-        CHECK(cache.lastAddress["_close"] == 0x5000); }
+        CHECK(cache.lastAddress["_close"] == (0x5000 | tk)); }
       // only an umbrella that re-exports the stand-in counts: with the umbrella no longer re-exporting it, nothing is borrowed
       familyCase(false, sibling("/usr/lib/system/libsystem_c.dylib", 0x5000), image("/usr/lib/system/libsystem_info.dylib"));
       cache.applied.clear(); cache.lastAddress.clear();
@@ -401,10 +411,10 @@ Dir.mktmpdir('patch-info-v4-wiring-') do |dir|
         sAllImages.push_back(standIn); sDiskOverridesOfCacheImages.push_back({standIn, 1});
         overrideSplitCacheGotSlots();
       };
-      twoUmbrellas(true, 0x5000, 0x7000);  CHECK(cache.lastAddress["_close"] == 0x5000);
-      twoUmbrellas(false, 0x5000, 0x7000); CHECK(cache.lastAddress["_close"] == 0x7000);
-      twoUmbrellas(true, 0, 0x7000);       CHECK(cache.lastAddress["_close"] == 0x7000);   // only the later umbrella's sibling defines it
-      twoUmbrellas(true, 0x5000, 0);       CHECK(cache.lastAddress["_close"] == 0x5000);   // only the earlier umbrella's sibling defines it
+      twoUmbrellas(true, 0x5000, 0x7000);  CHECK(cache.lastAddress["_close"] == (0x5000 | tk));
+      twoUmbrellas(false, 0x5000, 0x7000); CHECK(cache.lastAddress["_close"] == (0x7000 | tk));
+      twoUmbrellas(true, 0, 0x7000);       CHECK(cache.lastAddress["_close"] == (0x7000 | tk));   // only the later umbrella's sibling defines it
+      twoUmbrellas(true, 0x5000, 0);       CHECK(cache.lastAddress["_close"] == (0x5000 | tk));   // only the earlier umbrella's sibling defines it
 
       // --- the verdicts of a stand-in are kept across passes once libSystem is initialized: the stand-in's exports are changed between the passes to tell a
       // remembered answer from a new lookup (a real image's exports never change) ---
@@ -417,15 +427,15 @@ Dir.mktmpdir('patch-info-v4-wiring-') do |dir|
         for (ImageLoader *i : {sib, umbrella, standIn}) sAllImages.push_back(i);
         sDiskOverridesOfCacheImages.push_back({standIn, 1});
         overrideSplitCacheGotSlots();                                  // _open, _close: the stand-in's; _nosuchsymbol: nobody's
-        CHECK(cache.lastAddress["_open"] == 0x1000 && cache.failedHas("_nosuchsymbol"));
+        CHECK(cache.lastAddress["_open"] == (0x1000 | tk) && cache.failedHas("_nosuchsymbol"));
         cache.applied.clear(); cache.lastAddress.clear(); cache.failed.clear();
       };
       ImageLoader *m1, *m2, *m3;
-      // a hit is remembered: the second pass does not look again
+      // a hit is remembered (with its adapted target): the second pass does not look again
       memoCase(m1, m2, m3);
       m1->exports["_open"] = 0x9999;
       overrideSplitCacheGotSlots();
-      CHECK(cache.lastAddress["_open"] == 0x1000 && sGotOverrideVerdicts.size() == 1);
+      CHECK(cache.lastAddress["_open"] == (0x1000 | tk) && sGotOverrideVerdicts.size() == 1);
       // a miss is remembered too
       memoCase(m1, m2, m3);
       m1->exports["_nosuchsymbol"] = 0x3000;
@@ -437,7 +447,7 @@ Dir.mktmpdir('patch-info-v4-wiring-') do |dir|
       ImageLoader *earlier = sibling("/usr/lib/system/libsystem_info.dylib", 0x6000); earlier->exports["_open"] = 0x7000;
       sAllImages.push_back(earlier); m2->reExports = {m1, earlier, m3};
       overrideSplitCacheGotSlots();
-      CHECK(cache.lastAddress["_nosuchsymbol"] == 0x3000 && !cache.failedHas("_nosuchsymbol") && cache.lastAddress["_open"] == 0x1000);
+      CHECK(cache.lastAddress["_nosuchsymbol"] == (0x3000 | tk) && !cache.failedHas("_nosuchsymbol") && cache.lastAddress["_open"] == (0x1000 | tk));
       cache.applied.clear(); cache.lastAddress.clear(); m2->reExports = {m1, m3};   // and back: still re-resolved
       m1->exports.erase("_open");
       overrideSplitCacheGotSlots();
@@ -448,13 +458,13 @@ Dir.mktmpdir('patch-info-v4-wiring-') do |dir|
       m1->exports["_open"] = 0x9999;                                  // a changed export tells a kept verdict from a new lookup
       overrideSplitCacheGotSlots();
       CHECK(sGotOverrideVerdicts.size() == 2);
-      CHECK(cache.lastAddress["_open"] == 0x1000 && sGotOverrideVerdicts[m1].hits.size() == 2);   // m1's own verdicts survive
+      CHECK(cache.lastAddress["_open"] == (0x1000 | tk) && sGotOverrideVerdicts[m1].hits.size() == 2);   // m1's own verdicts survive
       // unloading an image clears every verdict
       cache.applied.clear(); cache.lastAddress.clear(); m1->exports["_open"] = 0x9999;
       removeImageVerdicts();
       CHECK(sGotOverrideVerdicts.empty());
       overrideSplitCacheGotSlots();
-      CHECK(cache.lastAddress["_open"] == 0x9999);
+      CHECK(cache.lastAddress["_open"] == (0x9999 | tk));
       // while launching (libSystem not initialized) nothing is kept: the next pass looks again
       reset(cache);
       sAllImages.push_back(image("/usr/lib/libz.1.dylib", true));
@@ -463,7 +473,7 @@ Dir.mktmpdir('patch-info-v4-wiring-') do |dir|
       CHECK(sGotOverrideVerdicts.empty());
       launched->exports["_open"] = 0x9999; cache.applied.clear();
       overrideSplitCacheGotSlots();
-      CHECK(cache.lastAddress["_open"] == 0x9999);
+      CHECK(cache.lastAddress["_open"] == (0x9999 | tk));
 
       // a class queried before a non-class symbol still invalidates verdicts when siblings change
       memoCase(m1, m2, m3);
@@ -471,7 +481,7 @@ Dir.mktmpdir('patch-info-v4-wiring-') do |dir|
       sAllImages.push_back(newSib); m2->reExports = {m1, newSib, m3};
       cache.extraFirst = true; cache.extraNames = {"_OBJC_CLASS_$_BeforeMiss"};
       overrideSplitCacheGotSlots();
-      CHECK(cache.lastAddress["_nosuchsymbol"] == 0x8000 && !cache.failedHas("_nosuchsymbol") && newSib->neverUnload);
+      CHECK(cache.lastAddress["_nosuchsymbol"] == (0x8000 | tk) && !cache.failedHas("_nosuchsymbol") && newSib->neverUnload);
       // another image supplying a class before objc registers must also be pinned neverUnload
       reset(cache);
       sAllImages.push_back(image("/usr/lib/libz.1.dylib", true));
@@ -492,6 +502,27 @@ Dir.mktmpdir('patch-info-v4-wiring-') do |dir|
       overrideSplitCacheGotSlots();
       CHECK(cache.calls.size() == 1 && cache.calls[0] == 3);
       dyld3::darling::cacheControl() = dyld3::darling::CacheControl();
+
+      // --- the exporter's own cpu subtype decides whether the adapters wrap the target: an arm64e exporter is bound as it is ---
+      reset(cache); sAllImages.push_back(image("/usr/lib/libz.1.dylib", true));
+      ImageLoader *signedKernel = image("/usr/lib/system/libsystem_kernel.dylib"); signedKernel->header.cpusubtype = 2;
+      sAllImages.push_back(signedKernel); sDiskOverridesOfCacheImages.push_back({signedKernel, 1});
+      overrideSplitCacheGotSlots();
+      CHECK(cache.lastAddress.size() == 2 && cache.lastAddress["_open"] == 0x1000 && cache.lastAddress["_close"] == 0x2000);
+      reset(cache); sAllImages.push_back(image("/usr/lib/libz.1.dylib", true)); shadow("/usr/lib/system/libsystem_kernel.dylib", 1);
+      overrideSplitCacheGotSlots();
+      CHECK(cache.lastAddress["_open"] == (0x1000 | dyld3::darling::kThunkBit));   // the control: the same exporter as a plain image
+      // a cache that is not arm64e has plain importers, so nothing is wrapped
+      reset(cache); cache.arch = "arm64"; sAllImages.push_back(image("/usr/lib/libz.1.dylib", true)); shadow("/usr/lib/system/libsystem_kernel.dylib", 1);
+      overrideSplitCacheGotSlots();
+      CHECK(cache.lastAddress["_open"] == 0x1000 && cache.lastAddress["_close"] == 0x2000);
+      // a symbol the recorded image re-exports belongs to the image that defines it, and its subtype is the one that counts
+      reset(cache); sAllImages.push_back(image("/usr/lib/libz.1.dylib", true));
+      ImageLoader *definer3 = image("/usr/lib/system/libsystem_c.dylib"); definer3->header.cpusubtype = 2;
+      ImageLoader *facade = image("/usr/lib/system/libsystem_kernel.dylib"); facade->reexportedFrom["_close"] = definer3;
+      sAllImages.push_back(facade); sDiskOverridesOfCacheImages.push_back({facade, 1});
+      overrideSplitCacheGotSlots();
+      CHECK(cache.lastAddress["_open"] == (0x1000 | dyld3::darling::kThunkBit) && cache.lastAddress["_close"] == 0x2000);
 
       // --- a reader error halts, naming the exporter and the reason ---
       reset(cache);
