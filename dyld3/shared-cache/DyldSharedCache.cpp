@@ -1494,6 +1494,7 @@ static const char* applyPatchLocation(const PatchMappings& maps, PatchWriter& wr
 // This file is also built into libdyld, which has no C++ library: a bitmap of the exporters done, for the one cache of the process.
 static const uint32_t kMaxPatchableImages = 8192;
 static uint64_t sPatchedExporters[kMaxPatchableImages / 64];
+static uint64_t sCheckedExporters[kMaxPatchableImages / 64];    // exporters whose tables, plain part included, have been checked once
 static const DyldSharedCache* sPatchedCache;
 
 const char* DyldSharedCache::overridePatchGotSlots(uint32_t imageIndex, bool (^resolve)(const char* symbol, uint64_t* address),
@@ -1504,6 +1505,7 @@ const char* DyldSharedCache::overridePatchGotSlots(uint32_t imageIndex, bool (^r
         return kPatchErrImage;
     if ( sPatchedCache != this ) {
         memset(sPatchedExporters, 0, sizeof(sPatchedExporters));
+        memset(sCheckedExporters, 0, sizeof(sCheckedExporters));
         sPatchedCache = this;
     }
     // An exporter that is done has its GOT patched for good; it is entered again only to patch the plain locations of clients that appeared since
@@ -1519,9 +1521,14 @@ const char* DyldSharedCache::overridePatchGotSlots(uint32_t imageIndex, bool (^r
         return kPatchErrNotMapped;
     if ( const char* error = openPatchTablesV4(this, maps, &t) )
         return error;
-    PatchCursors cursors(UINT64_MAX);
-    if ( const char* error = checkPatchExporterV4(t, maps, imageIndex, true, &cursors) )
-        return error;
+    // the whole plain table of an exporter is checked once, not at every dlopen that brings a client
+    const bool checked = (sCheckedExporters[imageIndex / 64] & (1ULL << (imageIndex % 64))) != 0;
+    if ( !checked ) {
+        PatchCursors cursors(UINT64_MAX);
+        if ( const char* error = checkPatchExporterV4(t, maps, imageIndex, true, &cursors) )
+            return error;
+        sCheckedExporters[imageIndex / 64] |= 1ULL << (imageIndex % 64);
+    }
 
     const dyld_cache_image_patches_v4& p = t.patches[imageIndex];
     ExportMemo memo;
@@ -1591,6 +1598,30 @@ const char* DyldSharedCache::overridePatchGotSlots(uint32_t imageIndex, bool (^r
         return kPatchErrRestore;
     if ( !gotDone )
         sPatchedExporters[imageIndex / 64] |= 1ULL << (imageIndex % 64);
+    return nullptr;
+}
+// Whether the exporter has an export that `covered` does not name: what a disk image standing in for the exporter leaves to the cache's own definition.
+const char* DyldSharedCache::patchExportsNotCovered(uint32_t imageIndex, bool (^covered)(const char* symbol), bool* anyKept) const
+{
+    *anyKept = false;
+    if ( imageIndex >= kMaxPatchableImages )
+        return kPatchErrImage;
+    PatchMappings maps;
+    PatchTablesV4 t;
+    if ( !patchMappings(this, &maps) )
+        return kPatchErrNotMapped;
+    if ( const char* error = openPatchTablesV4(this, maps, &t) )
+        return error;
+    PatchCursors cursors(UINT64_MAX);
+    if ( const char* error = checkPatchExporterV4(t, maps, imageIndex, false, &cursors) )
+        return error;
+    const dyld_cache_image_patches_v4& p = t.patches[imageIndex];
+    for (uint64_t i = p.exportsStartIndex; i != (uint64_t)p.exportsStartIndex + p.exportsCount; ++i) {
+        if ( !covered(t.names + (t.exports[i].nameKind & 0x0fffffffu)) ) {
+            *anyKept = true;
+            break;
+        }
+    }
     return nullptr;
 }
 // ---- end of the patch info reader and override ----
