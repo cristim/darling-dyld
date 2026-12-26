@@ -148,7 +148,7 @@ Dir.mktmpdir('patch-info-v4-wiring-') do |dir|
       std::string install, path; bool inCache = false; bool neverUnload = false; mach_header header;
       std::map<std::string, uintptr_t> exports; std::map<std::string, const ImageLoader*> reexportedFrom;
       void setNeverUnload() { neverUnload = true; }
-      std::vector<const ImageLoader*> reExports;
+      std::vector<const ImageLoader*> reExports; mutable unsigned resolverLookups = 0;
       void forEachReExportDependent(void (^callback)(const ImageLoader*, bool&)) const { bool stop = false; for (const ImageLoader* d : reExports) { callback(d, stop); if (stop) break; } }
       const char *getInstallPath() const { return install.c_str(); }
       const char *getPath() const { return path.c_str(); }
@@ -157,6 +157,7 @@ Dir.mktmpdir('patch-info-v4-wiring-') do |dir|
       // the real lookup is ImageLoader::findExportedSymbolAddress (searchReExports, resolvers run for a GOT pointer)
       bool findExportedSymbolAddress(const LinkContext &, const char *name, const ImageLoader *requestor, int ordinal, bool runResolver, const ImageLoader **foundIn, uintptr_t *address) const {
         if (requestor != nullptr || ordinal != -1) return false;
+        resolverLookups += runResolver;
         auto it = exports.find(name); if (it == exports.end()) return false;
         auto via = reexportedFrom.find(name);
         *foundIn = via == reexportedFrom.end() ? this : via->second; *address = it->second; return true;
@@ -188,7 +189,7 @@ Dir.mktmpdir('patch-info-v4-wiring-') do |dir|
     }
     // a disk image standing in for cache image `index`, as loadPhase5 records it
     static void shadow(const char *install, uint32_t index) { ImageLoader *i = image(install); sAllImages.push_back(i); sDiskOverridesOfCacheImages.push_back({i, index}); }
-    static void reset(DyldSharedCache &cache) { sAllImages.clear(); sDiskOverridesOfCacheImages.clear(); cache.calls.clear(); cache.applied.clear(); cache.reExports.clear(); cache.lastAddress.clear(); cache.lastAddressByIndex.clear(); cache.failed.clear(); cache.extraNames.clear(); cache.extraFirst = false; delete sSplitCacheClassVerdicts; sSplitCacheClassVerdicts = nullptr; delete sGotOverrideVerdicts; sGotOverrideVerdicts = nullptr; processInfo.libSystemInitialized = false; gLinkContext.linkingMainExecutable = false; sNotifyObjCMapped = nullptr; cache.logOn.clear(); cache.actionNull.clear(); cache.patchedClients.clear(); cache.actionsOf.clear(); cache.coverageChecks = 0; cache.nonKind8Class = false; sReplacedKeepsExports.clear(); sCacheImagesSeen.clear(); sCacheExportersDone.clear(); sCacheExporterStandIn.clear(); cache.error = nullptr; cache.patchInfo = true; cache.arch = "arm64e"; logged.clear(); }
+    static void reset(DyldSharedCache &cache) { sAllImages.clear(); sDiskOverridesOfCacheImages.clear(); cache.calls.clear(); cache.applied.clear(); cache.reExports.clear(); cache.lastAddress.clear(); cache.lastAddressByIndex.clear(); cache.failed.clear(); cache.extraNames.clear(); cache.extraFirst = false; delete sSplitCacheClassVerdicts; sSplitCacheClassVerdicts = nullptr; delete sGotOverrideVerdicts; sGotOverrideVerdicts = nullptr; processInfo.libSystemInitialized = false; gLinkContext.linkingMainExecutable = false; sNotifyObjCMapped = nullptr; cache.logOn.clear(); cache.actionNull.clear(); cache.patchedClients.clear(); cache.actionsOf.clear(); cache.coverageChecks = 0; cache.nonKind8Class = false; sReplacedKeepsExports.clear(); sCacheImagesSeen.clear(); sCacheExportersDone.clear(); sCacheExporterStandIn.clear(); sCacheImagesLoaded.clear(); cache.error = nullptr; cache.patchInfo = true; cache.arch = "arm64e"; logged.clear(); }
     static unsigned summaries() { unsigned n = 0; for (const std::string &l : logged) n += l.find("split cache GOT override: patched=") != std::string::npos; return n; }
 
     int main() {
@@ -738,6 +739,77 @@ Dir.mktmpdir('patch-info-v4-wiring-') do |dir|
       overrideSplitCacheGotSlots();
       CHECK(cache.calls == std::vector<uint32_t>{1});
       dyld3::darling::cacheControl() = dyld3::darling::CacheControl();
+
+      // a re-exported child (2) that is itself loaded from the cache: its clients get what the stand-in defines, a class the stand-in lacks
+      // is the child's own and never nil, and the child's pointers to its own exports are not touched
+      {
+        const int I = DyldSharedCache::kPlainClientIgnore, P = DyldSharedCache::kPlainClientPatch;
+        for (bool registered : {false, true}) {
+          reset(cache); sNotifyObjCMapped = registered ? (void *)1 : nullptr;
+          cache.reExports[1] = {2};
+          cache.extraNames = {"_OBJC_CLASS_$_OnlyInChild", "_OBJC_CLASS_$_InBoth", "_OBJC_CLASS_$_Nowhere"};
+          ImageLoader *parent = image("/usr/lib/system/libsystem_kernel.dylib"), *child = image("/usr/lib/system/libsystem_c.dylib", true), *other = image("/usr/lib/libother.dylib");
+          parent->exports["_OBJC_CLASS_$_InBoth"] = 0x5000;
+          child->exports = {{"_open", 0x7000}, {"_nosuchsymbol", 0x7100}, {"_OBJC_CLASS_$_OnlyInChild", 0x7200}, {"_OBJC_CLASS_$_InBoth", 0x7300}};
+          other->exports["_OBJC_CLASS_$_OnlyInChild"] = 0x9000;
+          sAllImages = {parent, child, other}; sDiskOverridesOfCacheImages.push_back({parent, 1});
+          overrideSplitCacheGotSlots();
+          CHECK((cache.calls == std::vector<uint32_t>{1, 2}));
+          std::map<std::string, uint64_t> &got = cache.lastAddressByIndex[2];
+          CHECK(got["_OBJC_CLASS_$_OnlyInChild"] == 0x7200 && got["_OBJC_CLASS_$_InBoth"] == 0x5000);
+          CHECK(got["_open"] == (0x1000 | dyld3::darling::kThunkBit) && !got.count("_nosuchsymbol"));   // functions are the stand-in's; one it lacks keeps the cache's pointer
+          CHECK(cache.failedHas("_OBJC_CLASS_$_Nowhere"));
+          CHECK((cache.actionsOf == std::vector<std::vector<int>>{{I, P, P, I, I, I}, {I, P, I, I, I, I}}));
+          // the next pass has nothing to do, and one with a new client leaves the child's own pointers alone too
+          cache.calls.clear(); cache.actionNull.clear(); overrideSplitCacheGotSlots();
+          CHECK((cache.actionNull == std::vector<bool>{true, true}));
+          cache.calls.clear(); cache.actionsOf.clear();
+          sAllImages.push_back(image("/usr/lib/libz.1.dylib", true)); overrideSplitCacheGotSlots();
+          CHECK((cache.calls == std::vector<uint32_t>{1, 2}));
+          CHECK(cache.actionsOf.size() == 2 && cache.actionsOf[1][2] == I && cache.actionsOf[1][3] == P);
+        }
+
+        // a dlopen loads the child after a pass that redirected its pointers: they get its own exports back, once, and a new client gets
+        // the child's class instead of the nil that the first pass recorded
+        reset(cache);
+        cache.reExports[1] = {2}; cache.extraNames = {"_OBJC_CLASS_$_OnlyInChild"};
+        sAllImages.push_back(image("/usr/lib/libz.1.dylib", true));
+        shadow("/usr/lib/system/libsystem_kernel.dylib", 1);
+        overrideSplitCacheGotSlots();
+        CHECK(cache.actionsOf.size() == 2 && cache.actionsOf[1][2] == P);                     // absent: the exports it keeps run with Darling's classes
+        CHECK(cache.failedHas("_OBJC_CLASS_$_OnlyInChild"));
+        ImageLoader *late = image("/usr/lib/system/libsystem_c.dylib", true);
+        late->exports = {{"_open", 0x7000}, {"_close", 0x7050}, {"_nosuchsymbol", 0x7100}, {"_OBJC_CLASS_$_OnlyInChild", 0x7200}};
+        sAllImages.push_back(late); sNotifyObjCMapped = (void *)1;
+        cache.calls.clear(); cache.actionsOf.clear(); cache.failed.clear();
+        overrideSplitCacheGotSlots();
+        CHECK((cache.calls == std::vector<uint32_t>{1, 2, 2}));
+        CHECK((cache.actionsOf.back() == std::vector<int>{I, I, P, I, I, I}));
+        CHECK((cache.failed == std::vector<std::string>{"_nosuchsymbol", "_OBJC_CLASS_$_OnlyInChild"}));   // exporter 1 lacks both; the child's own pointers all resolve
+        CHECK(cache.actionsOf[0][2] == P && cache.actionsOf[1][2] == I);                      // it has not run: its pointers to other exporters are patched
+        CHECK(cache.lastAddressByIndex[2]["_open"] == 0x7000 && cache.lastAddressByIndex[2]["_nosuchsymbol"] == 0x7100 && cache.lastAddressByIndex[2]["_OBJC_CLASS_$_OnlyInChild"] == 0x7200);
+        cache.calls.clear(); cache.failed.clear(); cache.lastAddressByIndex.clear();
+        sAllImages.push_back(image("/usr/lib/libSystem.B.dylib", true));
+        overrideSplitCacheGotSlots();
+        CHECK((cache.calls == std::vector<uint32_t>{1, 2}) && cache.lastAddressByIndex[2]["_OBJC_CLASS_$_OnlyInChild"] == 0x7200);
+        CHECK(late->resolverLookups == 0);                                                    // the cache's own pointer to an export with a resolver is its stub
+
+        // two children that a pass handled as replaced, loaded by one dlopen with a new stand-in (5): each is a new client of the other and of 5
+        reset(cache);
+        cache.reExports[1] = {2, 4};
+        sAllImages.push_back(image("/usr/lib/libSystem.B.dylib", true));
+        shadow("/usr/lib/system/libsystem_kernel.dylib", 1);
+        overrideSplitCacheGotSlots();
+        sAllImages.push_back(image("/usr/lib/system/libsystem_c.dylib", true)); sAllImages.push_back(image("/usr/lib/system/libsystem_malloc.dylib", true));
+        shadow("/usr/lib/system/libsystem_platform.dylib", 5);
+        cache.calls.clear(); cache.actionsOf.clear();
+        overrideSplitCacheGotSlots();
+        CHECK((cache.calls == std::vector<uint32_t>{1, 2, 2, 4, 4, 5}));
+        for (size_t c : {0, 3, 5}) CHECK(cache.actionsOf[c][2] == P);
+        for (size_t c : {0, 1, 5}) CHECK(cache.actionsOf[c][4] == P);
+        cache.calls.clear(); cache.actionNull.clear(); overrideSplitCacheGotSlots();
+        CHECK((cache.calls == std::vector<uint32_t>{1, 2, 4, 5}) && (cache.actionNull == std::vector<bool>{true, true, true, true}));
+      }
 
       // separate sSplitCacheClassVerdicts per exporter index and memoized sGotOverrideVerdicts reused by inherited child
       reset(cache);
