@@ -279,6 +279,12 @@ static void checkTable()
 	bad({ "_a", 1, 1, 0, ReturnFix::None, 2, AdapterStatus::Probed, "e" }, "block argument also stripped");
 	bad({ "_a", 1, 0, 0, ReturnFix::None, 1, AdapterStatus::Unsupported, "e" }, "unsupported row with an action");
 	bad({ "_a", 1, 0, 0, ReturnFix::None, 1, AdapterStatus::HandledElsewhere, "e" }, "handled-elsewhere row with an action");
+
+	for (size_t i = 0; i < n; ++i)
+		CHECK(findAdapterRow(rows[i].symbol) == &rows[i], "lookup mismatch for %s", rows[i].symbol);
+	const char* misses[] = { nullptr, "", "_", "_$", "_OBJC_CLASS_$_NSObject", "qsort", "_qsort2", "_qsor", "__dispatch_async", "_\x80" "foo" };
+	for (const char* m : misses)
+		CHECK(findAdapterRow(m) == nullptr, "unexpected hit for %s", m ? m : "<null>");
 }
 
 // ---------------------------------------------------------------- helpers for the authentication checks

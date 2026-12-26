@@ -170,6 +170,12 @@ static void checkTable()
 	};
 	for (const ReverseRow& bad : badStructs)
 		CHECK(validateReverseRows(&bad, 1) != nullptr, "a malformed struct row was accepted (struct argument %u, words %u, mask %x)", bad.structArg, bad.structWords, bad.structSignMask);
+
+	for (size_t i = 0; i < n; ++i)
+		CHECK(findReverseRow(rows[i].symbol) == &rows[i], "reverse lookup mismatch for %s", rows[i].symbol);
+	const char* misses[] = { nullptr, "", "_", "_$", "_OBJC_CLASS_$_NSObject", "atexit", "_atexit2", "_atexi", "__qsort", "_\x80" "foo" };
+	for (const char* m : misses)
+		CHECK(findReverseRow(m) == nullptr, "unexpected reverse hit for %s", m ? m : "<null>");
 }
 
 static void checkSetHandler()

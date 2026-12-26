@@ -18,13 +18,71 @@ namespace darling {
 
 using AdapterSign = dyld3::MachOLoaded::ChainedFixupPointerOnDisk::Arm64e;
 
-static const AdapterRow kRows[] = {
+static constexpr AdapterRow kRows[] = {
 #include "DarlingArm64eAdapterRows.inc"
 };
 
-static const ReverseRow kReverseRows[] = {
+static constexpr ReverseRow kReverseRows[] = {
 #include "DarlingArm64eReverseRows.inc"
 };
+
+static constexpr uint32_t fnv1aHash(const char* s)
+{
+	uint32_t h = 2166136261u;
+	for (const char* p = s; *p != '\0'; ++p) {
+		h ^= static_cast<uint8_t>(*p);
+		h *= 16777619u;
+	}
+	return h;
+}
+
+// Compile-time open-addressed index with a 256-bit symbol[1] reject mask (zero runtime init).
+template <typename Row, size_t N, size_t TableSize>
+struct SymbolIndex {
+	static_assert(TableSize > 0 && (TableSize & (TableSize - 1)) == 0, "TableSize must be a power of two");
+	static_assert(N * 2 <= TableSize, "TableSize must keep load factor <= 50%");
+	static_assert(N <= 32767, "slot index must fit in int16_t");
+
+	uint64_t secondCharMask[4] = { 0, 0, 0, 0 };
+	int16_t slots[TableSize] = {};
+
+	constexpr explicit SymbolIndex(const Row (&rows)[N])
+	{
+		for (size_t i = 0; i < TableSize; ++i)
+			slots[i] = -1;
+		for (size_t i = 0; i < N; ++i) {
+			const char* sym = rows[i].symbol;
+			if ( (sym == nullptr) || (sym[0] != '_') )
+				continue;
+			const unsigned char c1 = static_cast<unsigned char>(sym[1]);
+			secondCharMask[c1 >> 6] |= (1ULL << (c1 & 63));
+			size_t idx = fnv1aHash(sym) & (TableSize - 1);
+			while ( slots[idx] != -1 )
+				idx = (idx + 1) & (TableSize - 1);
+			slots[idx] = static_cast<int16_t>(i);
+		}
+	}
+
+	const Row* lookup(const Row (&rows)[N], const char* symbol) const
+	{
+		if ( (symbol == nullptr) || (symbol[0] != '_') )
+			return nullptr;
+		const unsigned char c1 = static_cast<unsigned char>(symbol[1]);
+		if ( (secondCharMask[c1 >> 6] & (1ULL << (c1 & 63))) == 0 )
+			return nullptr;
+		size_t idx = fnv1aHash(symbol) & (TableSize - 1);
+		while ( slots[idx] != -1 ) {
+			const Row* row = &rows[slots[idx]];
+			if ( strcmp(row->symbol, symbol) == 0 )
+				return row;
+			idx = (idx + 1) & (TableSize - 1);
+		}
+		return nullptr;
+	}
+};
+
+static constexpr SymbolIndex<AdapterRow, sizeof(kRows) / sizeof(kRows[0]), 512> kRowIndex(kRows);
+static constexpr SymbolIndex<ReverseRow, sizeof(kReverseRows) / sizeof(kReverseRows[0]), 256> kReverseRowIndex(kReverseRows);
 
 // A Block_literal_1. flags: 1<<24 BLOCK_NEEDS_FREE (heap), 1<<28 BLOCK_IS_GLOBAL.
 struct BlockLiteral {
@@ -101,11 +159,7 @@ const AdapterRow* adapterRows(size_t* count)
 
 const AdapterRow* findAdapterRow(const char* symbol)
 {
-	for (const AdapterRow& row : kRows) {
-		if ( strcmp(row.symbol, symbol) == 0 )
-			return &row;
-	}
-	return nullptr;
+	return kRowIndex.lookup(kRows, symbol);
 }
 
 const char* validateAdapterRows(const AdapterRow* rows, size_t count)
@@ -815,11 +869,7 @@ const ReverseRow* reverseRows(size_t* count)
 
 const ReverseRow* findReverseRow(const char* symbol)
 {
-	for (const ReverseRow& row : kReverseRows) {
-		if ( strcmp(row.symbol, symbol) == 0 )
-			return &row;
-	}
-	return nullptr;
+	return kReverseRowIndex.lookup(kReverseRows, symbol);
 }
 
 const char* validateReverseRows(const ReverseRow* rows, size_t count)
