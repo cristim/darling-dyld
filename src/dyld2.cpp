@@ -4295,9 +4295,11 @@ static ImageLoader* loadPhase3(const char* path, const char* orgPath, const Load
 		}
 	}
 	else if ( (strncmp(path, "@loader_path/", 13) == 0) && (context.origin != NULL) ) {
+#ifndef DARLING // macOS 26 allows it, unlike @executable_path and an LC_RPATH with an @ path
 		// @loader_path cannot be used from the main executable of a setuid process rdar://problem/4589305
 		if ( !gLinkContext.allowAtPaths  && (strcmp(context.origin, sExecPath) == 0) )
 			throwf("unsafe use of @loader_path in %s with restricted binary (Codesign main executable with Library Validation to allow @ paths)", context.origin);
+#endif
 		// handle @loader_path path prefix
 		char newPath[strlen(context.origin) + strlen(path)];
 		strcpy(newPath, context.origin);

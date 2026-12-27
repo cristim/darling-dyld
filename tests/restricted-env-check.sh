@@ -22,6 +22,10 @@ mkdir -p "$D/a" "$D/b"
 cp "$D/normal" "$D/setuid" && chmod u+s "$D/setuid"
 cp "$D/normal" "$D/setgid" && chmod g+s "$D/setgid"
 "$CC" "$@" -Wl,-sectcreate,__RESTRICT,__restrict,/dev/null -o "$D/restrict" "$src" "$D/a/libwhich.dylib"
+for p in loader executable; do
+	"$CC" "$@" -dynamiclib -DWHICH_LIB="\"$p\"" -install_name "@${p}_path/lib$p.dylib" -o "$D/lib$p.dylib" "$src"
+	"$CC" "$@" -Wl,-sectcreate,__RESTRICT,__restrict,/dev/null -o "$D/$p" "$src" "$D/lib$p.dylib"
+done
 
 status=0
 check() {   # program, expected output
@@ -41,4 +45,12 @@ for p in setuid setgid restrict; do
 	check "$p" "parent: library=a dyld_vars=0
 program: library=a dyld_vars=0" "$D/normal"
 done
+# of the @ paths, macOS 26 lets a restricted program use only @loader_path
+check loader "program: library=loader dyld_vars=0"
+if "$D/executable" >/dev/null 2>&1; then
+	echo "FAIL executable: @executable_path was expanded"
+	status=1
+else
+	echo "ok executable"
+fi
 exit $status
