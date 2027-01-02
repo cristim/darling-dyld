@@ -1832,7 +1832,7 @@ void RuntimeState::notifyLoad(const std::span<const Loader*>& newLoaders)
     const char*                     pathsBuffer[count];
     const mach_header*              mhBuffer[count];
     _dyld_objc_notify_mapped_info   infos[count];
-    if ( _notifyObjCMapped3 != nullptr ) {
+    if ( (_notifyObjCMapped3 != nullptr) || (_notifyObjCMapped2 != nullptr) || (_notifyObjCMapped != nullptr) ) {
         // Set the low bit of the flags if TPRO is enabled on the image. objc needs to know when its enabled for the process
         // TODO: Remove this once TPRO headers have been updated to not need it
         uint32_t imageFlags = 0;
@@ -1878,7 +1878,12 @@ void RuntimeState::notifyLoad(const std::span<const Loader*>& newLoaders)
                     };
 
                     // FIXME: This should be wrapped in withReadOnlyMemory
-                    _notifyObjCMapped3(loadersWithObjC, &infos[0], makeImageMutable);
+                    if ( _notifyObjCMapped3 != nullptr )
+                        _notifyObjCMapped3(loadersWithObjC, &infos[0], makeImageMutable);
+                    else if ( _notifyObjCMapped2 != nullptr )
+                        _notifyObjCMapped2(loadersWithObjC, &infos[0]);
+                    else
+                        _notifyObjCMapped(loadersWithObjC, &pathsBuffer[0], &mhBuffer[0]);
                 }
                 if ( this->config.log.notifications ) {
                     this->log("objc-mapped-notifier called with %d images:\n", loadersWithObjC);
@@ -2127,13 +2132,18 @@ void RuntimeState::removeLoaders(const std::span<const Loader*>& loadersToRemove
 
 #if BUILDING_DYLD || BUILDING_UNIT_TESTS
 void RuntimeState::setObjCNotifiers(ObjCUnmapped unmapped, ObjCPatchClass patchClass,
-                                    ObjCInit2 init2, ObjCMapped3 mapped3)
+                                    ObjCInit2 init2, ObjCMapped3 mapped3,
+                                    ObjCMapped2 mapped2, ObjCMapped mapped, ObjCInit init)
 {
     MemoryManager::withWritableMemory([&]{
         _notifyObjCUnmapped     = unmapped;
         _notifyObjCPatchClass   = patchClass;
         _notifyObjCInit2        = init2;
+        _notifyObjCInit         = init;
         _notifyObjCMapped3      = mapped3;
+        _notifyObjCMapped2      = mapped2;
+        _notifyObjCMapped       = mapped;
+        const bool hasMapped = (_notifyObjCMapped3 != nullptr) || (_notifyObjCMapped2 != nullptr) || (_notifyObjCMapped != nullptr);
         locks.withLoadersReadLock(^{
             if ( (_notifyObjCPatchClass != nullptr) && !this->objcReplacementClasses.empty() ) {
                 // Tell Symbolication that we are patching classes
@@ -2177,14 +2187,14 @@ void RuntimeState::setObjCNotifiers(ObjCUnmapped unmapped, ObjCPatchClass patchC
                     infos.push_back({ml, ldr->path(*this), (_dyld_section_location_info_t)ldr, ldr->dyldDoesObjCFixups(), perImageFlags});
 
                     // Make the memory read-write while map_images runs
-                    if ( ldr->hasConstantSegmentsToProtect() && ldr->hasReadOnlyObjC )
+                    if ( hasMapped && ldr->hasConstantSegmentsToProtect() && ldr->hasReadOnlyObjC )
                         ldr->makeSegmentsReadWrite(*this);
 
                     if ( ldr->dylibInDyldCache )
                         sharedCacheLoaders = true;
                 }
             }
-            if ( !mhs.empty() ) {
+            if ( !mhs.empty() && hasMapped ) {
                 DyldCacheDataConstLazyScopedWriter dataConstWriter(*this);
                 DyldCacheDataConstLazyScopedWriter* dataConstWriterPtr = &dataConstWriter;
                 {
@@ -2203,7 +2213,12 @@ void RuntimeState::setObjCNotifiers(ObjCUnmapped unmapped, ObjCPatchClass patchC
                     uint32_t infosCount = (uint32_t)infos.count();
 
                     // FIXME: This should be wrapped in withReadOnlyMemory
-                    _notifyObjCMapped3(infosCount, infosBase, makeImageMutable);
+                    if ( _notifyObjCMapped3 != nullptr )
+                        _notifyObjCMapped3(infosCount, infosBase, makeImageMutable);
+                    else if ( _notifyObjCMapped2 != nullptr )
+                        _notifyObjCMapped2(infosCount, infosBase);
+                    else
+                        _notifyObjCMapped(infosCount, &paths[0], &mhs[0]);
                 }
                 if ( this->config.log.notifications ) {
                     this->log("objc-mapped-notifier called with %lld images:\n", mhs.count());
@@ -2228,7 +2243,7 @@ void RuntimeState::notifyObjCInit(const Loader* ldr)
     if ( !ldr->mayHavePlusLoad )
         return;
 
-    if ( _notifyObjCInit2 != nullptr ) {
+    if ( (_notifyObjCInit2 != nullptr) || (_notifyObjCInit != nullptr) ) {
         const MachOLoaded* ml  = ldr->loadAddress(*this);
         const char*        pth = ldr->path(*this);
         dyld3::ScopedTimer timer(DBG_DYLD_TIMING_OBJC_INIT, (uint64_t)ml, 0, 0);
@@ -2238,7 +2253,10 @@ void RuntimeState::notifyObjCInit(const Loader* ldr)
             ml, pth, (_dyld_section_location_info_t)ldr, ldr->dyldDoesObjCFixups(), 0
         };
         MemoryManager::withReadOnlyMemory([&]{
-            _notifyObjCInit2(&info);
+            if ( _notifyObjCInit2 != nullptr )
+                _notifyObjCInit2(&info);
+            else
+                _notifyObjCInit(pth, ml);
         });
     }
 }

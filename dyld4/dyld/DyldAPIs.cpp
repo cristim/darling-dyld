@@ -890,20 +890,37 @@ void APIs::_dyld_register_func_for_remove_image(NotifyFunc func)
 }
 
 // FIXME: Remove this once libobjc moves to _dyld_objc_register_callbacks()
-void APIs::_dyld_objc_notify_register(ReadOnlyCallback<_dyld_objc_notify_mapped>,
-                                      ReadOnlyCallback<_dyld_objc_notify_init>,
-                                      ReadOnlyCallback<_dyld_objc_notify_unmapped>)
+void APIs::_dyld_objc_notify_register(ReadOnlyCallback<_dyld_objc_notify_mapped> mapped,
+                                      ReadOnlyCallback<_dyld_objc_notify_init> init,
+                                      ReadOnlyCallback<_dyld_objc_notify_unmapped> unmapped)
 {
+#if defined(DARLING)
+    setObjCNotifiers(unmapped, nullptr, nullptr, nullptr, nullptr, mapped, init);
+#else
+    (void)mapped;
+    (void)init;
+    (void)unmapped;
 #if BUILDING_DYLD
     halt("_dyld_objc_notify_register is unsupported");
+#endif
 #endif
 }
 
 void APIs::_dyld_objc_register_callbacks(const ObjCCallbacks* callbacks)
 {
     if ( config.log.apis ) {
-        void** p = (void**)callbacks;
-        log("_dyld_objc_register_callbacks(%lu, %p, %p, %p, %p)\n", callbacks->version, p[1], p[2], p[31], p[4]);
+#if defined(DARLING)
+        const bool hasFourPointers = (callbacks->version >= 2) && (callbacks->version <= 4);
+#else
+        const bool hasFourPointers = (callbacks->version == 4);
+#endif
+        if ( hasFourPointers ) {
+            void** p = (void**)callbacks;
+            log("_dyld_objc_register_callbacks(%lu, %p, %p, %p, %p)\n", callbacks->version, p[1], p[2], p[3], p[4]);
+        }
+        else {
+            log("_dyld_objc_register_callbacks(%lu)\n", callbacks->version);
+        }
     }
 
     if ( callbacks->version == 1 ) {
@@ -912,12 +929,18 @@ void APIs::_dyld_objc_register_callbacks(const ObjCCallbacks* callbacks)
 #endif
     }
     else if ( callbacks->version == 2 ) {
-#if BUILDING_DYLD
+#if defined(DARLING)
+        const ObjCCallbacksV2* v2 = (const ObjCCallbacksV2*)callbacks;
+        setObjCNotifiers(v2->unmapped, v2->patches, v2->init, nullptr, v2->mapped);
+#elif BUILDING_DYLD
         halt("_dyld_objc_register_callbacks v2 is no longer supported");
 #endif
     }
     else if ( callbacks->version == 3 ) {
-#if BUILDING_DYLD
+#if defined(DARLING)
+        const ObjCCallbacksV4* v3 = (const ObjCCallbacksV4*)callbacks;
+        setObjCNotifiers(v3->unmapped, v3->patches, v3->init, v3->mapped);
+#elif BUILDING_DYLD
         halt("_dyld_objc_register_callbacks v3 is no longer supported");
 #endif
     }

@@ -958,6 +958,30 @@ void _dyld_objc_register_callbacks(const _dyld_objc_callbacks* callbacks)
         newCallbacks.patches = v4->patches;
         gAPIs->_dyld_objc_register_callbacks(&newCallbacks);
     }
+#if defined(DARLING)
+    else if ( callbacks->version == 2 ) {
+        const _dyld_objc_callbacks_v2* v2 = (const _dyld_objc_callbacks_v2*)callbacks;
+
+        dyld4::ObjCCallbacksV2 newCallbacks;
+        newCallbacks.version = callbacks->version;
+        newCallbacks.mapped = v2->mapped;
+        newCallbacks.init = v2->init;
+        newCallbacks.unmapped = v2->unmapped;
+        newCallbacks.patches = v2->patches;
+        gAPIs->_dyld_objc_register_callbacks(&newCallbacks);
+    }
+    else if ( callbacks->version == 3 ) {
+        const _dyld_objc_callbacks_v3* v3 = (const _dyld_objc_callbacks_v3*)callbacks;
+
+        dyld4::ObjCCallbacksV4 newCallbacks;
+        newCallbacks.version = callbacks->version;
+        newCallbacks.mapped = v3->mapped;
+        newCallbacks.init = v3->init;
+        newCallbacks.unmapped = v3->unmapped;
+        newCallbacks.patches = v3->patches;
+        gAPIs->_dyld_objc_register_callbacks(&newCallbacks);
+    }
+#endif
     else {
         dyld4::ObjCCallbacks newCallbacks;
         newCallbacks.version = callbacks->version;

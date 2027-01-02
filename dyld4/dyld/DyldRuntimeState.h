@@ -180,8 +180,11 @@ typedef ReadOnlyCallback<IterateCacheTextFuncPtr>       IterateCacheTextFunc;
 typedef ReadOnlyCallback<ObjCClassFuncPtr>              ObjCClassFunc;
 typedef ReadOnlyCallback<ObjCProtocolFuncPtr>           ObjCProtocolFunc;
 typedef ReadOnlyCallback<ObjCVisitClassesFuncPtr>       ObjCVisitClassesFunc;
+typedef ReadOnlyCallback<_dyld_objc_notify_mapped>      ObjCMapped;
+typedef ReadOnlyCallback<_dyld_objc_notify_mapped2>     ObjCMapped2;
 typedef ReadOnlyCallback<_dyld_objc_notify_mapped3>     ObjCMapped3;
 typedef ReadOnlyCallback<_dyld_objc_notify_patch_class> ObjCPatchClass;
+typedef ReadOnlyCallback<_dyld_objc_notify_init>        ObjCInit;
 typedef ReadOnlyCallback<_dyld_objc_notify_init2>       ObjCInit2;
 typedef ReadOnlyCallback<_dyld_objc_notify_unmapped>    ObjCUnmapped;
 typedef ReadOnlyCallback<PrewarmingDataFuncPtr>         PrewarmingDataFunc;
@@ -203,6 +206,17 @@ struct ObjCCallbacksV4 : ObjCCallbacks
     ObjCUnmapped    unmapped      = nullptr;
     ObjCPatchClass  patches       = nullptr;
 };
+
+#if defined(DARLING)
+struct ObjCCallbacksV2 : ObjCCallbacks
+{
+    // uintptr_t version; // == 2
+    ObjCMapped2     mapped        = nullptr;
+    ObjCInit2       init          = nullptr;
+    ObjCUnmapped    unmapped      = nullptr;
+    ObjCPatchClass  patches       = nullptr;
+};
+#endif
 
 // pseudo dylib callbacks
 struct PseudoDylibRegisterCallbacks
@@ -697,7 +711,10 @@ public:
     void                        setObjCNotifiers(ObjCUnmapped,
                                                  ObjCPatchClass,
                                                  ObjCInit2,
-                                                 ObjCMapped3);
+                                                 ObjCMapped3,
+                                                 ObjCMapped2 = nullptr,
+                                                 ObjCMapped = nullptr,
+                                                 ObjCInit = nullptr);
     void                        addNotifyAddFunc(const Loader* callbackLoader, NotifyFunc);
     void                        addNotifyRemoveFunc(const Loader* callbackLoader, NotifyFunc);
     void                        addNotifyLoadImage(const Loader* callbackLoader, LoadNotifyFunc);
@@ -885,8 +902,11 @@ private:
     void                        recursiveMarkNonDelayed(const Loader* ldr, Loader::LinksWithChain* start, Loader::LinksWithChain* prev);
 
     ObjCMapped3                     _notifyObjCMapped3      = nullptr;
+    ObjCMapped2                     _notifyObjCMapped2      = nullptr;
+    ObjCMapped                      _notifyObjCMapped       = nullptr;
     ObjCPatchClass                  _notifyObjCPatchClass   = nullptr;
     ObjCInit2                       _notifyObjCInit2        = nullptr;
+    ObjCInit                        _notifyObjCInit         = nullptr;
     ObjCUnmapped                    _notifyObjCUnmapped     = nullptr;
     Vector<NotifyFunc>              _notifyAddImage;
     Vector<NotifyFunc>              _notifyRemoveImage;
