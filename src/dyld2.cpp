@@ -4332,7 +4332,8 @@ static void recordDiskOverrideOfCacheImage(const ImageLoader* image, const dyld3
 static const char* pathWithoutRoot(const char* path)
 {
 #if SUPPORT_ROOT_PATH
-	if ( gLinkContext.rootPaths != NULL ) {
+	// iOSMac's root, /System/iOSSupport, is a real directory the cache indexes: a path under it is already a cache path
+	if ( (gLinkContext.rootPaths != NULL) && !gLinkContext.iOSonMac ) {
 		for (const char* const* rootPath = gLinkContext.rootPaths; *rootPath != NULL; ++rootPath) {
 			const size_t rootLen = strlen(*rootPath);
 			if ( (strncmp(path, *rootPath, rootLen) == 0) && (path[rootLen] == '/') )
@@ -4342,6 +4343,119 @@ static const char* pathWithoutRoot(const char* path)
 #endif
 	return path;
 }
+
+
+// A Mac Catalyst process (iOSonMac) puts its root, /System/iOSSupport, in front of a path before it tries the path itself.
+// pathWithoutRoot keeps that root because the cache indexes the iOSSupport images by their full path; this strips it for a
+// caller that has found no such image. Returns path itself when there is no root to strip.
+static const char* pathWithoutIOSMacRoot(const char* path)
+{
+#if SUPPORT_ROOT_PATH
+	if ( (gLinkContext.rootPaths != NULL) && gLinkContext.iOSonMac ) {
+		for (const char* const* rootPath = gLinkContext.rootPaths; *rootPath != NULL; ++rootPath) {
+			const size_t rootLen = strlen(*rootPath);
+			if ( (strncmp(path, *rootPath, rootLen) == 0) && (path[rootLen] == '/') )
+				return &path[rootLen];
+		}
+	}
+#endif
+	return path;
+}
+
+#if !__ppc__ // the ppc dyld has no shared cache
+// realpath() walks every component with an lstat/readlink: about 8 syscalls per image, and a launch resolves thousands of
+// images from a few dozen directories. The canonical directory is resolved once and remembered; only the leaf is checked.
+// Directories do not change identity during one launch in a way dyld cares about, and dyld2 loads on one thread.
+static const unsigned kRealpathDirMemoMax = 256;
+static struct { char* dir; char* canonical; } sRealpathDirMemo[kRealpathDirMemoMax];
+static unsigned sRealpathDirMemoCount = 0;
+
+// Same result as realpath(path, resolved), errno included, for an absolute path.
+static char* realpathMemoizingDir(const char* path, char (&resolved)[PATH_MAX])
+{
+	const char* const slash = strrchr(path, '/');
+	if ( (slash == NULL) || (slash == path) )
+		return realpath(path, resolved);   // not absolute, or a child of the root: the full walk is one component
+	const char* const leaf = slash + 1;
+	if ( (*leaf == '\0') || (strcmp(leaf, ".") == 0) || (strcmp(leaf, "..") == 0) )
+		return realpath(path, resolved);   // a trailing slash, "." and ".." are resolved by the full walk
+	const size_t dirLen = slash - path;
+	const size_t leafLen = strlen(leaf);
+	char dir[PATH_MAX];
+	if ( dirLen >= sizeof(dir) )
+		return realpath(path, resolved);
+	memcpy(dir, path, dirLen);
+	dir[dirLen] = '\0';
+	char canonicalBuf[PATH_MAX];
+	const char* canonical = NULL;
+	for (unsigned i = 0; i < sRealpathDirMemoCount; ++i) {
+		if ( strcmp(sRealpathDirMemo[i].dir, dir) == 0 ) {
+			canonical = sRealpathDirMemo[i].canonical;
+			break;
+		}
+	}
+	if ( canonical == NULL ) {
+		if ( realpath(dir, canonicalBuf) == NULL )
+			return realpath(path, resolved);   // the full walk fails the same way
+		canonical = canonicalBuf;
+		if ( sRealpathDirMemoCount < kRealpathDirMemoMax ) {
+			char* const dirCopy = strdup(dir);
+			char* const canonicalCopy = strdup(canonicalBuf);
+			if ( (dirCopy != NULL) && (canonicalCopy != NULL) ) {
+				sRealpathDirMemo[sRealpathDirMemoCount].dir = dirCopy;
+				sRealpathDirMemo[sRealpathDirMemoCount].canonical = canonicalCopy;
+				++sRealpathDirMemoCount;
+			}
+			else {
+				free(dirCopy);
+				free(canonicalCopy);
+			}
+		}
+	}
+	const size_t canonicalLen = strlen(canonical);
+	const bool canonicalIsRoot = (canonical[0] == '/') && (canonical[1] == '\0');
+	const size_t joinedLen = canonicalLen + (canonicalIsRoot ? 0 : 1) + leafLen;
+	if ( joinedLen >= PATH_MAX )
+		return realpath(path, resolved);
+	char joined[PATH_MAX];
+	const size_t prefixLen = canonicalIsRoot ? 0 : canonicalLen;
+	memcpy(joined, canonical, prefixLen);
+	joined[prefixLen] = '/';
+	memcpy(&joined[prefixLen + 1], leaf, leafLen + 1);
+	struct stat leafStat;
+	if ( (lstat(joined, &leafStat) != 0) || S_ISLNK(leafStat.st_mode) )
+		return realpath(path, resolved);   // a missing leaf fails like realpath(), a symlinked leaf needs the walk
+	memcpy(resolved, joined, joinedLen + 1);
+	return resolved;
+}
+
+// The split cache's path table lists the canonical install name and the aliases its builder recorded; a path that reaches
+// a cache image only through directory symlinks (CoreServices.framework/Frameworks/LaunchServices.framework/LaunchServices
+// goes through two) is in neither. Every spelling of a cache image's path has to get the same decision from the policy,
+// so an absolute path that a split cache does not list is resolved through the file system and looked up again. A
+// relative path, a leaf name or an @rpath spelling is never a cache path, and realpath would resolve it against the
+// working directory, so it is looked up as it is. found is the cache's answer, canonical path included; resolved is scratch.
+static bool findInSharedCacheImageBySpelling(const char* path, char (&resolved)[PATH_MAX], dyld3::SharedCacheFindDylibResults& found)
+{
+	const char* const asCacheKnowsIt = pathWithoutRoot(path);
+	if ( dyld3::findInSharedCacheImage(sSharedCacheLoadInfo, asCacheKnowsIt, &found) )
+		return true;
+	if ( (sSharedCacheLoadInfo.loadAddress == nullptr) || !sSharedCacheLoadInfo.loadAddress->isSplitCache() || (path[0] != '/') )
+		return false;
+	// realpath() fails for a path that does not exist, and costs a file system walk per component to find out: a stat() of
+	// the path is one lookup. A missing path is every probe of DYLD_LIBRARY_PATH and DYLD_FRAMEWORK_PATH for a library that
+	// is not there.
+	struct stat statBuf;
+	if ( dyld3::stat(path, &statBuf) != 0 )
+		return false;
+	if ( realpathMemoizingDir(path, resolved) == NULL )
+		return false;
+	const char* const resolvedAsCacheKnowsIt = pathWithoutRoot(resolved);
+	if ( strcmp(resolvedAsCacheKnowsIt, asCacheKnowsIt) == 0 )
+		return false;
+	return dyld3::findInSharedCacheImage(sSharedCacheLoadInfo, resolvedAsCacheKnowsIt, &found);
+}
+#endif
 
 
 // try to open file
@@ -4380,7 +4494,8 @@ static ImageLoader* loadPhase5load(const char* path, const char* orgPath, const 
 #else
 
 	auto findSharedCacheImage = ^() {
-		return dyld3::findInSharedCacheImage(sSharedCacheLoadInfo, pathWithoutRoot(path), &shareCacheResults);
+		char resolved[PATH_MAX];
+		return findInSharedCacheImageBySpelling(path, resolved, shareCacheResults);
 	};
 
 #endif
@@ -4900,8 +5015,20 @@ static ImageLoader* loadPhase1(const char* path, const char* orgPath, const Load
 	bool pathIsInDyldCacheWhichCannotBeOverridden = false;
 #if !__ppc__ // no shared cache
 	if ( sSharedCacheLoadInfo.loadAddress != nullptr ) {
-		pathIsInDyldCacheWhichCannotBeOverridden = sSharedCacheLoadInfo.loadAddress->hasNonOverridablePath(path)
-												|| dyld3::pathIsPinnedToSharedCache(sSharedCacheLoadInfo, path);
+		char resolved[PATH_MAX];
+		dyld3::SharedCacheFindDylibResults found;
+		bool pathIsACachePath = findInSharedCacheImageBySpelling(path, resolved, found);
+		bool pinned = pathIsACachePath && dyld3::pathIsPinnedToSharedCache(sSharedCacheLoadInfo, found);
+		// A Mac Catalyst process tries /System/iOSSupport + path before path itself (loadPhase0). When the cache has no image at
+		// the prefixed spelling, the attempt is for the macOS image at the plain one: it gets the plain one's pin, or a
+		// DYLD_FRAMEWORK_PATH copy of a listed image would be loaded by this first attempt, before the pinned plain spelling is tried.
+		const char* const withoutIOSMacRoot = pathWithoutIOSMacRoot(path);
+		if ( !pathIsACachePath && (withoutIOSMacRoot != path) ) {
+			dyld3::SharedCacheFindDylibResults foundPlain;
+			pinned = findInSharedCacheImageBySpelling(withoutIOSMacRoot, resolved, foundPlain)
+				  && dyld3::pathIsPinnedToSharedCache(sSharedCacheLoadInfo, foundPlain);
+		}
+		pathIsInDyldCacheWhichCannotBeOverridden = sSharedCacheLoadInfo.loadAddress->hasNonOverridablePath(path) || pinned;
 	}
 #endif
 
